@@ -563,8 +563,8 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
              cookies.txt exported with an extension."),
         "profile.sites" => entry!("SITIOS SOPORTADOS", "SUPPORTED SITES"),
         "profile.sites_grid" => entry!(
-            "▸ Con vista previa y selección, viendo resolución y tipo de cada archivo:  TikTok · Instagram · X (Twitter) · Facebook · Weibo · Bilibili · Bluesky · V2PH · Kemono · Coomer",
-            "▸ With preview and selection, showing each file's resolution and type:  TikTok · Instagram · X (Twitter) · Facebook · Weibo · Bilibili · Bluesky · V2PH · Kemono · Coomer"),
+            "▸ Con vista previa y selección, viendo resolución y tipo de cada archivo:  TikTok · Instagram · X (Twitter) · Facebook · Weibo · Bilibili · Bluesky · V2PH · Kemono · Coomer · E-Hentai",
+            "▸ With preview and selection, showing each file's resolution and type:  TikTok · Instagram · X (Twitter) · Facebook · Weibo · Bilibili · Bluesky · V2PH · Kemono · Coomer · E-Hentai"),
         "profile.sites_whole" => entry!(
             "▸ Se descargan enteros, sin listado previo:  Patreon · Pinterest · Tumblr · DeviantArt · Flickr · ArtStation · boorus (Danbooru, Gelbooru, Safebooru, e621, Konachan, yande.re, rule34…)",
             "▸ Downloaded whole, with no listing first:  Patreon · Pinterest · Tumblr · DeviantArt · Flickr · ArtStation · boorus (Danbooru, Gelbooru, Safebooru, e621, Konachan, yande.re, rule34…)"),
@@ -639,6 +639,14 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
         "profile.hf_otro" => entry!(
             "Esa dirección de Hugging Face no es un repositorio. Hace falta la página de un modelo o de un dataset, del estilo huggingface.co/autor/nombre.",
             "That Hugging Face address is not a repository. It needs a model or dataset page, of the form huggingface.co/owner/name."
+        ),
+        "queue.ehentai" => entry!(
+            "La galería se lista en Perfil: pulsa Analizar para ver sus fotos y elegir cuáles bajas.",
+            "The gallery is listed in Profile: press Analyze to see its photos and pick which to fetch."
+        ),
+        "profile.eh_note" => entry!(
+            "▸ E-Hentai: se listan las fotos de la galería y eliges cuáles, sin torrent. Con tu cuenta de e-hentai.org abierta en el navegador y «Usar cookies del navegador» marcado se bajan los ORIGINALES; sin ella, la versión de 1280 px que enseña la web. Si pegas una foto suelta, se abre su galería con esa foto marcada.",
+            "▸ E-Hentai: the gallery's photos are listed and you pick which, no torrent. With your e-hentai.org account signed in on the browser and «Use browser cookies» ticked you get the ORIGINALS; without it, the 1280 px version the site shows. Paste a single photo and its gallery opens with that photo ticked."
         ),
         "queue.threads" => entry!(
             "Threads se lista en Perfil: pulsa Analizar para ver sus fotos y vídeos y elegir qué bajar.",
@@ -1234,6 +1242,81 @@ pub fn video_sin_audio(lang: Lang, nombre: &str, motivo: SinAudio) -> String {
         (Lang::En, SinAudio::AudioNoBajado) => format!("{nombre}: saved at maximum quality but without audio: the audio track could not be downloaded."),
         (Lang::Es, SinAudio::FfmpegFallo) => format!("{nombre}: guardado a máxima calidad pero sin audio: ffmpeg no pudo juntar las pistas."),
         (Lang::En, SinAudio::FfmpegFallo) => format!("{nombre}: saved at maximum quality but without audio: ffmpeg could not join the tracks."),
+    }
+}
+
+/// Los datos de una galería de E-Hentai, y con qué calidad se va a bajar.
+pub fn eh_galeria(lang: Lang, d: &crate::ehentai::Datos, con_sesion: bool) -> String {
+    let peso = crate::hf::tam_legible(d.bytes);
+    let n = d.fotos as usize;
+    let etiquetas = d.etiquetas.join(" · ");
+    match lang {
+        Lang::Es => format!(
+            "ℹ {} — {}, subida por {} el {}, nota {}\n{n} {}, {peso} los originales · {etiquetas}\n{}",
+            d.titulo, d.categoria, d.subida_por, d.fecha, d.nota,
+            segun(n, "foto", "fotos"),
+            if con_sesion {
+                "✔ Con tu sesión se bajan los originales. Cada uno gasta del cupo de tu cuenta de E-Hentai."
+            } else {
+                "⚠ Sin tu sesión se baja la versión que enseña la web, de 1280 px como mucho. Los originales piden cuenta: entra en e-hentai.org en tu navegador, marca «Usar cookies del navegador» y analiza otra vez."
+            },
+        ),
+        Lang::En => format!(
+            "ℹ {} — {}, uploaded by {} on {}, rated {}\n{n} {}, {peso} the originals · {etiquetas}\n{}",
+            d.titulo, d.categoria, d.subida_por, d.fecha, d.nota,
+            segun(n, "photo", "photos"),
+            if con_sesion {
+                "✔ With your session you get the originals. Each one uses up some of your E-Hentai account's quota."
+            } else {
+                "⚠ Without your session you get the version the site shows, 1280 px at most. The originals need an account: sign in to e-hentai.org on your browser, tick «Use browser cookies» and analyze again."
+            },
+        ),
+    }
+}
+
+/// Las dos versiones de una foto de E-Hentai, para el globo de su ficha.
+pub fn eh_foto(lang: Lang, f: &crate::ehentai::Foto) -> String {
+    let v = |i: &crate::ehentai::Imagen| format!("{}×{} · {}", i.ancho, i.alto, crate::hf::tam_legible(i.bytes));
+    match (&f.original, lang) {
+        (Some(o), _) => format!("{}\nOriginal: {}\nWeb: {}", f.nombre, v(o), v(&f.web)),
+        (None, _) => format!("{}\nOriginal: {}", f.nombre, v(&f.web)),
+    }
+}
+
+/// Por qué una foto de E-Hentai se ha guardado reducida.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EhReducida {
+    SinSesion,
+    SesionNoVale,
+    /// Lo que ha contestado el sitio.
+    Dice(String),
+}
+
+pub fn eh_reducida(lang: Lang, ancho: u32, original: &str, m: &EhReducida) -> String {
+    match (lang, m) {
+        (Lang::Es, EhReducida::SinSesion) => format!("E-Hentai: guardada a {ancho} px. El original ({original}) pide tu cuenta: entra en e-hentai.org en el navegador y marca «Usar cookies del navegador»."),
+        (Lang::En, EhReducida::SinSesion) => format!("E-Hentai: saved at {ancho} px. The original ({original}) needs your account: sign in to e-hentai.org on the browser and tick «Use browser cookies»."),
+        (Lang::Es, EhReducida::SesionNoVale) => format!("E-Hentai: guardada a {ancho} px. Tu sesión no vale para el original ({original}): vuelve a entrar en e-hentai.org en el navegador."),
+        (Lang::En, EhReducida::SesionNoVale) => format!("E-Hentai: saved at {ancho} px. Your session is not valid for the original ({original}): sign in to e-hentai.org again on the browser."),
+        (Lang::Es, EhReducida::Dice(t)) => format!("E-Hentai: guardada a {ancho} px. No ha dado el original ({original}): {t}"),
+        (Lang::En, EhReducida::Dice(t)) => format!("E-Hentai: saved at {ancho} px. It did not give the original ({original}): {t}"),
+    }
+}
+
+/// Por qué no se ha podido leer una página de E-Hentai.
+pub fn eh_fallo(lang: Lang, f: &crate::ehentai::Fallo) -> String {
+    use crate::ehentai::Fallo;
+    match (lang, f) {
+        (Lang::Es, Fallo::Cupo) => "Se ha agotado el cupo de imágenes de E-Hentai para tu conexión o tu cuenta. Se recupera solo con las horas; insistir no ayuda.".into(),
+        (Lang::En, Fallo::Cupo) => "The E-Hentai image quota for your connection or account has run out. It comes back on its own over the hours; insisting does not help.".into(),
+        (Lang::Es, Fallo::Vetado(t)) => format!("E-Hentai ha vetado tu conexión un rato por demasiadas páginas seguidas. Dice: «{t}»"),
+        (Lang::En, Fallo::Vetado(t)) => format!("E-Hentai has blocked your connection for a while for too many pages in a row. It says: “{t}”"),
+        (Lang::Es, Fallo::Aviso) => "Esta galería lleva un aviso de contenido que hay que aceptar en la propia web. Ábrela en tu navegador con tu cuenta, elige no volver a avisar y analiza otra vez con «Usar cookies del navegador».".into(),
+        (Lang::En, Fallo::Aviso) => "This gallery has a content warning that must be accepted on the site itself. Open it in your browser with your account, choose not to be warned again and analyze again with «Use browser cookies».".into(),
+        (Lang::Es, Fallo::Menores) => "Esta galería está etiquetada como sexualización de menores. Todo Downloader no la lista ni la descarga.".into(),
+        (Lang::En, Fallo::Menores) => "This gallery is tagged as sexualising minors. Todo Downloader neither lists nor downloads it.".into(),
+        (Lang::Es, Fallo::Otro(t)) => format!("E-Hentai no ha dado lo que se le pedía: {t}"),
+        (Lang::En, Fallo::Otro(t)) => format!("E-Hentai did not give what was asked: {t}"),
     }
 }
 
