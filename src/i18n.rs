@@ -1174,6 +1174,14 @@ pub fn version_nueva(v: &str) -> String {
     }
 }
 
+/// En qué puesto se está de la cola de alguien.
+pub fn puesto_en_cola(n: u32) -> String {
+    match lang() {
+        Lang::Es => format!("Su cola: puesto {n}"),
+        Lang::En => format!("Their queue: no. {n}"),
+    }
+}
+
 /// Resumen de una búsqueda de eMule.
 pub fn emule_resumen(n: usize, bien: usize, total: usize) -> String {
     let r = cuantos(n, ["resultado", "resultados"], ["result", "results"]);
@@ -1190,24 +1198,75 @@ pub fn emule_error(e: &str) -> String {
     }
 }
 
-pub fn emule_abrir(n: usize) -> String {
+pub fn emule_bajar(n: usize) -> String {
     match lang() {
-        Lang::Es => format!("⬇  Abrir en eMule ({n})"),
-        Lang::En => format!("⬇  Open in eMule ({n})"),
+        Lang::Es => format!("⬇  Descargar ({n})"),
+        Lang::En => format!("⬇  Download ({n})"),
+    }
+}
+
+pub fn emule_anadidos(n: usize) -> String {
+    let r = cuantos(n, ["archivo añadido", "archivos añadidos"], ["file added", "files added"]);
+    match lang() {
+        Lang::Es => format!("{r}. Van en «Descargas»; empezar puede tardar."),
+        Lang::En => format!("{r}. See “Downloads”; starting may take a while."),
+    }
+}
+
+pub fn emule_acabado(nombre: &str) -> String {
+    match lang() {
+        Lang::Es => format!("Descargado de eMule: {nombre}"),
+        Lang::En => format!("Downloaded from eMule: {nombre}"),
+    }
+}
+
+/// Los que tienen el archivo y todavía no han dicho cuánto.
+pub fn emule_por_ver(n: usize) -> String {
+    match lang() {
+        Lang::Es => format!("{n} por preguntar"),
+        Lang::En => format!("{n} to ask"),
+    }
+}
+
+/// En cuántas colas se espera, y el mejor puesto.
+pub fn emule_en_cola(n: usize, puesto: Option<u32>) -> String {
+    let r = cuantos(n, ["cola", "colas"], ["queue", "queues"]);
+    match (lang(), puesto) {
+        (Lang::Es, None) => format!("Esperando turno en {r}"),
+        (Lang::Es, Some(p)) => format!("Esperando turno en {r}, el mejor puesto el {p}"),
+        (Lang::En, None) => format!("Waiting in {r}"),
+        (Lang::En, Some(p)) => format!("Waiting in {r}, best position {p}"),
+    }
+}
+
+/// Cómo va la conexión con la red.
+pub fn emule_red(servidor: &str, alto: bool, puerto: u16) -> String {
+    match (lang(), alto) {
+        (Lang::Es, true) => format!("Conectado a {servidor} · ID alto: el puerto {puerto} está abierto y todos pueden conectar contigo"),
+        (Lang::Es, false) => format!("Conectado a {servidor} · ID bajo: nadie puede conectar contigo por el puerto {puerto}"),
+        (Lang::En, true) => format!("Connected to {servidor} · High ID: port {puerto} is open and everyone can reach you"),
+        (Lang::En, false) => format!("Connected to {servidor} · Low ID: nobody can reach you on port {puerto}"),
+    }
+}
+
+pub fn emule_puerto_ocupado(puerto: u16) -> String {
+    match lang() {
+        Lang::Es => format!("Otro programa usa el puerto {puerto}. Elige otro, o pon 0."),
+        Lang::En => format!("Another program is using port {puerto}. Pick another, or set 0."),
     }
 }
 
 pub fn vpn_no_esta(cual: &str) -> String {
     match lang() {
-        Lang::Es => format!("la VPN «{cual}» no está conectada. Los torrents esperan a que lo esté"),
-        Lang::En => format!("the VPN “{cual}” is not connected. Torrents wait until it is"),
+        Lang::Es => format!("la VPN «{cual}» no está conectada. Se espera a que lo esté"),
+        Lang::En => format!("the VPN “{cual}” is not connected. Waiting until it is"),
     }
 }
 
 pub fn vpn_esperando(cual: &str) -> String {
     match lang() {
-        Lang::Es => format!("🔒 La VPN «{cual}» no está conectada: torrents cortados. Siguen solos cuando vuelva."),
-        Lang::En => format!("🔒 The VPN “{cual}” is not connected: torrents are cut. They carry on by themselves when it returns."),
+        Lang::Es => format!("🔒 La VPN «{cual}» no está conectada: todo cortado. Sigue solo cuando vuelva."),
+        Lang::En => format!("🔒 The VPN “{cual}” is not connected: everything is cut. It carries on by itself when it returns."),
     }
 }
 

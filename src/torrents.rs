@@ -289,6 +289,18 @@ pub fn hay_vpn(adaptador: &str) -> bool {
     adaptador.is_empty() || adaptadores().iter().any(|a| a == adaptador)
 }
 
+/// La dirección de un adaptador.
+#[cfg(not(target_os = "linux"))]
+pub fn ipv4_de(adaptador: &str) -> Option<Ipv4Addr> {
+    use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+    let todos = NetworkInterface::show().ok()?;
+    let ips = todos.into_iter().filter(|i| i.name == adaptador).flat_map(|i| i.addr);
+    ips.into_iter().find_map(|a| match a.ip() {
+        IpAddr::V4(i) if !i.is_link_local() && !i.is_unspecified() => Some(i),
+        _ => None,
+    })
+}
+
 /// Espera a que el adaptador esté (o deje de estar).
 pub async fn esperar_vpn(adaptador: &str, que_este: bool) {
     while hay_vpn(adaptador) != que_este {

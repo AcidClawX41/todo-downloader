@@ -130,6 +130,8 @@ mod tests {
         assert_eq!(codigo("158.109.0.1"), Some("ES")); // Univ. Autònoma de Barcelona
         assert_eq!(codigo("133.11.0.1"), Some("JP")); // Univ. de Tokio
         assert_eq!(codigo("18.7.22.69"), Some("US")); // MIT
+        assert_eq!(codigo("111.68.96.1"), Some("PK")); // Universidades de Pakistán
+        assert_eq!(codigo("14.139.1.1"), Some("IN")); // Universidades de la India
         assert_eq!(codigo("::ffff:158.109.0.1"), Some("ES"));
         assert_eq!(codigo("2001:720::1"), Some("ES")); // RedIRIS
         // Un trozo de una red alemana, repartido a otro país; y la red, después.

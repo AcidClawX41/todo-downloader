@@ -42,15 +42,14 @@ enum Detalle {
 /// Los conectados de un torrent, mirados una vez por segundo: hace falta la
 /// lista anterior para saber a qué velocidad va cada uno.
 #[derive(Default)]
-struct Pares {
+pub struct Pares {
     hash: String,
     cuando: Option<Instant>,
-    lista: Vec<(Par, f64, f64)>,
+    pub lista: Vec<(Par, f64, f64)>,
 }
 
 impl Pares {
-    fn mirar(&mut self, h: &Handle) {
-        let hash = h.hash();
+    pub fn mirar(&mut self, hash: String, pares: impl FnOnce() -> Vec<Par>) {
         if self.hash != hash {
             *self = Pares { hash, ..Default::default() };
         }
@@ -60,8 +59,7 @@ impl Pares {
         }
         let antes: std::collections::HashMap<String, (u64, u64)> =
             self.lista.drain(..).map(|(p, _, _)| (p.direccion, (p.bajado, p.subido))).collect();
-        self.lista = h
-            .pares()
+        self.lista = pares()
             .into_iter()
             .map(|p| {
                 let v = |ahora: u64, antes: u64| ahora.saturating_sub(antes) as f64 / paso.unwrap_or(1.0);
@@ -590,8 +588,9 @@ impl App {
                 });
                 match abierto {
                     Some(Detalle::Pares) => {
-                        self.torrent_ui.pares.mirar(h);
-                        tabla_pares(ui, &self.torrent_ui.pares.lista, &mut self.torrent_ui.banderas);
+                        self.torrent_ui.pares.mirar(hash, || h.pares());
+                        let via = msg_lang("VÍA", "VIA");
+                        tabla_pares(ui, &self.torrent_ui.pares.lista, &mut self.torrent_ui.banderas, via);
                     }
                     Some(Detalle::Archivos) => {
                         let mut v = h.archivos();
@@ -783,7 +782,8 @@ fn por_paises(ui: &mut egui::Ui, pares: &[(Par, f64, f64)], banderas: &mut paise
     ui.add_space(6.0);
 }
 
-fn tabla_pares(ui: &mut egui::Ui, pares: &[(Par, f64, f64)], banderas: &mut paises::Banderas) {
+/// La última columna, `via`, es la que cambia de una red a otra.
+pub fn tabla_pares(ui: &mut egui::Ui, pares: &[(Par, f64, f64)], banderas: &mut paises::Banderas, via: &str) {
     ui.add_space(4.0);
     if pares.is_empty() {
         ui.label(RichText::new(msg_lang("Nadie conectado todavía.", "Nobody connected yet.")).size(12.0).color(MUTED()));
@@ -811,7 +811,7 @@ fn tabla_pares(ui: &mut egui::Ui, pares: &[(Par, f64, f64)], banderas: &mut pais
                 cab(ui, msg_lang("TIENE", "HAS"));
                 cab(ui, msg_lang("TE MANDA", "SENDS YOU"));
                 cab(ui, msg_lang("LE MANDAS", "YOU SEND"));
-                cab(ui, msg_lang("VÍA", "VIA"));
+                cab(ui, via);
                 ui.end_row();
                 for (p, baja, sube) in lista {
                     let v = |b: f64| if b > 0.0 { format!("{}/s", fmt_size(b)) } else { "—".into() };
@@ -826,8 +826,8 @@ fn tabla_pares(ui: &mut egui::Ui, pares: &[(Par, f64, f64)], banderas: &mut pais
                         }
                     });
                     ui.label(t(p.direccion.clone()));
-                    ui.label(t(if p.programa.is_empty() { "?".into() } else { p.programa.chars().take(28).collect() }));
-                    ui.label(t(format!("{:.0}%", (p.tiene * 100.0).floor())));
+                    ui.label(t(if p.programa.is_empty() { "?".into() } else { p.programa.chars().take(34).collect() }));
+                    ui.label(t(if p.tiene < 0.0 { "—".into() } else { format!("{:.0}%", (p.tiene * 100.0).floor()) }));
                     ui.label(t(v(*baja)).color(CYAN()));
                     ui.label(t(v(*sube)));
                     ui.label(t(p.via.clone()).color(MUTED()));
