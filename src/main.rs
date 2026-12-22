@@ -31,6 +31,7 @@ mod hf;
 mod hosters;
 mod i18n;
 mod limite;
+mod llavero;
 mod kemono;
 mod mega;
 mod motor_js;
@@ -784,6 +785,7 @@ enum Ev {
     /// Lo que ofrece un vídeo, para la ventana de añadir. El número es el de
     /// la consulta: la respuesta a una anterior se tira.
     Calidades(u64, Result<calidad::Info, String>),
+    Llavero(llavero::Aviso),
     /// Carpetas de la nube encontradas en este ordenador.
     Nubes(Vec<nube::Nube>),
     /// Dirección con la que se sale a internet, o por qué no se sale.
@@ -1706,6 +1708,8 @@ struct Settings {
     /// Al abrir, seguir con lo que estaba bajando al cerrar. Apagado: vuelve en
     /// pausa.
     continuar_al_abrir: bool,
+    /// Nombres de las claves que están en el llavero del sistema.
+    en_llavero: std::collections::BTreeSet<String>,
     /// Tope de toda la cola, en KiB/s. 0 = sin límite.
     limite_kbps: u32,
     horario: control::Horario,
@@ -1879,6 +1883,7 @@ impl Default for Settings {
             clipboard_watch: true,
             auto_start_clipboard: false,
             continuar_al_abrir: false,
+            en_llavero: Default::default(),
             limite_kbps: 0,
             horario: control::Horario::default(),
             historial: true,
@@ -2886,6 +2891,7 @@ struct App {
     tx: UnboundedSender<Ev>,
     rx: UnboundedReceiver<Ev>,
     control: control_ui::Control,
+    llavero: llavero::Llavero,
     historial: control::Historial,
     client: reqwest::Client,
     clip_enabled: Arc<AtomicBool>,
@@ -3263,6 +3269,7 @@ impl App {
             arranque: Instant::now(),
             next_id: 0,
             control: control_ui::Control::default(),
+            llavero: llavero::Llavero::default(),
             historial: control::Historial::abrir(dir_datos().join("historial.bin")),
             settings,
             rt,
@@ -3397,6 +3404,7 @@ impl App {
             booru_thumbs: std::collections::HashMap::new(),
             booru_pending: std::collections::HashSet::new(),
         };
+        app.abrir_llavero();
         app.abrir_cola();
         // Después de la cola: hace falta saber qué hay a medias.
         app.limpiar_en_curso();
@@ -5098,6 +5106,7 @@ impl App {
                     }
                 }
                 Ev::Calidades(n, r) => self.recibir_calidades(n, r),
+                Ev::Llavero(a) => self.recibir_llavero(a),
                 Ev::ProxyProbado(r) => {
                     self.proxy_probando = false;
                     self.proxy_dice = Some(r);
@@ -14290,7 +14299,8 @@ fn nav_item(ui: &mut egui::Ui, selected: bool, icon: &str, label: &str, badge: u
 
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+        eframe::set_value(storage, eframe::APP_KEY, &self.llavero.para_disco(&self.settings));
+        self.llevar_al_llavero();
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -17464,6 +17474,12 @@ impl App {
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width().min(640.0));
             self.ajuste_novedades(ui);
+        });
+        ui.add_space(12.0);
+
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width().min(640.0));
+            self.ajuste_llavero(ui);
         });
         ui.add_space(12.0);
 
