@@ -98,6 +98,11 @@ fn es_v2ph(host: &str) -> bool {
     HOSTS.contains(&host)
 }
 
+/// ¿Es de V2PH, aunque sea una sección que no se sabe leer?
+pub fn es_del_sitio(url: &str) -> bool {
+    host_of(url).is_some_and(|h| es_v2ph(&h))
+}
+
 /// ¿Esta URL la sabe resolver este módulo?
 pub fn is_v2ph(url: &str) -> bool {
     classify(url).is_some()
