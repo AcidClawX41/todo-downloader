@@ -312,8 +312,8 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
         // ---------- Ventana Añadir enlaces ----------
         "add.title" => entry!("Añadir enlaces", "Add links"),
         "add.hint" => entry!(
-            "Uno por línea — directos CDN o tiktok.com/@user/video/…",
-            "One per line — direct CDN links or tiktok.com/@user/video/…"
+            "Uno por línea: vídeos de YouTube, TikTok…, archivos directos, MEGA…",
+            "One per line: YouTube or TikTok videos, direct files, MEGA…"
         ),
         "add.confirm" => entry!("Añadir a la cola", "Add to queue"),
 
@@ -1114,6 +1114,22 @@ pub fn cola_recuperada(lang: Lang, n: usize) -> String {
     match lang {
         Lang::Es => format!("Cola recuperada: {n} {}", segun(n, "descarga", "descargas")),
         Lang::En => format!("Queue restored: {n} {}", segun(n, "download", "downloads")),
+    }
+}
+
+/// Varios vídeos en la ventana de añadir.
+pub fn para_los_videos(lang: Lang, n: usize) -> String {
+    match lang {
+        Lang::Es => format!("Para los {n} vídeos de la lista:"),
+        Lang::En => format!("For the {n} videos in the list:"),
+    }
+}
+
+/// Lo bajado está bien, pero no ha llegado a la carpeta de la nube.
+pub fn nube_sin_mover(lang: Lang, e: &str, donde: &str) -> String {
+    match lang {
+        Lang::Es => format!("El archivo se ha bajado bien, pero no se ha podido mover a la carpeta de la nube: {e}\n\nEstá aquí:\n  {donde}\n\nReintenta cuando la carpeta esté disponible."),
+        Lang::En => format!("The file was downloaded correctly, but it could not be moved to the cloud folder: {e}\n\nIt is here:\n  {donde}\n\nRetry once the folder is available."),
     }
 }
 

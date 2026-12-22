@@ -83,6 +83,9 @@ fn spec(url: &str, path: PathBuf, conexiones: u8) -> DlSpec {
         url: url.into(),
         page_url: String::new(),
         path,
+        entrega: PathBuf::new(),
+        calidad: Calidad::default(),
+        js: None,
         engine: Engine::Http,
         extra_args: Vec::new(),
         ffmpeg: None,
@@ -243,6 +246,8 @@ fn la_fila_vuelve_como_estaba_y_lo_que_bajaba_en_pausa() {
         num_en_post: 4,
         audio: String::new(),
         carpeta: c.dir.to_string_lossy().into_owned(),
+        calidad: "mp3".into(),
+        titulo: String::new(),
     };
     for e in [Engine::Http, Engine::YtDlp, Engine::GalleryDl, Engine::FileHost, Engine::Cyberdrop, Engine::Mega] {
         let f = fila(e.clave(), cola::Estado::EnMarcha);
