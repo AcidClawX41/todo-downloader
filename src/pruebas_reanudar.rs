@@ -77,7 +77,7 @@ fn datos(n: usize, semilla: u8) -> Vec<u8> {
 const LUNES: &str = "Mon, 14 Dec 2026 10:00:00 GMT";
 const MARTES: &str = "Tue, 15 Dec 2026 10:00:00 GMT";
 
-fn spec(url: &str, path: PathBuf, conexiones: u8) -> DlSpec {
+pub fn spec(url: &str, path: PathBuf, conexiones: u8) -> DlSpec {
     DlSpec {
         id: 1,
         url: url.into(),

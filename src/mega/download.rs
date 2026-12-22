@@ -103,7 +103,7 @@ pub async fn stream_to_part(
     let status = resp.status().as_u16();
 
     match status {
-        509 => return Err(MegaError::TransferQuotaExceeded),
+        509 => return Err(super::cupo_de(resp.headers())),
         // MEGA caduca las URL de transferencia: hay que pedir otra, no rendirse
         403 | 404 | 410 => return Err(MegaError::ExpiredTransferUrl),
         429 => return Err(MegaError::RateLimited),

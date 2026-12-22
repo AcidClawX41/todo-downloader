@@ -59,6 +59,50 @@ const RETRY_BASE_DELAY: Duration = Duration::from_millis(800);
 /// semáforo de concurrencia de la aplicación, no una cola global.
 const MEGA_MIN_GAP: Duration = Duration::from_millis(250);
 
+// ---------------- Cupo de transferencia ----------------
+//
+// MEGA da a cada conexión una cantidad de datos por unas horas. Al agotarla
+// contesta 509 y dice cuánto falta. El cupo es de la CONEXIÓN y no del
+// archivo, así que se apunta una vez para todos: sin esto, cien archivos en
+// cola harían cien peticiones para oír lo mismo.
+
+/// Momento (segundos Unix) en que se podrá volver a pedir. 0 = no hay espera.
+static CUPO_HASTA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Lo que espera la aplicación oficial de MEGA cuando no le dicen cuánto.
+const ESPERA_SIN_DATO: u64 = 3600;
+
+/// El cupo es uno para todo el proceso: las pruebas que lo tocan, de una en una.
+#[cfg(test)]
+pub static CUPO_EN_PRUEBAS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub fn ahora() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// El error de cupo, con el tiempo que diga la respuesta.
+fn cupo_de(h: &reqwest::header::HeaderMap) -> MegaError {
+    MegaError::TransferQuotaExceeded(h.get("x-mega-time-left").and_then(|v| v.to_str().ok()?.trim().parse().ok()))
+}
+
+/// Hasta cuándo hay que esperar, si hay que esperar.
+pub fn cupo_hasta() -> Option<u64> {
+    let h = CUPO_HASTA.load(std::sync::atomic::Ordering::Relaxed);
+    (h > ahora()).then_some(h)
+}
+
+/// MEGA ha dicho que no hay más. Con un mínimo, para no insistir cada segundo
+/// si dice «0», y un máximo por si dice un disparate.
+pub fn agotar_cupo(segundos: Option<u64>) {
+    let s = segundos.unwrap_or(ESPERA_SIN_DATO).clamp(60, 24 * 3600);
+    CUPO_HASTA.store(ahora() + s, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// El usuario quiere probar ya: ha pasado algo que la aplicación no sabe.
+pub fn olvidar_cupo() {
+    CUPO_HASTA.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Separa en el tiempo las peticiones a la API sin serializar la aplicación.
 ///
 /// El candado se suelta ANTES de dormir: así diez tareas se escalonan 250 ms
@@ -201,6 +245,56 @@ mod tests {
     use super::crypto::*;
     use super::link::*;
     use super::*;
+
+    /// Un 509 de verdad, por la red: se conserva lo bajado y se sabe cuánto
+    /// falta.
+    #[tokio::test]
+    async fn al_agotar_el_cupo_se_guarda_lo_bajado_y_se_espera_lo_justo() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let srv = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/x", srv.local_addr().unwrap());
+        tokio::spawn(async move {
+            for cabecera in ["X-MEGA-Time-Left: 5400\r\n", ""] {
+                let (mut s, _) = srv.accept().await.unwrap();
+                let mut b = [0u8; 2048];
+                let n = s.read(&mut b).await.unwrap();
+                assert!(String::from_utf8_lossy(&b[..n]).to_lowercase().contains("range: bytes=4-"));
+                let r = format!("HTTP/1.1 509 Bandwidth Limit Exceeded\r\n{cabecera}Content-Length: 0\r\nConnection: close\r\n\r\n");
+                s.write_all(r.as_bytes()).await.unwrap();
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("td-cupo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("a.part");
+        std::fs::write(&part, "1234").unwrap();
+        let info = MegaFileInfo {
+            handle: "x".into(),
+            folder: None,
+            name: "a".into(),
+            size: 10,
+            key: FileKey::unpack(&[1u8; 32]).unwrap(),
+            transfer_url: url,
+        };
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cb = Callbacks { progress: &|_, _| {}, phase: &|_| {} };
+        let no = AtomicBool::new(false);
+        for espera in [Some(5400), None] {
+            let e = download::stream_to_part(&c, &info, &part, &no, &cb).await.unwrap_err();
+            assert_eq!(e, MegaError::TransferQuotaExceeded(espera));
+        }
+        assert_eq!(std::fs::read_to_string(&part).unwrap(), "1234");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let _solo = CUPO_EN_PRUEBAS.lock().await;
+        olvidar_cupo();
+        assert!(cupo_hasta().is_none());
+        for (dice, minimo) in [(Some(5400), 5400), (Some(0), 60), (None, 3600), (Some(u64::MAX), 86400)] {
+            agotar_cupo(dice);
+            let falta = cupo_hasta().unwrap() - ahora();
+            assert!((minimo - 2..=minimo).contains(&falta), "{dice:?} → {falta}");
+        }
+        olvidar_cupo();
+    }
 
     // ---------------------------- Enlaces ----------------------------
 
@@ -524,7 +618,7 @@ mod tests {
         assert_eq!(MegaError::from_api_code(-9), MegaError::NotFound);
         assert_eq!(MegaError::from_api_code(-3), MegaError::TemporaryUnavailable);
         assert_eq!(MegaError::from_api_code(-4), MegaError::RateLimited);
-        assert_eq!(MegaError::from_api_code(-17), MegaError::TransferQuotaExceeded);
+        assert_eq!(MegaError::from_api_code(-17), MegaError::TransferQuotaExceeded(None));
         assert_eq!(MegaError::from_api_code(-11), MegaError::AccessDenied);
     }
 
@@ -536,7 +630,7 @@ mod tests {
         assert!(!MegaError::IntegrityMismatch.is_retryable());
         assert!(!MegaError::InvalidKey.is_retryable());
         assert!(!MegaError::Cancelled.is_retryable());
-        assert!(!MegaError::TransferQuotaExceeded.is_retryable());
+        assert!(!MegaError::TransferQuotaExceeded(Some(5)).is_retryable());
     }
 
     #[test]
