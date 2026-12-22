@@ -33,6 +33,7 @@ mod motor_js;
 mod motores;
 mod novedades;
 mod nube;
+mod paises;
 #[cfg(test)]
 mod pruebas_reanudar;
 #[cfg(test)]
@@ -393,7 +394,14 @@ fn forward_to_running_instance(link: &str) -> bool {
     for port in [9777u16, 9778, 9779] {
         let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else { continue };
         let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-        let body = serde_json::json!({ "items": [ { "url": link } ] }).to_string();
+        let body = if link.to_ascii_lowercase().starts_with("magnet:") {
+            serde_json::json!({ "items": [ { "url": link } ] })
+        } else {
+            // La otra copia tiene otra carpeta de trabajo: va la ruta entera.
+            let ruta = std::path::absolute(link).unwrap_or_else(|_| link.into());
+            serde_json::json!({ "torrent": ruta.to_string_lossy() })
+        }
+        .to_string();
         let req = format!(
             "POST /add HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -404,7 +412,8 @@ fn forward_to_running_instance(link: &str) -> bool {
         }
         let mut resp = String::new();
         let _ = s.read_to_string(&mut resp);
-        if resp.starts_with("HTTP/1.1 200") {
+        // Aceptar cero es no haberlo querido: entonces se abre aquí.
+        if resp.starts_with("HTTP/1.1 200") && !resp.ends_with("\r\n0 accepted") {
             return true;
         }
     }
@@ -739,6 +748,7 @@ enum Ev {
     Progress(u64, u64, f64),
     Clipboard(Vec<String>),
     Received(Vec<receiver::Incoming>, receiver::Destino),
+    ReceivedTorrent(String),
     /// (id, nº de archivos completados, nombre del que acaba de escribirse)
     GalFiles(u64, u64, String),
     ErrorDetail(u64, String),
@@ -3177,6 +3187,7 @@ impl App {
                 let _ = tx_r.send(match r {
                     receiver::Recibido::Enlaces(items, destino) => Ev::Received(items, destino),
                     receiver::Recibido::UserAgent(ua) => Ev::DetectedUa(ua),
+                    receiver::Recibido::Torrent(ruta) => Ev::ReceivedTorrent(ruta),
                 });
             })
             .err()
@@ -4979,6 +4990,10 @@ impl App {
                     }
                 }
                 Ev::Clipboard(links) => clip_batch.extend(links),
+                Ev::ReceivedTorrent(ruta) => {
+                    self.view = View::Torrents;
+                    self.add_torrent(ruta);
+                }
                 Ev::Received(items, destino) => {
                     // Los magnet van al motor BitTorrent, no a la cola HTTP.
                     // Es la vía por la que llega un clic en un magnet cuando la

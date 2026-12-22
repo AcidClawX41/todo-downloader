@@ -74,6 +74,8 @@ pub enum Destino {
 pub enum Recibido {
     /// Enlaces capturados por el script del navegador
     Enlaces(Vec<Incoming>, Destino),
+    /// Ruta de un `.torrent` del disco. Ver `torrent_local`.
+    Torrent(String),
     /// User-Agent del navegador que visitó `/ua`.
     ///
     /// POR QUÉ AQUÍ: la aplicación no puede preguntarle su User-Agent al
@@ -177,9 +179,31 @@ fn handle(mut stream: TcpStream) -> Option<Recibido> {
     }
     let body = String::from_utf8_lossy(&buf[head_len..]).to_string();
 
+    if let Some(ruta) = torrent_local(&head, &body) {
+        let _ = respond(stream, 200, "1 accepted");
+        return Some(Recibido::Torrent(ruta));
+    }
     let (items, destino) = parse_body(&body);
     let _ = respond(stream, 200, &format!("{} accepted", items.len()));
     Some(Recibido::Enlaces(items, destino))
+}
+
+/// Un archivo `.torrent` del disco, que manda otra copia de la aplicación al
+/// abrirlo con esta ya en marcha.
+///
+/// Una PÁGINA web también puede escribir aquí, y no tiene por qué hacer que se
+/// abra un archivo del usuario: el navegador siempre pone `Origin`, y con él no
+/// vale. Las rutas de red tampoco: en Windows, abrir una manda las credenciales
+/// de la sesión a quien esté al otro lado.
+fn torrent_local(head: &str, body: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let ruta = v["torrent"].as_str()?;
+    let vale = cabecera(head, "origin").is_none()
+        && ruta.to_ascii_lowercase().ends_with(".torrent")
+        && !ruta.starts_with("\\\\")
+        && !ruta.starts_with("//")
+        && std::path::Path::new(ruta).is_absolute();
+    vale.then(|| ruta.to_string())
 }
 
 /// Valor de una cabecera, sin distinguir mayúsculas.
@@ -365,6 +389,21 @@ fn respond(mut stream: TcpStream, code: u16, body: &str) -> std::io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn un_torrent_del_disco_solo_lo_manda_otro_programa() {
+        let cuerpo = |r: &str| serde_json::json!({ "torrent": r }).to_string();
+        let ruta = if cfg!(windows) { r"C:\b\Mi disco.TORRENT" } else { "/b/Mi disco.TORRENT" };
+        let programa = "POST /add HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        assert_eq!(torrent_local(programa, &cuerpo(ruta)).as_deref(), Some(ruta));
+        for web in ["Origin: https://a.com", "origin: null"] {
+            let cabeza = format!("POST /add HTTP/1.1\r\n{web}\r\n\r\n");
+            assert_eq!(torrent_local(&cabeza, &cuerpo(ruta)), None);
+        }
+        for mala in [r"\\servidor\x.torrent", "//servidor/x.torrent", "x.torrent", "/etc/passwd"] {
+            assert_eq!(torrent_local(programa, &cuerpo(mala)), None, "{mala}");
+        }
+    }
 
     #[test]
     fn lee_dimensiones_y_tipo_del_script() {
