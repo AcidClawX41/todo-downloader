@@ -779,6 +779,8 @@ fn fallo_de_carpeta(error: &str) -> bool {
 struct HostItem {
     url: String,
     filename: String,
+    /// Dentro de la de destino. Vacía, en la de destino misma.
+    carpeta: PathBuf,
     cookie: String,
     /// Motor de la fila resultante. Los hosters nativos resuelven a HTTP
     /// directo; una carpeta de MEGA expande a filas Engine::Mega.
@@ -2787,6 +2789,15 @@ fn dirs_download() -> PathBuf {
         PathBuf::from(home).join("Downloads")
     } else {
         PathBuf::from(".")
+    }
+}
+
+/// «foto.jpg» → «foto (2).jpg». El primero se queda como está.
+fn numerado(nombre: &str, n: usize) -> String {
+    match nombre.rsplit_once('.') {
+        _ if n < 2 => nombre.to_string(),
+        Some((t, e)) if !t.is_empty() => format!("{t} ({n}).{e}"),
+        _ => format!("{nombre} ({n})"),
     }
 }
 
@@ -5272,22 +5283,32 @@ impl App {
                 Ev::FileHostResolved(id, items) => {
                     // La fila del hoster se sustituye por una fila HTTP por
                     // archivo resuelto; se heredan autor y carpeta de la origen.
-                    let (author, page_url, dir) = match self.idx(id) {
-                        Some(i) => (self.rows[i].author.clone(), self.rows[i].page_url.clone(), self.rows[i].dir.clone()),
+                    let (author, page_url, dir, en) = match self.idx(id) {
+                        Some(i) => {
+                            let r = &self.rows[i];
+                            (r.author.clone(), r.page_url.clone(), r.dir.clone(), self.dir_de(r))
+                        }
                         None => continue,
                     };
                     self.rows.retain(|r| r.id != id);
                     let n = items.len();
                     let mut new_ids = Vec::new();
+                    // Dos con el mismo nombre en la misma carpeta escribirían en
+                    // el mismo `.part`. Sin mayúsculas: para Windows son iguales.
+                    let clave = |d: PathBuf, n: &str| d.join(n).to_string_lossy().to_lowercase();
+                    let mut hay: std::collections::HashSet<String> =
+                        self.rows.iter().map(|r| clave(self.dir_de(r), &r.filename)).collect();
                     for it in items {
                         // Evitar duplicados si ya estaba en cola
                         if self.rows.iter().any(|r| r.url == it.url) {
                             continue;
                         }
                         let name = sanitize(&it.filename, 150);
+                        let va = en.join(&it.carpeta);
+                        let name = (1..).map(|n| numerado(&name, n)).find(|n| hay.insert(clave(va.clone(), n))).unwrap_or(name);
                         self.push_row(&it.url, &page_url, &author, it.engine, name, "", &it.cookie);
                         if let Some(r) = self.rows.last_mut() {
-                            r.dir = dir.clone();
+                            r.dir = if it.carpeta.as_os_str().is_empty() { dir.clone() } else { Some(va) };
                         }
                         new_ids.push(self.next_id);
                     }
@@ -10830,38 +10851,32 @@ async fn run_mega(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSender<
 
     // ---------------- Carpeta pública: expandir en una fila por archivo -------
     //
-    // OJO CON LA CONDICIÓN: solo se expande una carpeta SIN nodo. Un enlace
-    // `/folder/H#K/file/NODE` también parsea como Folder, pero designa UN
-    // archivo concreto, y es justo la forma en que se encola cada archivo al
-    // expandir. Sin el `d.node.is_none()`, cada fila de archivo volvía a listar
-    // la carpeta y se re-expandía a sí misma: la fila se borraba, se recreaba
-    // con otro id, arrancaba y vuelta a empezar. Un bucle infinito que exploraba
-    // sin descargar nunca nada.
-    // Un único match sobre el enlace ya parseado. Antes se parseaba dos veces
-    // y las ramas no cubrían el caso «carpeta con nodo», que es precisamente
-    // como se encola cada archivo al expandir una carpeta.
+    // OJO: cada archivo se encola como `/folder/H#K/file/NODE`, que también
+    // parsea como Folder pero designa UN archivo. Si se volviera a expandir, cada
+    // fila se borraría y se recrearía con otro id en un bucle infinito que
+    // explora sin descargar nunca nada. Por eso decide el listado: lo que no es
+    // carpeta no se expande, y al expandir solo se encolan archivos.
     let (query_link, folder) = match &link {
-        // ---- Carpeta SIN nodo: expandir en una fila por archivo y salir ----
-        //
-        // Solo aquí se expande. Un `/folder/H#K/file/NODE` también es Folder,
-        // pero designa UN archivo; si entrase por esta rama volvería a listar
-        // la carpeta y se re-expandiría a sí mismo en bucle infinito, sin
-        // descargar nunca nada.
-        mega::MegaLink::Folder(d) if d.node.is_none() => {
-            match mega::folder::list_cached(client, d).await {
-                Ok(entries) => {
-                    let items: Vec<HostItem> = entries
-                        .iter()
-                        .filter(|e| !e.is_folder && e.size > 0)
-                        .map(|e| HostItem {
-                            url: format!(
-                                "https://mega.nz/folder/{}#{}/file/{}",
-                                d.handle, d.key_b64, e.handle
-                            ),
-                            filename: e
-                                .relative_path
-                                .to_string_lossy()
-                                .replace(['/', '\\'], "_"),
+        mega::MegaLink::Folder(d) => {
+            let entries = match mega::folder::list_cached(client, d).await {
+                Ok(e) => e,
+                Err(e) => return fallo(&link, &e),
+            };
+            let nodo = d.node.as_deref().map(|n| entries.iter().find(|e| e.handle == n));
+            match nodo {
+                Some(None) => return fallo(&link, &mega::MegaError::NotFound),
+                // Necesita el handle de la carpeta para la API y su PROPIA clave
+                // de 32 bytes: la de la carpeta son 16 y no lo descifra.
+                Some(Some(e)) if !e.is_folder => {
+                    (mega::MegaFileLink { handle: e.handle.clone(), key_b64: e.key_b64() }, Some(d.handle.clone()))
+                }
+                _ => {
+                    let items: Vec<HostItem> = mega::folder::repartir(&entries, d.node.as_deref())
+                        .into_iter()
+                        .map(|(carpeta, e)| HostItem {
+                            url: format!("https://mega.nz/folder/{}#{}/file/{}", d.handle, d.key_b64, e.handle),
+                            filename: e.name.clone(),
+                            carpeta: carpeta.iter().map(|c| sanitize(&c.to_string_lossy(), 80)).collect(),
                             cookie: String::new(),
                             engine: Engine::Mega,
                         })
@@ -10876,35 +10891,6 @@ async fn run_mega(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSender<
                     }
                     let _ = tx.send(Ev::FileHostResolved(spec.id, items));
                     return false;
-                }
-                Err(e) => {
-                    return fallo(&link, &e);
-                }
-            }
-        }
-
-        // ---- Carpeta CON nodo: es UN archivo dentro de la carpeta ----
-        //
-        // Necesita dos cosas: el handle de la carpeta para la API, y su PROPIA
-        // clave de 32 bytes. La de la carpeta son 16 y no sirve para descifrar
-        // un archivo, así que se saca del listado (que está cacheado).
-        mega::MegaLink::Folder(d) => {
-            let node = d.node.clone().unwrap_or_default();
-            match mega::folder::list_cached(client, d).await {
-                Ok(entries) => match entries.iter().find(|e| e.handle == node) {
-                    Some(e) => (
-                        mega::MegaFileLink { handle: node, key_b64: e.key_b64() },
-                        Some(d.handle.clone()),
-                    ),
-                    None => {
-                        let err = mega::MegaError::NotFound;
-                        let _ = tx.send(Ev::ErrorDetail(spec.id, detail(&link, &err)));
-                        let _ = tx.send(Ev::Status(spec.id, Status::Error(err.to_string())));
-                        return false;
-                    }
-                },
-                Err(e) => {
-                    return fallo(&link, &e);
                 }
             }
         }
@@ -13022,6 +13008,7 @@ async fn run_filehost(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSen
                     engine: Engine::Http,
                     url: r.url,
                     filename: r.filename,
+                    carpeta: PathBuf::new(),
                     cookie: r.cookie.unwrap_or_default(),
                 })
                 .collect();
@@ -14336,6 +14323,15 @@ impl App {
     fn aviso_suelto(&mut self, ui: &mut egui::Ui, dentro: impl FnOnce(&mut Self, &mut egui::Ui)) {
         self.cristal_si_hay_fondo(ui, |app, ui| {
             ui.horizontal_wrapped(|ui| dentro(app, ui));
+        });
+    }
+
+    /// Un panel que se despliega. Cerrado, el cristal es solo el de su título;
+    /// abierto, crece hasta cubrir las opciones, que van en letra pequeña y gris
+    /// y sobre una foto no se leían.
+    fn plegable(&mut self, ui: &mut egui::Ui, id: &str, titulo: &str, dentro: impl FnOnce(&mut Self, &mut egui::Ui)) {
+        self.cristal_si_hay_fondo(ui, |app, ui| {
+            egui::CollapsingHeader::new(RichText::new(titulo).size(12.5).color(MUTED())).id_source(id).show(ui, |ui| dentro(app, ui));
         });
     }
 

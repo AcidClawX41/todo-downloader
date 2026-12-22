@@ -28,6 +28,9 @@ pub struct MegaFolderLink {
     pub key_b64: String,
     /// Nodo concreto dentro de la carpeta (`/folder/H#K/file/NODE`)
     pub node: Option<String>,
+    /// El nodo es una carpeta de dentro (`/folder/H#K/folder/NODE`): lo que da
+    /// el navegador al entrar en ella.
+    pub subcarpeta: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +47,10 @@ impl MegaLink {
         match self {
             MegaLink::File(f) => format!("https://mega.nz/file/{}#{}", f.handle, f.key_b64),
             MegaLink::Folder(d) => match &d.node {
-                Some(n) => format!("https://mega.nz/folder/{}#{}/file/{}", d.handle, d.key_b64, n),
+                Some(n) => {
+                    let que = if d.subcarpeta { "folder" } else { "file" };
+                    format!("https://mega.nz/folder/{}#{}/{que}/{n}", d.handle, d.key_b64)
+                }
                 None => format!("https://mega.nz/folder/{}#{}", d.handle, d.key_b64),
             },
         }
@@ -115,7 +121,7 @@ fn split_url(url: &str) -> Option<(String, String, String)> {
 ///
 /// Formatos admitidos, ambos verificados contra implementaciones reales:
 ///   moderno: https://mega.nz/file/HANDLE#KEY
-///            https://mega.nz/folder/HANDLE#KEY[/file/NODE]
+///            https://mega.nz/folder/HANDLE#KEY[/folder/NODE][/file/NODE]
 ///   antiguo: https://mega.nz/#!HANDLE!KEY
 ///            https://mega.nz/#F!HANDLE!KEY
 pub fn parse(url: &str) -> Result<MegaLink> {
@@ -127,7 +133,7 @@ pub fn parse(url: &str) -> Result<MegaLink> {
 
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
 
-    // ---- Formato moderno: /file/H#K  y  /folder/H#K[/file/N] ----
+    // ---- Formato moderno: /file/H#K  y  /folder/H#K[/folder/N][/file/N] ----
     if let Some(kind) = segs.first() {
         if *kind == "file" || *kind == "folder" {
             let handle = segs.get(1).copied().unwrap_or("");
@@ -138,21 +144,23 @@ pub fn parse(url: &str) -> Result<MegaLink> {
                 return Err(MegaError::MissingKey);
             }
             let is_folder = *kind == "folder";
-            // Solo las carpetas admiten sufijo en el fragmento: KEY/file/NODE.
+            // Solo las carpetas admiten sufijo en el fragmento: KEY/file/NODE,
+            // KEY/folder/NODE o los dos, y entonces manda el último.
             // En un enlace de archivo, cualquier '/' sobra — y aceptarlo
             // descartando lo que venga detrás dejaba pasar basura en silencio.
-            let (key, node) = match fragment.split_once('/') {
+            let (key, node, subcarpeta) = match fragment.split_once('/') {
                 Some(_) if !is_folder => {
                     return Err(MegaError::InvalidKey);
                 }
-                Some((k, rest)) => match rest.strip_prefix("file/") {
-                    Some(n) => (k, Some(n.to_string())),
+                Some((k, rest)) => match rest.trim_end_matches('/').split('/').collect::<Vec<_>>()[..] {
+                    ["file", n] | ["folder", _, "file", n] => (k, Some(n.to_string()), false),
+                    ["folder", n] => (k, Some(n.to_string()), true),
                     // Sufijo desconocido: mejor rechazar que ignorarlo
-                    None => return Err(MegaError::UnsupportedLinkType),
+                    _ => return Err(MegaError::UnsupportedLinkType),
                 },
-                None => (fragment.as_str(), None),
+                None => (fragment.as_str(), None, false),
             };
-            return build(is_folder, handle, key, node);
+            return build(is_folder, handle, key, node, subcarpeta);
         }
     }
 
@@ -175,13 +183,14 @@ pub fn parse(url: &str) -> Result<MegaLink> {
         if key.is_empty() {
             return Err(MegaError::MissingKey);
         }
-        return build(is_folder, handle, key, node);
+        // Aquí no se dice si el nodo es archivo o carpeta: lo dirá el listado.
+        return build(is_folder, handle, key, node, false);
     }
 
     Err(MegaError::UnsupportedLinkType)
 }
 
-fn build(is_folder: bool, handle: &str, key: &str, node: Option<String>) -> Result<MegaLink> {
+fn build(is_folder: bool, handle: &str, key: &str, node: Option<String>, subcarpeta: bool) -> Result<MegaLink> {
     if handle.len() > MAX_HANDLE || !is_b64url(handle) {
         return Err(MegaError::InvalidUrl("identificador con formato inesperado"));
     }
@@ -201,6 +210,7 @@ fn build(is_folder: bool, handle: &str, key: &str, node: Option<String>) -> Resu
             handle: handle.to_string(),
             key_b64: key.to_string(),
             node,
+            subcarpeta,
         }))
     } else {
         Ok(MegaLink::File(MegaFileLink {

@@ -346,6 +346,21 @@ mod tests {
         assert_ne!(carpeta.canonical(), archivo.canonical());
     }
 
+    /// Lo que da el navegador al entrar en una carpeta de dentro.
+    #[test]
+    fn parsea_el_enlace_a_una_carpeta_de_dentro() {
+        let u = "https://mega.nz/folder/FOLDER01#LLAVE/folder/SUB00001";
+        let MegaLink::Folder(d) = parse(u).unwrap() else { panic!("debería ser una carpeta") };
+        assert_eq!((d.key_b64.as_str(), d.node.as_deref(), d.subcarpeta), ("LLAVE", Some("SUB00001"), true));
+        assert_eq!(canonicalize(u).as_deref(), Some(u));
+        assert_eq!(canonicalize(&format!("{u}/")).as_deref(), Some(u));
+        // Un archivo abierto desde ella es ese archivo.
+        assert_eq!(canonicalize(&format!("{u}/file/NODE0001")).unwrap(), "https://mega.nz/folder/FOLDER01#LLAVE/file/NODE0001");
+        for malo in ["/folder/", "/folder/A/folder/B/C", "/otra/A", "/folder/a b"] {
+            assert!(parse(&format!("https://mega.nz/folder/FOLDER01#LLAVE{malo}")).is_err(), "{malo}");
+        }
+    }
+
     #[test]
     fn parsea_formatos_antiguos() {
         let f = parse("https://mega.nz/#!ABC12345!LLAVE").unwrap();
