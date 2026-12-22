@@ -6,11 +6,14 @@ on:
     branches: [main, master]
     tags: ["v*"]
   pull_request:
+  # The "Run workflow" button, on main, builds and publishes the version in
+  # Cargo.toml: no tag to push by hand.
   workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
 
 jobs:
   # ---------------------------------------------------------------
@@ -167,7 +170,7 @@ jobs:
       # when building a tag: a Setup for an untagged commit has no version
       # worth putting in a filename.
       - name: Read version from Cargo.toml
-        if: runner.os == 'Windows' && startsWith(github.ref, 'refs/tags/v')
+        if: runner.os == 'Windows' && env.PUBLISH == 'true'
         id: ver
         shell: bash
         run: |
@@ -179,7 +182,7 @@ jobs:
           # A tag that disagrees with Cargo.toml means the bump was forgotten;
           # better to fail here than to publish a mislabelled installer.
           TAG="${GITHUB_REF_NAME#v}"
-          if [ "$TAG" != "$V" ]; then
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$TAG" != "$V" ]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $V"
             exit 1
           fi
@@ -203,7 +206,7 @@ jobs:
       # red in the run and gets fixed in a patch; a missing Windows binary
       # is a broken release.
       - name: Build installer (Inno Setup)
-        if: runner.os == 'Windows' && startsWith(github.ref, 'refs/tags/v')
+        if: runner.os == 'Windows' && env.PUBLISH == 'true'
         continue-on-error: true
         shell: pwsh
         run: |
@@ -217,7 +220,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
 
       - name: Add installer to the artifact set
-        if: runner.os == 'Windows' && startsWith(github.ref, 'refs/tags/v')
+        if: runner.os == 'Windows' && env.PUBLISH == 'true'
         continue-on-error: true
         shell: bash
         run: |
@@ -241,12 +244,28 @@ jobs:
     name: Publish release
     needs: build
     timeout-minutes: 20
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # From the button there is no tag in the ref, so it comes from Cargo.toml.
+      # If that tag exists already, the program must be the same one: a release
+      # never gets binaries of different code from the one its tag shows.
+      - name: Which release
+        id: rel
+        run: |
+          TAG="v$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null &&
+             ! git diff --quiet "refs/tags/$TAG" HEAD -- src vendor assets installer build.rs Cargo.toml Cargo.lock; then
+            echo "::error::The program changed since $TAG: raise the version in Cargo.toml"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Download all binaries
         uses: actions/download-artifact@v4
@@ -265,8 +284,22 @@ jobs:
       - name: Attach binaries to the release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.rel.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           files: artifacts/*
           draft: false
+
+      # The notes must not offer a file that is not there.
+      - name: Say that Apple Silicon is missing
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.rel.outputs.tag }}
+        run: |
+          [ ! -f artifacts/todo-downloader-macos-aarch64 ] || exit 0
+          gh release view "$TAG" --json body --jq .body > notes.md
+          sed -E 's/^\|([^|]*)\| `todo-downloader-macos-aarch64` \|/|\1| Not available until further notice, for technical problems |/' notes.md > new.md
+          cmp -s notes.md new.md || gh release edit "$TAG" --notes-file new.md
 
       # VirusTotal report for every published binary.
       #
