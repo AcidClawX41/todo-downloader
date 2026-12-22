@@ -1,6 +1,6 @@
 ﻿TODO DOWNLOADER — TERMS OF USE AND DISCLAIMER
 
-Version 1.9.0 — Copyright (c) 2026 Eric Valls Gramunt
+Version 2.0.0 — Copyright (c) 2026 Eric Valls Gramunt
 
 Please read this before installing. By choosing "I accept" you confirm that
 you have read and understood these terms. If you do not accept them, cancel
@@ -11,7 +11,7 @@ this installation and delete the downloaded files.
 
 Todo Downloader is a general-purpose download manager. It retrieves files
 over HTTP, from public links on file-hosting services, from the BitTorrent
-network, and — by driving separate third-party programs — from video and
+and eDonkey2000 (eMule) networks, and — by driving separate third-party programs — from video and
 gallery websites.
 
 It is a tool. Like a web browser, an FTP client or a command-line downloader,
@@ -127,6 +127,7 @@ of it and are NOT distributed with it:
   - gallery-dl    (GPL-2.0)        gallery extraction
   - ffmpeg        (LGPL/GPL)       merging audio and video
   - cyberdrop-dl  (GPL-3.0)        optional, for certain file hosts
+  - Deno          (MIT)            optional, for some YouTube qualities
 
 When you ask for them from within the application, they are downloaded from
 their official distribution points, at your request, and executed as separate
@@ -135,31 +136,34 @@ author of Todo Downloader is not their author, does not endorse them, does
 not control what they do, and provides no warranty in respect of them.
 
 BitTorrent support is provided by the librqbit library (Apache-2.0), which is
-compiled into this program.
+compiled into this program. The eDonkey2000 client is part of this program and
+has no relation to the eMule or aMule projects.
 
 
-7. BITTORRENT IN PARTICULAR
+7. BITTORRENT AND EMULE IN PARTICULAR
 
-While a torrent is active, this program does not only download: it also
-UPLOADS data to other participants in the swarm. That is how the protocol
-works and it cannot be otherwise while participating.
+While a torrent or an eMule download is active, this program does not only download: it also
+UPLOADS data to other participants. That is how these networks work and it
+cannot be otherwise while participating.
 
 This means that (i) your IP address is visible to every other participant and
 to anyone monitoring the swarm, and (ii) depending on the material, you may
 be making it available to the public, which in many jurisdictions is a
 distinct and more serious act than downloading it. Consider this carefully
-before using the Torrent tab.
+before using the Torrent and eMule tabs.
 
 
 8. PRIVACY
 
-This program contains no telemetry, no analytics, no crash reporting and no
-automatic update check. It opens no connection that you have not asked it to
-open, other than downloading the optional helper programs listed in section 6
-when you explicitly request them.
+This program contains no telemetry, no analytics and no crash reporting. Once
+a day at most, it asks GitHub which is the latest published version, sends no
+data of yours in doing so and installs nothing; it can be turned off in
+Settings. GitHub sees your IP address, as in any visit. Other than that, it
+opens no connection that you have not asked it to open, including the download
+of the optional helper programs listed in section 6.
 
 Any credentials or session cookies you provide are stored on your own
-computer, in your own user profile, and are never transmitted anywhere except
+computer, in your own user profile or in the operating system's keyring, and are never transmitted anywhere except
 to the site they belong to. Passwords entered for the in-application sign-in
 are destroyed as soon as the request that uses them returns and are never
 written to disk. Full details are published in SECURITY.md in the source

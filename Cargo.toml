@@ -1,6 +1,6 @@
 [package]
 name = "todo-downloader"
-version = "1.9.0"
+version = "2.0.0"
 build = "build.rs"
 edition = "2021"
 description = "Todo Downloader - Lightweight, bloat-free download manager (JDownloader2 alternative)"
@@ -15,7 +15,9 @@ categories = ["command-line-utilities", "multimedia"]
 eframe = { version = "0.28", features = ["persistence"] }
 egui_extras = "0.28"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "time", "process", "io-util", "net", "sync"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "gzip", "json", "socks"] }
+# Con los certificados propios Y los del sistema: un antivirus que revisa el
+# HTTPS, o la red de una empresa, firma con uno que solo conoce el sistema.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "stream", "gzip", "json", "socks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rfd = "0.14"

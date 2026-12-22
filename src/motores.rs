@@ -165,6 +165,19 @@ fn relevar(nuevo: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Para las pruebas que salen a internet. `TD_CA` añade certificados raíz, para
+/// redes que ponen el suyo.
+#[cfg(test)]
+pub fn cliente_de_prueba() -> reqwest::Client {
+    let mut c = reqwest::Client::builder().user_agent("TodoDownloader");
+    if let Some(ca) = std::env::var_os("TD_CA") {
+        for x in reqwest::Certificate::from_pem_bundle(&std::fs::read(ca).unwrap()).unwrap() {
+            c = c.add_root_certificate(x);
+        }
+    }
+    c.build().unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,19 +220,12 @@ mod tests {
     }
 
     /// `cargo test -- --ignored los_motores_de_verdad`: baja los de verdad.
-    /// `TD_CA` añade un certificado raíz, para redes que ponen el suyo.
     #[tokio::test]
     #[ignore]
     async fn los_motores_de_verdad_pasan_la_comprobacion() {
         let d = std::env::temp_dir().join(format!("td-motores-red-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        let mut c = reqwest::Client::builder();
-        if let Some(ca) = std::env::var_os("TD_CA") {
-            for x in reqwest::Certificate::from_pem_bundle(&std::fs::read(ca).unwrap()).unwrap() {
-                c = c.add_root_certificate(x);
-            }
-        }
-        let c = c.build().unwrap();
+        let c = cliente_de_prueba();
         let y = d.join("yt-dlp");
         assert!(instalar(&c, crate::ytdlp_release_url(), &y, |_| {}).await.unwrap());
         let deno = crate::motor_js::paquete().unwrap();
