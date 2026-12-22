@@ -645,8 +645,8 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
             "The gallery is listed in Profile: press Analyze to see its photos and pick which to fetch."
         ),
         "profile.eh_note" => entry!(
-            "▸ E-Hentai: se listan las fotos de la galería y eliges cuáles, sin torrent. Con tu cuenta de e-hentai.org se bajan los ORIGINALES («Usar cookies del navegador», o un cookies.txt en Ajustes si usas Chrome o Edge en Windows, que no dejan leer las suyas); sin ella, la versión de 1280 px que enseña la web. Si pegas una foto suelta, se abre su galería con esa foto marcada.",
-            "▸ E-Hentai: the gallery's photos are listed and you pick which, no torrent. With your e-hentai.org account you get the ORIGINALS («Use browser cookies», or a cookies.txt in Settings if you use Chrome or Edge on Windows, which do not let theirs be read); without it, the 1280 px version the site shows. Paste a single photo and its gallery opens with that photo ticked."
+            "▸ E-Hentai: se listan las fotos de la galería y eliges cuáles, sin torrent. Con tu cuenta de e-hentai.org se bajan los ORIGINALES («Usar cookies del navegador», o un cookies.txt en Ajustes si usas Chrome o Edge en Windows, que no dejan leer las suyas); sin ella, la copia que enseña la web, reducida o más comprimida. Si pegas una foto suelta, se abre su galería con esa foto marcada.",
+            "▸ E-Hentai: the gallery's photos are listed and you pick which, no torrent. With your e-hentai.org account you get the ORIGINALS («Use browser cookies», or a cookies.txt in Settings if you use Chrome or Edge on Windows, which do not let theirs be read); without it, the copy the site shows, reduced or more compressed. Paste a single photo and its gallery opens with that photo ticked."
         ),
         "queue.threads" => entry!(
             "Threads se lista en Perfil: pulsa Analizar para ver sus fotos y vídeos y elegir qué bajar.",
@@ -1258,7 +1258,7 @@ pub fn eh_galeria(lang: Lang, d: &crate::ehentai::Datos, con_sesion: bool) -> St
             if con_sesion {
                 "✔ Con tu sesión se bajan los originales. Cada uno gasta del cupo de tu cuenta de E-Hentai."
             } else {
-                "⚠ Sin tu sesión se baja la versión que enseña la web, de 1280 px como mucho. Los originales piden cuenta: entra en e-hentai.org en tu navegador, marca «Usar cookies del navegador» (con Chrome o Edge en Windows, un cookies.txt en Ajustes) y analiza otra vez."
+                "⚠ Sin tu sesión se baja la copia que enseña la web: de 1280 px de ancho como mucho, y más comprimida. Los originales piden cuenta: entra en e-hentai.org en tu navegador, marca «Usar cookies del navegador» (con Chrome o Edge en Windows, un cookies.txt en Ajustes) y analiza otra vez."
             },
         ),
         Lang::En => format!(
@@ -1268,7 +1268,7 @@ pub fn eh_galeria(lang: Lang, d: &crate::ehentai::Datos, con_sesion: bool) -> St
             if con_sesion {
                 "✔ With your session you get the originals. Each one uses up some of your E-Hentai account's quota."
             } else {
-                "⚠ Without your session you get the version the site shows, 1280 px at most. The originals need an account: sign in to e-hentai.org on your browser, tick «Use browser cookies» (with Chrome or Edge on Windows, a cookies.txt in Settings) and analyze again."
+                "⚠ Without your session you get the copy the site shows: 1280 px wide at most, and more compressed. The originals need an account: sign in to e-hentai.org on your browser, tick «Use browser cookies» (with Chrome or Edge on Windows, a cookies.txt in Settings) and analyze again."
             },
         ),
     }
@@ -1292,14 +1292,17 @@ pub enum EhReducida {
     Dice(String),
 }
 
-pub fn eh_reducida(lang: Lang, ancho: u32, original: &str, m: &EhReducida) -> String {
+pub fn eh_reducida(lang: Lang, web: &crate::ehentai::Imagen, original: &crate::ehentai::Imagen, m: &EhReducida) -> String {
+    // Con el peso: hay fotos en las que las dos versiones miden lo mismo.
+    let v = |i: &crate::ehentai::Imagen| format!("{}×{}, {}", i.ancho, i.alto, crate::hf::tam_legible(i.bytes));
+    let (web, original) = (v(web), v(original));
     match (lang, m) {
-        (Lang::Es, EhReducida::SinSesion) => format!("E-Hentai: guardada a {ancho} px. El original ({original}) pide tu cuenta de e-hentai.org: cookies del navegador, o un cookies.txt en Ajustes."),
-        (Lang::En, EhReducida::SinSesion) => format!("E-Hentai: saved at {ancho} px. The original ({original}) needs your e-hentai.org account: browser cookies, or a cookies.txt in Settings."),
-        (Lang::Es, EhReducida::SesionNoVale) => format!("E-Hentai: guardada a {ancho} px. Tu sesión no vale para el original ({original}): vuelve a entrar en e-hentai.org (y exporta otra vez el cookies.txt, si usas uno)."),
-        (Lang::En, EhReducida::SesionNoVale) => format!("E-Hentai: saved at {ancho} px. Your session is not valid for the original ({original}): sign in to e-hentai.org again (and export the cookies.txt again, if you use one)."),
-        (Lang::Es, EhReducida::Dice(t)) => format!("E-Hentai: guardada a {ancho} px. No ha dado el original ({original}): {t}"),
-        (Lang::En, EhReducida::Dice(t)) => format!("E-Hentai: saved at {ancho} px. It did not give the original ({original}): {t}"),
+        (Lang::Es, EhReducida::SinSesion) => format!("E-Hentai: guardada la copia de la web ({web}). El original ({original}) pide tu cuenta de e-hentai.org: cookies del navegador, o un cookies.txt en Ajustes."),
+        (Lang::En, EhReducida::SinSesion) => format!("E-Hentai: saved the site's copy ({web}). The original ({original}) needs your e-hentai.org account: browser cookies, or a cookies.txt in Settings."),
+        (Lang::Es, EhReducida::SesionNoVale) => format!("E-Hentai: guardada la copia de la web ({web}). Tu sesión no vale para el original ({original}): vuelve a entrar en e-hentai.org (y exporta otra vez el cookies.txt, si usas uno)."),
+        (Lang::En, EhReducida::SesionNoVale) => format!("E-Hentai: saved the site's copy ({web}). Your session is not valid for the original ({original}): sign in to e-hentai.org again (and export the cookies.txt again, if you use one)."),
+        (Lang::Es, EhReducida::Dice(t)) => format!("E-Hentai: guardada la copia de la web ({web}). No ha dado el original ({original}): {t}"),
+        (Lang::En, EhReducida::Dice(t)) => format!("E-Hentai: saved the site's copy ({web}). It did not give the original ({original}): {t}"),
     }
 }
 

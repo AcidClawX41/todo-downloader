@@ -404,7 +404,7 @@ fn avisar_reducida(tx: &UnboundedSender<Ev>, foto: &Foto, original: &ehentai::Im
         Some(SinOriginal::Sesion) => i18n::EhReducida::SesionNoVale,
         Some(SinOriginal::Dice(t)) => i18n::EhReducida::Dice(t),
     };
-    let texto = i18n::eh_reducida(i18n::lang(), foto.web.ancho, &format!("{}×{}", original.ancho, original.alto), &motivo);
+    let texto = i18n::eh_reducida(i18n::lang(), &foto.web, original, &motivo);
     let clave = format!("{motivo:?}");
     if DICHO.lock().is_ok_and(|mut d| !d.contains(&clave) && { d.push(clave); true }) {
         let _ = tx.send(Ev::Toast(texto));
