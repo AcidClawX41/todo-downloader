@@ -391,73 +391,68 @@ impl App {
     fn emule_tarjeta(&mut self, ui: &mut egui::Ui, v: &Vista) {
         let Some(m) = self.emule.motor.clone() else { return };
         let progreso = v.bajado as f32 / v.bytes.max(1) as f32;
-        egui::Frame::none()
-            .fill(CARD())
-            .rounding(Rounding::same(12.0))
-            .inner_margin(Margin::symmetric(16.0, 12.0))
-            .stroke(Stroke::new(1.0f32, CARD_HOVER()))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width().min(880.0));
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        self.emule_botones(ui, v, &m);
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(egui::Label::new(RichText::new(&v.nombre).size(14.0).color(TEXT()).strong()).truncate());
-                        });
+        self.cristal(ui, Margin::symmetric(16.0, 12.0), |app, ui| {
+            ui.set_width(ui.available_width().min(880.0));
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    app.emule_botones(ui, v, &m);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&v.nombre).size(14.0).color(TEXT()).strong()).truncate());
                     });
                 });
-                ui.add_space(6.0);
-                ui.add(egui::ProgressBar::new(progreso).desired_height(7.0).fill(if v.acabada { GREEN() } else { ACCENT() }));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    use motor::Estado as E;
-                    let (texto, color) = match &v.estado {
-                        E::Buscando => (msg_lang("Buscando a quien lo tenga", "Looking for someone who has it").to_string(), MUTED()),
-                        E::Esperando(n, p) => (i18n::emule_en_cola(*n, *p), AMBER()),
-                        E::Bajando => (msg_lang("Descargando", "Downloading").into(), CYAN()),
-                        E::Comprobando => (msg_lang("Comprobando", "Checking").into(), MUTED()),
-                        E::Pausada => (msg_lang("En pausa", "Paused").into(), AMBER()),
-                        E::Compartiendo => (msg_lang("Entero, compartiendo", "Complete, sharing").into(), GREEN()),
-                        E::Acabada => (msg_lang("Entero", "Complete").into(), GREEN()),
-                        E::Error(_) => (msg_lang("Error", "Error").into(), RED()),
-                    };
-                    torrents_ui::chip(ui, texto, color);
-                    if !matches!(v.estado, E::Pausada | E::Acabada | E::Error(_)) {
-                        torrents_ui::chip(ui, i18n::semillas(v.enteras), if v.enteras > 0 { GREEN() } else { MUTED() });
-                        torrents_ui::chip(ui, i18n::clientes(v.a_trozos), if v.a_trozos > 0 { CYAN() } else { MUTED() });
-                        if v.por_ver > 0 && !v.acabada {
-                            torrents_ui::chip(ui, i18n::emule_por_ver(v.por_ver), MUTED());
-                        }
-                        if v.v_baja > 0.0 && !v.acabada {
-                            torrents_ui::chip(ui, format!("↓ {}/s", fmt_size(v.v_baja)), CYAN());
-                            torrents_ui::chip(ui, format!("⏱ {}", fmt_eta(v.bytes.saturating_sub(v.bajado) as f64 / v.v_baja)), MUTED());
-                        }
-                        if v.v_sube > 0.0 {
-                            torrents_ui::chip(ui, format!("↑ {}/s", fmt_size(v.v_sube)), MUTED());
-                        }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let t = format!("{} / {}   ·   ↑ {}", fmt_size(v.bajado as f64), fmt_size(v.bytes as f64), fmt_size(v.subido as f64));
-                        ui.label(RichText::new(t).size(11.5).color(MUTED()));
-                    });
-                });
-                if let motor::Estado::Error(e) = &v.estado {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(e).size(11.0).color(RED()));
-                }
-                ui.add_space(6.0);
-                let abierto = self.emule.detalle == Some(v.hash);
-                let titulo = RichText::new(msg_lang("Semillas y clientes", "Seeders & leechers")).size(12.0);
-                if ui.selectable_label(abierto, titulo).clicked() {
-                    self.emule.detalle = (!abierto).then_some(v.hash);
-                }
-                if abierto {
-                    let e = &mut self.emule;
-                    e.pares.mirar(emule::archivo::en_hex(&v.hash), || m.gente(&v.hash));
-                    torrents_ui::tabla_pares(ui, &e.pares.lista, &mut e.banderas, msg_lang("CÓMO VA", "STATUS"));
-                }
             });
+            ui.add_space(6.0);
+            ui.add(egui::ProgressBar::new(progreso).desired_height(7.0).fill(if v.acabada { GREEN() } else { ACCENT() }));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                use motor::Estado as E;
+                let (texto, color) = match &v.estado {
+                    E::Buscando => (msg_lang("Buscando a quien lo tenga", "Looking for someone who has it").to_string(), MUTED()),
+                    E::Esperando(n, p) => (i18n::emule_en_cola(*n, *p), AMBER()),
+                    E::Bajando => (msg_lang("Descargando", "Downloading").into(), CYAN()),
+                    E::Comprobando => (msg_lang("Comprobando", "Checking").into(), MUTED()),
+                    E::Pausada => (msg_lang("En pausa", "Paused").into(), AMBER()),
+                    E::Compartiendo => (msg_lang("Entero, compartiendo", "Complete, sharing").into(), GREEN()),
+                    E::Acabada => (msg_lang("Entero", "Complete").into(), GREEN()),
+                    E::Error(_) => (msg_lang("Error", "Error").into(), RED()),
+                };
+                torrents_ui::chip(ui, texto, color);
+                if !matches!(v.estado, E::Pausada | E::Acabada | E::Error(_)) {
+                    torrents_ui::chip(ui, i18n::semillas(v.enteras), if v.enteras > 0 { GREEN() } else { MUTED() });
+                    torrents_ui::chip(ui, i18n::clientes(v.a_trozos), if v.a_trozos > 0 { CYAN() } else { MUTED() });
+                    if v.por_ver > 0 && !v.acabada {
+                        torrents_ui::chip(ui, i18n::emule_por_ver(v.por_ver), MUTED());
+                    }
+                    if v.v_baja > 0.0 && !v.acabada {
+                        torrents_ui::chip(ui, format!("↓ {}/s", fmt_size(v.v_baja)), CYAN());
+                        torrents_ui::chip(ui, format!("⏱ {}", fmt_eta(v.bytes.saturating_sub(v.bajado) as f64 / v.v_baja)), MUTED());
+                    }
+                    if v.v_sube > 0.0 {
+                        torrents_ui::chip(ui, format!("↑ {}/s", fmt_size(v.v_sube)), MUTED());
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let t = format!("{} / {}   ·   ↑ {}", fmt_size(v.bajado as f64), fmt_size(v.bytes as f64), fmt_size(v.subido as f64));
+                    ui.label(RichText::new(t).size(11.5).color(MUTED()));
+                });
+            });
+            if let motor::Estado::Error(e) = &v.estado {
+                ui.add_space(4.0);
+                ui.label(RichText::new(e).size(11.0).color(RED()));
+            }
+            ui.add_space(6.0);
+            let abierto = app.emule.detalle == Some(v.hash);
+            let titulo = RichText::new(msg_lang("Semillas y clientes", "Seeders & leechers")).size(12.0);
+            if ui.selectable_label(abierto, titulo).clicked() {
+                app.emule.detalle = (!abierto).then_some(v.hash);
+            }
+            if abierto {
+                let e = &mut app.emule;
+                e.pares.mirar(emule::archivo::en_hex(&v.hash), || m.gente(&v.hash));
+                torrents_ui::tabla_pares(ui, &e.pares.lista, &mut e.banderas, msg_lang("ESTADO", "STATUS"));
+            }
+        });
     }
 
     fn emule_botones(&mut self, ui: &mut egui::Ui, v: &Vista, m: &Motor) {
@@ -633,7 +628,9 @@ impl App {
             });
         });
         ui.add_space(6.0);
-        self.emule_tabla(ui);
+        // Con algo detrás: sobre una imagen de fondo, la cabecera y una de cada
+        // dos filas no llevan color propio y no había quien las leyera.
+        self.cristal(ui, Margin { left: 16.0, right: 6.0, top: 8.0, bottom: 12.0 }, |app, ui| app.emule_tabla(ui));
     }
 
     fn emule_tabla(&mut self, ui: &mut egui::Ui) {
@@ -693,18 +690,21 @@ impl App {
                         ui.label(RichText::new(fmt_size(h.bytes as f64)).size(12.0).color(MUTED()));
                     });
                     let ayuda = i18n::emule_reparto(h.sin_saber as usize);
-                    let mut cifra = |n: Option<u32>, color| {
+                    let mut cifra = |n: Option<u32>, mas: &str, color| {
                         fila.col(|ui| {
-                            let r = ui.label(RichText::new(n.map_or("—".into(), |n| n.to_string())).size(12.0).color(if n.unwrap_or(0) > 0 { color } else { MUTED() }));
+                            let r = ui.label(RichText::new(n.map_or("—".into(), |n| format!("{n}{mas}"))).size(12.0).color(if n.unwrap_or(0) > 0 { color } else { MUTED() }));
                             if h.sin_saber > 0 {
                                 r.on_hover_text(&ayuda);
                             }
                         });
                     };
                     let r = h.reparto();
-                    cifra(r.map(|r| r.0), GREEN());
-                    cifra(r.map(|r| r.1), CYAN());
-                    cifra(Some(h.fuentes), if h.fuentes > 4 { GREEN() } else { AMBER() });
+                    // De los que no se sabe, cualquiera podría ser semilla: «0» a secas
+                    // era decir que no hay ninguna.
+                    let mas = if h.sin_saber > 0 { "+" } else { "" };
+                    cifra(r.map(|r| r.0), mas, GREEN());
+                    cifra(r.map(|r| r.1), mas, CYAN());
+                    cifra(Some(h.fuentes), "", if h.fuentes > 4 { GREEN() } else { AMBER() });
                     fila.col(|ui| {
                         if vistas.iter().any(|v| v.hash == h.hash) {
                             ui.label("✅").on_hover_text(msg_lang("Está en Descargas", "It is in Downloads"));

@@ -513,102 +513,97 @@ impl App {
         };
         let compartido = self.torrent_ui.compartido.sumar(&hash, if snap.state == State::Live { snap.uploaded } else { 0 });
 
-        egui::Frame::none()
-            .fill(CARD())
-            .rounding(Rounding::same(12.0))
-            .inner_margin(Margin::symmetric(16.0, 12.0))
-            .stroke(Stroke::new(1.0f32, CARD_HOVER()))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width().min(880.0));
-                ui.horizontal(|ui| {
-                    let name: String = h.display_name().chars().take(72).collect();
-                    ui.label(RichText::new(name).size(14.0).color(TEXT()).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.torrent_botones(ui, h, &snap));
-                });
-                ui.add_space(6.0);
-                ui.add(
-                    egui::ProgressBar::new(snap.progress)
-                        .desired_height(7.0)
-                        .fill(if snap.finished { GREEN() } else { ACCENT() }),
-                );
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let (texto, color) = match snap.state {
-                        State::Initializing => (msg_lang("Comprobando", "Checking"), MUTED()),
-                        State::Live if snap.finished => (t(lang, "torrent.state_seeding"), GREEN()),
-                        State::Live => (t(lang, "torrent.state_down"), CYAN()),
-                        State::Paused if snap.finished => (msg_lang("Entero, sin compartir", "Complete, not sharing"), MUTED()),
-                        State::Paused => (t(lang, "status.paused"), AMBER()),
-                        State::Error => (t(lang, "status.error"), RED()),
-                    };
-                    chip(ui, texto.to_string(), color);
-                    if snap.state == State::Live {
-                        chip(ui, i18n::semillas(snap.semillas), if snap.semillas > 0 { GREEN() } else { MUTED() });
-                        chip(ui, i18n::clientes(snap.clientes), if snap.clientes > 0 { CYAN() } else { MUTED() });
-                        if !snap.finished {
-                            chip(ui, format!("↓ {}/s", fmt_size(baja)), CYAN());
-                            let falta = snap.total.saturating_sub(snap.downloaded) as f64;
-                            chip(ui, format!("⏱ {}", if baja > 1.0 { fmt_eta(falta / baja) } else { "—".into() }), MUTED());
-                        }
-                        if snap.sube > 0.0 {
-                            chip(ui, format!("↑ {}/s", fmt_size(snap.sube)), MUTED());
-                        }
+        self.cristal(ui, Margin::symmetric(16.0, 12.0), |app, ui| {
+            ui.set_width(ui.available_width().min(880.0));
+            ui.horizontal(|ui| {
+                let name: String = h.display_name().chars().take(72).collect();
+                ui.label(RichText::new(name).size(14.0).color(TEXT()).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| app.torrent_botones(ui, h, &snap));
+            });
+            ui.add_space(6.0);
+            ui.add(
+                egui::ProgressBar::new(snap.progress)
+                    .desired_height(7.0)
+                    .fill(if snap.finished { GREEN() } else { ACCENT() }),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (texto, color) = match snap.state {
+                    State::Initializing => (msg_lang("Comprobando", "Checking"), MUTED()),
+                    State::Live if snap.finished => (t(lang, "torrent.state_seeding"), GREEN()),
+                    State::Live => (t(lang, "torrent.state_down"), CYAN()),
+                    State::Paused if snap.finished => (msg_lang("Entero, sin compartir", "Complete, not sharing"), MUTED()),
+                    State::Paused => (t(lang, "status.paused"), AMBER()),
+                    State::Error => (t(lang, "status.error"), RED()),
+                };
+                chip(ui, texto.to_string(), color);
+                if snap.state == State::Live {
+                    chip(ui, i18n::semillas(snap.semillas), if snap.semillas > 0 { GREEN() } else { MUTED() });
+                    chip(ui, i18n::clientes(snap.clientes), if snap.clientes > 0 { CYAN() } else { MUTED() });
+                    if !snap.finished {
+                        chip(ui, format!("↓ {}/s", fmt_size(baja)), CYAN());
+                        let falta = snap.total.saturating_sub(snap.downloaded) as f64;
+                        chip(ui, format!("⏱ {}", if baja > 1.0 { fmt_eta(falta / baja) } else { "—".into() }), MUTED());
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let ratio = compartido as f64 / snap.total.max(1) as f64;
-                        ui.label(
-                            RichText::new(format!(
-                                "{} / {}   ·   ↑ {} ({ratio:.2})",
-                                fmt_size(snap.downloaded as f64),
-                                fmt_size(snap.total as f64),
-                                fmt_size(compartido as f64)
-                            ))
-                            .size(11.5)
-                            .color(MUTED()),
-                        );
-                    });
-                });
-                if let Some(err) = &snap.error {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(err).size(11.0).color(RED()));
+                    if snap.sube > 0.0 {
+                        chip(ui, format!("↑ {}/s", fmt_size(snap.sube)), MUTED());
+                    }
                 }
-
-                let abierto = self.torrent_ui.abierto.as_ref().filter(|(a, _)| *a == hash).map(|(_, d)| *d);
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    for (d, texto) in [
-                        (Detalle::Pares, msg_lang("Semillas y clientes", "Seeders & leechers")),
-                        (Detalle::Archivos, msg_lang("Archivos", "Files")),
-                    ] {
-                        if ui.selectable_label(abierto == Some(d), RichText::new(texto).size(12.0)).clicked() {
-                            self.torrent_ui.abierto = (abierto != Some(d)).then(|| (hash.clone(), d));
-                        }
-                    }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ratio = compartido as f64 / snap.total.max(1) as f64;
+                    ui.label(
+                        RichText::new(format!(
+                            "{} / {}   ·   ↑ {} ({ratio:.2})",
+                            fmt_size(snap.downloaded as f64),
+                            fmt_size(snap.total as f64),
+                            fmt_size(compartido as f64)
+                        ))
+                        .size(11.5)
+                        .color(MUTED()),
+                    );
                 });
-                match abierto {
-                    Some(Detalle::Pares) => {
-                        self.torrent_ui.pares.mirar(hash, || h.pares());
-                        let via = msg_lang("VÍA", "VIA");
-                        tabla_pares(ui, &self.torrent_ui.pares.lista, &mut self.torrent_ui.banderas, via);
+            });
+            if let Some(err) = &snap.error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(err).size(11.0).color(RED()));
+            }
+
+            let abierto = app.torrent_ui.abierto.as_ref().filter(|(a, _)| *a == hash).map(|(_, d)| *d);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                for (d, texto) in [
+                    (Detalle::Pares, msg_lang("Semillas y clientes", "Seeders & leechers")),
+                    (Detalle::Archivos, msg_lang("Archivos", "Files")),
+                ] {
+                    if ui.selectable_label(abierto == Some(d), RichText::new(texto).size(12.0)).clicked() {
+                        app.torrent_ui.abierto = (abierto != Some(d)).then(|| (hash.clone(), d));
                     }
-                    Some(Detalle::Archivos) => {
-                        let mut v = h.archivos();
-                        if lista_archivos(ui, &mut v, true) {
-                            let elegidos: Vec<usize> = v.iter().filter(|a| a.elegido).map(|a| a.n).collect();
-                            if let (Some(c), false) = (self.torrent_client.clone(), elegidos.is_empty()) {
-                                let (h, tx) = (h.inner.clone(), self.tx.clone());
-                                self.rt.spawn(async move {
-                                    if let Err(e) = c.elegir_archivos(&h, elegidos).await {
-                                        let _ = tx.send(Ev::TorrentError(format!("{e:#}")));
-                                    }
-                                });
-                            }
-                        }
-                    }
-                    None => {}
                 }
             });
+            match abierto {
+                Some(Detalle::Pares) => {
+                    app.torrent_ui.pares.mirar(hash, || h.pares());
+                    let via = msg_lang("VÍA", "VIA");
+                    tabla_pares(ui, &app.torrent_ui.pares.lista, &mut app.torrent_ui.banderas, via);
+                }
+                Some(Detalle::Archivos) => {
+                    let mut v = h.archivos();
+                    if lista_archivos(ui, &mut v, true) {
+                        let elegidos: Vec<usize> = v.iter().filter(|a| a.elegido).map(|a| a.n).collect();
+                        if let (Some(c), false) = (app.torrent_client.clone(), elegidos.is_empty()) {
+                            let (h, tx) = (h.inner.clone(), app.tx.clone());
+                            app.rt.spawn(async move {
+                                if let Err(e) = c.elegir_archivos(&h, elegidos).await {
+                                    let _ = tx.send(Ev::TorrentError(format!("{e:#}")));
+                                }
+                            });
+                        }
+                    }
+                }
+                None => {}
+            }
+        });
     }
 
     fn torrent_botones(&mut self, ui: &mut egui::Ui, h: &Handle, snap: &Snapshot) {

@@ -8,9 +8,8 @@ their quota by themselves. All of it in Spanish and English, still in a single
 executable with nothing else to install.
 
 **Not yet tried in the real world** when this was written, so reports are
-welcome: the public eMule servers (downloads were tested against a real aMule
-2.3.3 and a test server), a real MEGA quota running out, and macOS. The Windows
-build was tested under Wine as well as by its unit tests.
+welcome: a real MEGA quota running out, and macOS. eMule was tried on Windows with
+the public network, as well as against a real aMule 2.3.3.
 
 ## Choose quality, audio only and folder before downloading
 
@@ -67,7 +66,8 @@ A new **eMule** tab searches the eD2k network and downloads from it, with no
 eMule or aMule installed. The client was written for this app, in Rust.
 
 - **Search** asks the busiest servers at once and lists size, seeders, leechers
-  and total. A server that does not tell them apart shows "—". It warns about files that run when opened, and removes from
+  and total. A server that does not tell them apart shows "—", and "+" means it only
+  told some of them apart. It warns about files that run when opened, and removes from
   names the characters used to hide an extension.
 - **Download** from several people at once, checking every 9.28 MB part against
   its MD4 before trusting it, resuming after a restart, and sharing back.
@@ -121,6 +121,12 @@ Organization](https://www.nro.net/), CC BY 4.0, through
 A diamond arrow with a lightning bolt around it. The new **Night** theme,
 near-black and violet, has its own version, in the menu, the window and the
 taskbar. The `.exe` file and its shortcuts keep the red one.
+
+## Lists on glass
+
+With a background image, the eMule results and the eMule and Torrent downloads sit
+on frosted glass: the picture shows through, blurred, and the text stays readable.
+Korean file names no longer show as empty boxes.
 
 ## Notices
 
