@@ -53,6 +53,9 @@ build was tested under Wine as well as by its unit tests.
   its switch; a blocklist; and what to do once complete: keep sharing, share up
   to a ratio, or stop.
 - Speed limits apply at once. Removing can delete the files too.
+- Other people and trackers see the program as **Todo Downloader 2.0.0**, as on
+  eMule. It is the program's name, never yours. A private tracker that only admits
+  listed programs may refuse it.
 - Fixed: opening a `.torrent` with the app already running did nothing.
 
 It does not have protocol encryption, which some providers that slow torrents
