@@ -735,7 +735,8 @@ enum Ev {
     CyberdropProgress(f32),
     CyberdropError(String),
     /// La sesión BitTorrent quedó lista (creada de forma perezosa al 1er torrent)
-    TorrentClientReady(Arc<torrents::Client>),
+    /// y con ella los torrents que ha recuperado de la sesión anterior
+    TorrentClientReady(Arc<torrents::Client>, Vec<Arc<librqbit::ManagedTorrent>>),
     /// Torrent añadido: id de la app, handle de librqbit, nombre provisional
     TorrentAdded(u64, Arc<librqbit::ManagedTorrent>, String),
     TorrentError(String),
@@ -2863,6 +2864,9 @@ struct App {
     thumbs_pending: std::collections::HashSet<u64>,
     // ---- BitTorrent ----
     torrent_client: Option<Arc<torrents::Client>>,
+    /// La sesión se crea UNA vez aunque la pidan dos a la vez: la que recupera
+    /// los torrents al abrir y un magnet que llegue mientras tanto.
+    torrent_celda: Arc<tokio::sync::OnceCell<Arc<torrents::Client>>>,
     torrents: Vec<torrents::Handle>,
     next_torrent_id: u64,
     torrent_input: String,
@@ -3211,6 +3215,7 @@ impl App {
             thumbs: std::collections::HashMap::new(),
             thumbs_pending: std::collections::HashSet::new(),
             torrent_client: None,
+            torrent_celda: Arc::new(tokio::sync::OnceCell::new()),
             torrents: Vec::new(),
             next_torrent_id: 0,
             torrent_input: String::new(),
@@ -3289,6 +3294,7 @@ impl App {
             booru_pending: std::collections::HashSet::new(),
         };
         app.abrir_cola();
+        app.recuperar_torrents();
 
         // Enlace recibido por línea de comandos (clic en un magnet del navegador)
         if let Some(link) = cli_link {
@@ -3296,6 +3302,51 @@ impl App {
             app.add_torrent(link);
         }
         app
+    }
+
+    /// Carpeta donde se recuerdan los torrents, o `None` si la cola es de otra
+    /// ventana: dos sesiones sobre la misma lista se la pisarían.
+    fn memoria_torrents(&self) -> Option<PathBuf> {
+        self.cola.is_some().then(|| dir_datos().join("torrents"))
+    }
+
+    /// La sesión BitTorrent, creándola si hace falta. `None` = no ha abierto, y
+    /// ya se ha dicho por qué.
+    fn sesion_torrent(&self) -> impl std::future::Future<Output = Option<Arc<torrents::Client>>> + Send + 'static {
+        let celda = self.torrent_celda.clone();
+        let folder = self.settings.torrent_folder();
+        let limits = torrents::Limits {
+            download_kbps: self.settings.torrent_down_kbps,
+            upload_kbps: self.settings.torrent_up_kbps,
+        };
+        let memoria = self.memoria_torrents();
+        let tx = self.tx.clone();
+        async move {
+            let r = celda
+                .get_or_try_init(|| async {
+                    let c = Arc::new(torrents::Client::new(folder, limits, memoria).await?);
+                    let _ = tx.send(Ev::TorrentClientReady(c.clone(), c.recordados()));
+                    anyhow::Ok(c)
+                })
+                .await;
+            match r {
+                Ok(c) => Some(c.clone()),
+                Err(e) => {
+                    let _ = tx.send(Ev::TorrentError(e.to_string()));
+                    None
+                }
+            }
+        }
+    }
+
+    /// Trae los torrents de la sesión anterior. Sin ninguno no se abre la
+    /// sesión: arrancaría la red de pares para nada.
+    fn recuperar_torrents(&mut self) {
+        let Some(carpeta) = self.memoria_torrents() else { return };
+        if torrents::preparar_memoria(&carpeta, !self.settings.continuar_al_abrir) > 0 {
+            let sesion = self.sesion_torrent();
+            self.rt.spawn(sesion);
+        }
     }
 
     /// Añade un magnet / URL .torrent / ruta local a la sesión BitTorrent,
@@ -3314,31 +3365,13 @@ impl App {
             .and_then(|re| re.captures(&src).map(|c| urldecode_plus(&c[1])))
             .unwrap_or_else(|| "torrent".into());
 
-        let existing = self.torrent_client.clone();
-        let folder = self.settings.torrent_folder();
-        let limits = torrents::Limits {
-            download_kbps: self.settings.torrent_down_kbps,
-            upload_kbps: self.settings.torrent_up_kbps,
-        };
         // La carpeta base la fija la sesión (creada una vez). Como destino de
         // ESTE torrent se pasa también la carpeta actual, así respeta cambios.
-        let out = folder.to_string_lossy().into_owned();
+        let out = self.settings.torrent_folder().to_string_lossy().into_owned();
         let tx = self.tx.clone();
+        let sesion = self.sesion_torrent();
         self.rt.spawn(async move {
-            let client = match existing {
-                Some(c) => c,
-                None => match torrents::Client::new(folder, limits).await {
-                    Ok(c) => {
-                        let a = Arc::new(c);
-                        let _ = tx.send(Ev::TorrentClientReady(a.clone()));
-                        a
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Ev::TorrentError(e.to_string()));
-                        return;
-                    }
-                },
-            };
+            let Some(client) = sesion.await else { return };
             match client.add(&src, Some(out)).await {
                 Ok(h) => {
                     let _ = tx.send(Ev::TorrentAdded(id, h, provisional));
@@ -5072,8 +5105,24 @@ impl App {
                     let msg = i18n::install_error(self.settings.lang, "cyberdrop-dl", &e);
                     self.toast(msg);
                 }
-                Ev::TorrentClientReady(c) => {
+                Ev::TorrentClientReady(c, recordados) => {
+                    for inner in recordados {
+                        let id = self.next_torrent_id;
+                        self.next_torrent_id += 1;
+                        self.torrents.push(torrents::Handle { id, inner, name: "torrent".into() });
+                    }
                     self.torrent_client = Some(c);
+                }
+                // Ya estaba en la lista (de la sesión anterior, casi siempre):
+                // pedirlo otra vez es querer que siga, no tenerlo dos veces.
+                Ev::TorrentAdded(_, handle, _)
+                    if self.torrents.iter().any(|t| t.inner.info_hash() == handle.info_hash()) =>
+                {
+                    self.torrent_adding = false;
+                    if let Some(c) = self.torrent_client.clone() {
+                        self.rt.spawn(async move { c.resume(&handle).await });
+                    }
+                    self.toast(t(self.settings.lang, "torrent.ya_estaba"));
                 }
                 Ev::TorrentAdded(id, handle, name) => {
                     self.torrent_adding = false;

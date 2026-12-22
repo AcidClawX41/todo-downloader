@@ -401,8 +401,8 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
         ),
         "set.continuar" => entry!("Al abrir, seguir con lo que estaba bajando", "On opening, carry on with what was downloading"),
         "set.continuar_note" => entry!(
-            "La cola se guarda siempre. Sin marcar, lo que estaba bajando al cerrar vuelve en pausa y continúa cuando pulses Iniciar.",
-            "The queue is always saved. When off, whatever was downloading on closing comes back paused and carries on when you press Start."
+            "La cola y los torrents se guardan siempre. Sin marcar, lo que estaba bajando al cerrar vuelve en pausa y continúa cuando pulses Iniciar.",
+            "The queue and the torrents are always saved. When off, whatever was downloading on closing comes back paused and carries on when you press Start."
         ),
         "cola.ocupada" => entry!(
             "⚠ Todo Downloader ya está abierto en otra ventana, que es la que guarda la cola. Lo que añadas en esta se perderá al cerrarla.",
@@ -714,6 +714,7 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
         "torrent.pick_file" => entry!("📄 Archivo…", "📄 File…"),
         "torrent.add_btn" => entry!("➕ Añadir torrent", "➕ Add torrent"),
         "torrent.adding" => entry!("Iniciando sesión BitTorrent…", "Starting BitTorrent session…"),
+        "torrent.ya_estaba" => entry!("Ese torrent ya está en la lista: continúa", "That torrent is already in the list: carrying on"),
         "torrent.added" => entry!("Torrent añadido", "Torrent added"),
         "torrent.empty" => entry!("No hay torrents activos", "No active torrents"),
         "torrent.remove" => entry!("Quitar de la lista (conserva archivos)", "Remove from list (keeps files)"),

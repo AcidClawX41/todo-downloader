@@ -14,11 +14,11 @@
 //! progreso se lee directo en el pintado, sin canal de eventos.
 
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use librqbit::limits::LimitsConfig;
-use librqbit::{AddTorrent, AddTorrentOptions, Session, SessionOptions, TorrentStatsState};
+use librqbit::{AddTorrent, AddTorrentOptions, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState};
 
 /// Texto en el idioma activo. Estos mensajes nacen dentro de tareas async, que
 /// no tienen acceso a los ajustes, de ahí el idioma global de `i18n`.
@@ -121,14 +121,26 @@ impl Limits {
 impl Client {
     /// Crea la sesión (arranca DHT, escucha en el puerto) con la carpeta base y
     /// los límites de velocidad elegidos por el usuario. Operación async.
-    pub async fn new(download_dir: PathBuf, limits: Limits) -> anyhow::Result<Self> {
+    ///
+    /// `memoria` es la carpeta donde se recuerdan los torrents entre sesiones;
+    /// los que hubiera vuelven solos (ver `recordados`). `None` = no recordar.
+    pub async fn new(download_dir: PathBuf, limits: Limits, memoria: Option<PathBuf>) -> anyhow::Result<Self> {
         tokio::fs::create_dir_all(&download_dir).await.ok();
         let opts = SessionOptions {
             ratelimits: limits.to_config(),
+            fastresume: memoria.is_some(),
+            persistence: memoria.map(|folder| SessionPersistenceConfig::Json { folder: Some(folder) }),
             ..Default::default()
         };
         let session = Session::new_with_opts(download_dir, opts).await?;
         Ok(Self { session })
+    }
+
+    /// Los torrents que han vuelto de la sesión anterior, en su orden.
+    pub fn recordados(&self) -> Vec<Arc<librqbit::ManagedTorrent>> {
+        let mut v: Vec<_> = self.session.with_torrents(|t| t.map(|(id, h)| (id, h.clone())).collect());
+        v.sort_by_key(|(id, _)| *id);
+        v.into_iter().map(|(_, h)| h).collect()
     }
 
     /// Añade un magnet, una URL http(s) a un .torrent, o una ruta local .torrent.
@@ -178,5 +190,87 @@ impl Client {
     pub async fn remove(&self, h: &Arc<librqbit::ManagedTorrent>, delete_files: bool) {
         let id = h.id();
         let _ = self.session.delete(id.into(), delete_files).await;
+    }
+}
+
+/// Prepara la lista de torrents recordados ANTES de abrir la sesión, y dice
+/// cuántos hay. Con `en_pausa`, los deja todos parados.
+///
+/// Se hace sobre el archivo y no después de abrir porque librqbit arranca cada
+/// torrent al cargarlo: pausarlos luego ya sería tarde. Y una lista ilegible
+/// se aparta con otro nombre, o la sesión no abriría y la pestaña dejaría de
+/// funcionar del todo.
+pub fn preparar_memoria(carpeta: &Path, en_pausa: bool) -> usize {
+    let ruta = carpeta.join("session.json");
+    let Ok(texto) = std::fs::read_to_string(&ruta) else { return 0 };
+    let leida = serde_json::from_str::<serde_json::Value>(&texto).ok();
+    let Some((mut json, n)) = leida.and_then(|j| j.get("torrents")?.as_object().map(|t| t.len()).map(|n| (j, n))) else {
+        let _ = std::fs::rename(&ruta, carpeta.join("session.json.danada"));
+        return 0;
+    };
+    if en_pausa {
+        if let Some(t) = json["torrents"].as_object_mut() {
+            for v in t.values_mut() {
+                v["is_paused"] = true.into();
+            }
+        }
+        let tmp = carpeta.join("session.json.pausa");
+        if std::fs::write(&tmp, json.to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, &ruta);
+        }
+    }
+    n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limites() -> Limits {
+        Limits::default()
+    }
+
+    /// Un torrent de un archivo que ya está en disco: no hace falta red.
+    async fn torrent_local(dir: &Path) -> PathBuf {
+        let datos = dir.join("hola.bin");
+        std::fs::write(&datos, vec![7u8; 300_000]).unwrap();
+        let t = librqbit::create_torrent(&datos, Default::default()).await.unwrap();
+        let ruta = dir.join("hola.torrent");
+        std::fs::write(&ruta, t.as_bytes().unwrap()).unwrap();
+        ruta
+    }
+
+    #[test]
+    fn los_torrents_vuelven_en_pausa_y_los_quitados_no() {
+        let dir = std::env::temp_dir().join(format!("td-torrents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let memoria = dir.join("memoria");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let t = torrent_local(&dir).await;
+            let salida = Some(dir.to_string_lossy().into_owned());
+            {
+                let c = Client::new(dir.clone(), limites(), Some(memoria.clone())).await.unwrap();
+                assert!(c.recordados().is_empty());
+                let h = c.add(t.to_str().unwrap(), salida).await.unwrap();
+                assert!(!h.is_paused());
+                c.session.stop().await;
+            }
+            assert_eq!(preparar_memoria(&memoria, true), 1);
+            let c = Client::new(dir.clone(), limites(), Some(memoria.clone())).await.unwrap();
+            let v = c.recordados();
+            assert_eq!(v.len(), 1);
+            assert!(v[0].is_paused());
+            assert_eq!(v[0].name().as_deref(), Some("hola.bin"));
+            c.remove(&v[0], false).await;
+            c.session.stop().await;
+            assert_eq!(preparar_memoria(&memoria, true), 0);
+            assert!(dir.join("hola.bin").exists());
+        });
+        std::fs::write(memoria.join("session.json"), "{\"torr").unwrap();
+        assert_eq!(preparar_memoria(&memoria, true), 0);
+        assert!(!memoria.join("session.json").exists() && memoria.join("session.json.danada").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
