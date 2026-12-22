@@ -339,7 +339,8 @@ impl Motor {
             sumar(b, e.fuentes.iter().copied(), self);
             return false;
         }
-        let mut b = Bajada::nueva(Archivo::nuevo(Ficha::nueva(e.hash, &e.nombre, e.bytes, carpeta)));
+        let otras = d.bajadas.values().map(|b| b.a.ficha.ruta.clone()).collect();
+        let mut b = Bajada::nueva(Archivo::nuevo(Ficha::nueva(e.hash, &e.nombre, e.bytes, carpeta).sin_chocar(&otras)));
         sumar(&mut b, e.fuentes.iter().copied(), self);
         d.bajadas.insert(e.hash, b);
         drop(d);
@@ -1068,6 +1069,8 @@ struct Charla<'a> {
     quiero: Option<Hash>,
     pend: Vec<Pendiente>,
     preguntado: Option<Instant>,
+    /// Nos ha dado el turno y no se lo hemos devuelto.
+    me_da: bool,
     oido: Instant,
     /// Lo que se le da.
     doy: Option<Hash>,
@@ -1091,6 +1094,7 @@ impl<'a> Charla<'a> {
             quiero,
             pend: Vec::new(),
             preguntado: None,
+            me_da: false,
             oido: Instant::now(),
             doy: None,
             pedidos: VecDeque::new(),
@@ -1185,7 +1189,7 @@ impl<'a> Charla<'a> {
 
     /// Si tiene otro de los que se buscan, se sigue con ese sin colgar. Con el
     /// turno ya dado, además, se conserva.
-    async fn pasar_a_otro(&mut self) -> Result<bool> {
+    async fn pasar_a_otro(&mut self) -> Result<()> {
         if let Some(h) = self.quiero {
             self.dejar(h);
         }
@@ -1205,9 +1209,18 @@ impl<'a> Charla<'a> {
         self.quiero = otro;
         self.apuntar(otro);
         self.preguntado = None;
+        if otro.is_none() {
+            // Ya no se está en su cola: si luego se añade otro archivo que
+            // tiene, pedírselo no es insistir.
+            self.m.d().pedidas.remove(&a);
+            // El hueco, para otro.
+            if std::mem::take(&mut self.me_da) {
+                self.t.manda(&paquete(0x56, &[])).await?;
+            }
+            return Ok(());
+        }
         // Está en la función que llama a esta: sin caja, no tendría tamaño.
-        Box::pin(self.preguntar()).await?;
-        Ok(otro.is_some())
+        Box::pin(self.preguntar()).await
     }
 
     /// ¿Tiene el archivo? ¿Qué partes?
@@ -1277,11 +1290,9 @@ impl<'a> Charla<'a> {
             .unwrap_or_default();
         if v.is_empty() {
             if self.pend.is_empty() {
-                // No le queda nada que nos sirva: el hueco, para otro.
+                // No le queda nada que nos sirva.
                 self.trato(self.quiero, Trato::SinNada);
-                if !self.pasar_a_otro().await? {
-                    self.t.manda(&paquete(0x56, &[])).await?;
-                }
+                self.pasar_a_otro().await?;
             }
             return Ok(());
         }
@@ -1450,6 +1461,7 @@ impl<'a> Charla<'a> {
             (EMULE, 0x60) => self.trato(self.quiero, Trato::EnSuCola(Lector(d).numero(2)? as u32)),
             (ED2K, 0x5C) => self.trato(self.quiero, Trato::EnSuCola(Lector(d).numero(4)? as u32)),
             (ED2K, 0x55) => {
+                self.me_da = self.quiero.is_some();
                 if self.quiero.is_none() {
                     self.t.manda(&paquete(0x56, &[])).await?;
                 } else if self.con(self.quiero, |b, a| b.fuentes.get(&a).is_some_and(|f| f.tiene.is_some())) == Some(true) {
@@ -1461,6 +1473,7 @@ impl<'a> Charla<'a> {
                 }
             }
             (ED2K, 0x57) => {
+                self.me_da = false;
                 self.soltar();
                 self.trato(self.quiero, Trato::EnSuCola(0));
             }
@@ -1989,6 +2002,17 @@ mod tests {
         let t = Instant::now();
         hasta("los tres", || b.vistas().iter().filter(|v| v.acabada).count() == 3).await;
         assert!(t.elapsed() < Duration::from_secs(12));
+        // Se llaman igual y van a la misma carpeta: cada uno en su archivo.
+        let rutas: HashSet<_> = b.d().bajadas.values().map(|b| b.a.ficha.ruta.clone()).collect();
+        assert_eq!(rutas.len(), 4);
+        // Y otro que se añade cuando ya no quedaba nada que pedirle.
+        sleep(Duration::from_millis(1500)).await;
+        let mut v = datos(500_000);
+        v[0] = 9;
+        std::fs::write(d.join("9.bin"), &v).unwrap();
+        sembrar(&a, &d.join("9.bin"));
+        b.anadir(&enlace(&v, vec![aqui(a.puerto)]), &d.join("b"));
+        hasta("el añadido después", || b.vistas().iter().filter(|v| v.acabada).count() == 4).await;
         a.cerrar();
         b.cerrar();
         let _ = std::fs::remove_dir_all(&d);

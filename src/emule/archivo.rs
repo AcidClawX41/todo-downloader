@@ -111,8 +111,17 @@ impl Ficha {
         };
         f.buenas = vec![false; f.partes()];
         f.bloques = vec![0; (f.partes() * POR_PARTE).div_ceil(8)];
-        f.ruta = libre(carpeta, &crate::sanitize(nombre, 150));
+        f.ruta = libre(carpeta, &crate::sanitize(nombre, 150), &HashSet::new());
         f
+    }
+
+    /// Otro nombre si el suyo es el de una descarga que aún no ha escrito nada:
+    /// mirando solo el disco, dos con el mismo nombre compartirían el `.part`.
+    pub fn sin_chocar(mut self, otras: &HashSet<PathBuf>) -> Self {
+        if let (true, Some(d)) = (otras.contains(&self.ruta), self.ruta.parent()) {
+            self.ruta = libre(d, &crate::sanitize(&self.nombre, 150), otras);
+        }
+        self
     }
 
     /// Partes con algo dentro.
@@ -205,8 +214,8 @@ impl Ficha {
 }
 
 /// Un nombre que no pise nada de lo que haya.
-fn libre(carpeta: &Path, nombre: &str) -> PathBuf {
-    let hay = |r: &Path| r.exists() || PathBuf::from(format!("{}.part", r.display())).exists();
+fn libre(carpeta: &Path, nombre: &str, otras: &HashSet<PathBuf>) -> PathBuf {
+    let hay = |r: &Path| otras.contains(r) || r.exists() || PathBuf::from(format!("{}.part", r.display())).exists();
     let r = carpeta.join(nombre);
     if !hay(&r) {
         return r;
@@ -427,7 +436,7 @@ impl Archivo {
         if self.ficha.ruta.exists() {
             let (d, n) = (self.ficha.ruta.parent(), self.ficha.ruta.file_name());
             if let (Some(d), Some(n)) = (d, n) {
-                self.ficha.ruta = libre(d, &n.to_string_lossy());
+                self.ficha.ruta = libre(d, &n.to_string_lossy(), &HashSet::new());
             }
         }
         std::fs::rename(de, &self.ficha.ruta)?;
