@@ -140,27 +140,27 @@ impl App {
             } else {
                 i18n::fuera_de_hora_lento(lang, h.fuera_kbps, &control::hora(h.desde))
             };
-            ui.horizontal_wrapped(|ui| {
+            self.aviso_suelto(ui, |app, ui| {
                 ui.label(RichText::new(texto).size(12.0).color(AMBER()));
                 if ui.small_button(msg_lang("Bajar ya sin esperar", "Download now anyway")).clicked() {
-                    self.control.saltado = true;
+                    app.control.saltado = true;
                 }
             });
             ui.add_space(8.0);
         }
         let n = self.rows.iter().filter(|r| r.repetida.is_some()).count();
         if n > 0 {
-            ui.horizontal_wrapped(|ui| {
+            self.aviso_suelto(ui, |app, ui| {
                 ui.label(RichText::new(i18n::repetidas(lang, n)).size(12.0).color(AMBER()));
                 if ui.small_button(msg_lang("Bajar otra vez", "Download again")).clicked() {
-                    for i in 0..self.rows.len() {
-                        if self.rows[i].repetida.is_some() {
-                            self.start_row(i);
+                    for i in 0..app.rows.len() {
+                        if app.rows[i].repetida.is_some() {
+                            app.start_row(i);
                         }
                     }
                 }
                 if ui.small_button(msg_lang("Quitar", "Remove")).clicked() {
-                    self.rows.retain(|r| r.repetida.is_none());
+                    app.rows.retain(|r| r.repetida.is_none());
                 }
             });
             ui.add_space(8.0);

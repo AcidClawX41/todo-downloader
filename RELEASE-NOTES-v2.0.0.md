@@ -125,7 +125,7 @@ taskbar. The `.exe` file and its shortcuts keep the red one.
 ## Lists on glass
 
 With a background image, the eMule results and the eMule and Torrent downloads sit
-on frosted glass: the picture shows through, blurred, and the text stays readable.
+on frosted glass, and so do the page titles: the picture shows through, blurred, and the text stays readable.
 Korean file names no longer show as empty boxes.
 
 The booru gallery now fills the window, with larger thumbnails that show each

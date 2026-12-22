@@ -3592,9 +3592,7 @@ impl App {
     /// Descubridor de artistas: del nombre de un personaje a los perfiles.
     fn artistas_ui(&mut self, ui: &mut egui::Ui) {
         let lang = self.settings.lang;
-        ui.label(RichText::new(t(lang, "art.title")).size(24.0).strong().color(Color32::WHITE));
-        ui.add_space(4.0);
-        ui.label(RichText::new(t(lang, "art.subtitle")).size(12.5).color(MUTED()));
+        self.titulo(ui, t(lang, "art.title"), RichText::new(t(lang, "art.subtitle")).size(12.5));
         ui.add_space(12.0);
 
         let mut buscar = false;
@@ -14315,14 +14313,53 @@ impl App {
         self.settings.bg_modo != ModoFondo::Ninguno && self.bg_texture.is_some() && self.settings.bg_opacity > 0.001
     }
 
+    /// El título de una pestaña y la línea que la explica.
+    fn titulo(&mut self, ui: &mut egui::Ui, titulo: &str, explica: RichText) {
+        self.cristal_si_hay_fondo(ui, |_, ui| pinta_titulo(ui, titulo, explica));
+    }
+
+    /// Lo que se dice cuando una lista está vacía, centrado.
+    fn mensaje_vacio(&mut self, ui: &mut egui::Ui, icono: &str, texto: &str) {
+        // Del ancho del texto: centrado, el recuadro se iría hasta los bordes.
+        let ancho = ui.fonts(|f| f.layout(texto.to_string(), egui::FontId::proportional(15.0), MUTED(), 860.0).size().x);
+        ui.vertical_centered(|ui| {
+            self.cristal_si_hay_fondo(ui, |_, ui| {
+                ui.set_max_width((ancho + 4.0).min(ui.available_width()));
+                ui.label(RichText::new(icono).size(42.0));
+                ui.add_space(6.0);
+                ui.label(RichText::new(texto).size(15.0).color(MUTED()));
+            });
+        });
+    }
+
+    /// Un aviso de una línea que va suelto, fuera de toda tarjeta.
+    fn aviso_suelto(&mut self, ui: &mut egui::Ui, dentro: impl FnOnce(&mut Self, &mut egui::Ui)) {
+        self.cristal_si_hay_fondo(ui, |app, ui| {
+            ui.horizontal_wrapped(|ui| dentro(app, ui));
+        });
+    }
+
     /// Para un título suelto: cristal del tamaño del texto con imagen de fondo,
     /// y sin ella el texto tal cual, sin tarjeta.
     fn cristal_si_hay_fondo(&mut self, ui: &mut egui::Ui, dentro: impl FnOnce(&mut Self, &mut egui::Ui)) {
         if self.hay_fondo() {
-            self.cristal(ui, Margin::symmetric(16.0, 10.0), dentro);
+            self.cristal(ui, Margin::symmetric(16.0, 10.0), |app, ui| {
+                // Una explicación larga baja de línea en vez de tapar la foto
+                // de lado a lado.
+                ui.set_max_width(ui.available_width().min(900.0));
+                dentro(app, ui);
+            });
         } else {
             dentro(self, ui);
         }
+    }
+}
+
+fn pinta_titulo(ui: &mut egui::Ui, titulo: &str, explica: RichText) {
+    ui.label(RichText::new(titulo).size(24.0).strong().color(Color32::WHITE));
+    if !explica.is_empty() {
+        ui.add_space(4.0);
+        ui.label(explica.color(MUTED()));
     }
 }
 
@@ -14911,19 +14948,23 @@ impl App {
                 | View::Kemono | View::Artistas | View::Support | View::Emule => {}
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_sized(
-                    [200.0, 30.0],
-                    egui::TextEdit::singleline(&mut self.search).hint_text(pista_gris(t(lang, "btn.search_hint"))),
-                );
+                // Suelta sobre la foto, la casilla necesita borde y letra clara.
+                let mut pista = pista_gris(t(lang, "btn.search_hint"));
+                if self.hay_fondo() {
+                    ui.visuals_mut().extreme_bg_color = CARD();
+                    ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0f32, Color32::from_white_alpha(70));
+                    pista = pista.color(TEXT());
+                }
+                ui.add_sized([200.0, 30.0], egui::TextEdit::singleline(&mut self.search).hint_text(pista));
             });
         });
         ui.add_space(12.0);
 
         if !self.cola_aviso.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(&self.cola_aviso).size(12.0).color(AMBER()));
-                if self.cola.is_some() && ui.small_button("✖").clicked() {
-                    self.cola_aviso.clear();
+            self.aviso_suelto(ui, |app, ui| {
+                ui.label(RichText::new(&app.cola_aviso).size(12.0).color(AMBER()));
+                if app.cola.is_some() && ui.small_button("✖").clicked() {
+                    app.cola_aviso.clear();
                 }
             });
             ui.add_space(8.0);
@@ -14934,7 +14975,7 @@ impl App {
         }
 
         if let (Some(h), true) = (mega::cupo_hasta(), self.rows.iter().any(|r| matches!(r.status, Status::Cupo(_)))) {
-            ui.horizontal_wrapped(|ui| {
+            self.aviso_suelto(ui, |_, ui| {
                 ui.label(RichText::new(i18n::cupo_aviso(lang, h.saturating_sub(mega::ahora()))).size(12.0).color(AMBER()));
                 if ui.small_button(msg_lang("Reintentar ya", "Retry now")).clicked() {
                     mega::olvidar_cupo();
@@ -14967,17 +15008,13 @@ impl App {
             .collect();
 
         if visible.is_empty() {
+            let (icon, msg) = match view {
+                View::Done => ("✅", t(lang, "empty.done")),
+                View::Failed => ("🎉", t(lang, "empty.failed")),
+                _ => ("⬇", t(lang, "empty.queue")),
+            };
             ui.add_space(60.0);
-            ui.vertical_centered(|ui| {
-                let (icon, msg) = match view {
-                    View::Done => ("✅", t(lang, "empty.done")),
-                    View::Failed => ("🎉", t(lang, "empty.failed")),
-                    _ => ("⬇", t(lang, "empty.queue")),
-                };
-                ui.label(RichText::new(icon).size(42.0));
-                ui.add_space(6.0);
-                ui.label(RichText::new(msg).size(15.0).color(MUTED()));
-            });
+            self.mensaje_vacio(ui, icon, msg);
             return;
         }
 
@@ -15257,9 +15294,7 @@ impl App {
 
     fn profile_ui(&mut self, ui: &mut egui::Ui) {
         let lang = self.settings.lang;
-        ui.label(RichText::new(t(lang, "profile.title")).size(24.0).strong().color(Color32::WHITE));
-        ui.add_space(4.0);
-        ui.label(RichText::new(t(lang, "profile.subtitle")).color(MUTED()));
+        self.titulo(ui, t(lang, "profile.title"), RichText::new(t(lang, "profile.subtitle")));
         ui.add_space(14.0);
 
         // Qué se puede pegar aquí. Va plegado porque son cinco líneas que se
@@ -16394,9 +16429,7 @@ impl App {
 
     fn capture_ui(&mut self, ui: &mut egui::Ui) {
         let lang = self.settings.lang;
-        ui.label(RichText::new(t(lang, "cap.title")).size(24.0).strong().color(Color32::WHITE));
-        ui.add_space(4.0);
-        ui.label(RichText::new(t(lang, "cap.subtitle")).color(MUTED()));
+        self.titulo(ui, t(lang, "cap.title"), RichText::new(t(lang, "cap.subtitle")));
         ui.add_space(14.0);
 
         // Estado del receptor
@@ -16565,9 +16598,7 @@ impl App {
             self.tip_started = Some(Instant::now());
         }
 
-        ui.label(RichText::new(t(lang, "tip.title")).size(24.0).strong().color(Color32::WHITE));
-        ui.add_space(4.0);
-        ui.label(RichText::new(t(lang, "tip.subtitle")).color(MUTED()));
+        self.titulo(ui, t(lang, "tip.title"), RichText::new(t(lang, "tip.subtitle")));
         ui.add_space(14.0);
 
         // ---- Mensaje ----
@@ -16693,9 +16724,7 @@ impl App {
 
     fn kemono_ui(&mut self, ui: &mut egui::Ui) {
         let lang = self.settings.lang;
-        ui.label(RichText::new(t(lang, "kemono.title")).size(24.0).strong().color(Color32::WHITE));
-        ui.add_space(4.0);
-        ui.label(RichText::new(t(lang, "kemono.subtitle")).color(MUTED()));
+        self.titulo(ui, t(lang, "kemono.title"), RichText::new(t(lang, "kemono.subtitle")));
         ui.add_space(14.0);
 
         let sitio = kemono::Sitio::ALL[self.kemono_sitio.min(kemono::Sitio::ALL.len() - 1)];
@@ -16843,11 +16872,7 @@ impl App {
 
     fn booru_ui(&mut self, ui: &mut egui::Ui) {
         let lang = self.settings.lang;
-        self.cristal_si_hay_fondo(ui, |_, ui| {
-            ui.label(RichText::new(t(lang, "booru.title")).size(24.0).strong().color(Color32::WHITE));
-            ui.add_space(4.0);
-            ui.label(RichText::new(t(lang, "booru.subtitle")).color(MUTED()));
-        });
+        self.titulo(ui, t(lang, "booru.title"), RichText::new(t(lang, "booru.subtitle")));
         ui.add_space(14.0);
 
         let site = &booru::SITES[self.booru_site.min(booru::SITES.len() - 1)];
@@ -17455,7 +17480,7 @@ impl App {
         if self.galdl_cmd.is_some() {
             self.pedir_ultima_galdl();
         }
-        ui.label(RichText::new(t(lang, "set.title")).size(24.0).strong().color(Color32::WHITE));
+        self.titulo(ui, t(lang, "set.title"), RichText::new(""));
         ui.add_space(16.0);
 
         // ---- Idioma ----
@@ -18366,6 +18391,28 @@ mod tests {
             assert!(usado <= ancho && ancho - usado < 10.0 + cols as f32, "{ancho}: {cols} x {celda} = {usado}");
         }
         assert!(rejilla_booru(1750.0).0 >= 7);
+    }
+
+    #[test]
+    fn un_aviso_de_una_linea_no_ocupa_todo_el_ancho() {
+        // `aviso_suelto` cuenta con esto para que el cristal sea del tamaño del texto.
+        let ctx = egui::Context::default();
+        let mut ancho = 0.0;
+        for _ in 0..2 {
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_max_width(900.0);
+                    let r = egui::Frame::none().inner_margin(10.0).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Aviso corto");
+                            let _ = ui.small_button("Quitar");
+                        });
+                    });
+                    ancho = r.response.rect.width();
+                });
+            });
+        }
+        assert!(ancho > 60.0 && ancho < 300.0, "{ancho}");
     }
 
     #[test]
