@@ -9,7 +9,8 @@ executable with nothing else to install.
 
 **Not yet tried in the real world** when this was written, so reports are
 welcome: a real MEGA quota running out, macOS, a 1fichier download (it refuses the
-servers this was tested on), and Kad on the public network. eMule was tried on Windows
+servers this was tested on), a Pixeldrain list (single files were tried; no live list
+was found), and Kad on the public network. eMule was tried on Windows
 with the public network and against a real aMule 2.3.3; Kad, against a private network
 of nine real aMule.
 
