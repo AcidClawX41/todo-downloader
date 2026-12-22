@@ -14,6 +14,18 @@ use serde_json::{json, Value};
 use super::error::{MegaError, Result};
 
 const API_ORIGIN: &str = "https://g.api.mega.co.nz/cs";
+
+/// Un MEGA de mentira, local (ver `pruebas_mega.rs`).
+#[cfg(test)]
+pub static API_DE_PRUEBA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn origen() -> &'static str {
+    #[cfg(test)]
+    if let Some(u) = API_DE_PRUEBA.get() {
+        return u;
+    }
+    API_ORIGIN
+}
 /// Tope de la respuesta de metadatos. Sin esto, una respuesta hostil o rota
 /// podría hacer crecer la memoria sin límite.
 const MAX_META_BYTES: usize = 8 * 1024 * 1024;
@@ -37,7 +49,7 @@ pub async fn request(
     // parseo de nodos de carpeta está portado de megalib, que envía este
     // parámetro en todas sus peticiones (`src/api/client.rs:156`), así que sin
     // él MEGA podría devolver una forma distinta a la que espera el parser.
-    let mut url = format!("{API_ORIGIN}?id={}&v=3", next_id());
+    let mut url = format!("{}?id={}&v=3", origen(), next_id());
     if let Some(n) = folder_handle {
         url.push_str("&n=");
         url.push_str(n);
@@ -52,7 +64,7 @@ pub async fn request(
 
     let status = resp.status();
     if status.as_u16() == 509 {
-        return Err(MegaError::TransferQuotaExceeded);
+        return Err(super::cupo_de(resp.headers()));
     }
     if !status.is_success() {
         return Err(MegaError::Http(format!("HTTP {}", status.as_u16())));
@@ -146,7 +158,7 @@ pub async fn get_public_file(
 /// Lo que sí se rechaza es cualquier cosa que no sea HTTP(S): un esquema
 /// inesperado en una respuesta de la API no se «arregla», se descarta.
 fn force_https(url: &str) -> Result<String> {
-    if url.starts_with("https://") {
+    if url.starts_with("https://") || (cfg!(test) && url.starts_with("http://127.0.0.1:")) {
         return Ok(url.to_string());
     }
     if let Some(rest) = url.strip_prefix("http://") {

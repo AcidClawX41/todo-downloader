@@ -33,7 +33,10 @@ mod motor_js;
 mod nube;
 #[cfg(test)]
 mod pruebas_reanudar;
+#[cfg(test)]
+mod pruebas_mega;
 mod receiver;
+mod red;
 mod scripts;
 mod threads;
 mod torrents;
@@ -512,6 +515,9 @@ enum Status {
     /// integridad tarda, y sin fase visible parecería que se ha colgado.
     Verifying,
     Paused,
+    /// MEGA no da más datos a esta conexión hasta ese momento (segundos
+    /// Unix). Espera sola y sigue donde iba; no ocupa hueco de descarga.
+    Cupo(u64),
     Done,
     Error(String),
 }
@@ -536,6 +542,7 @@ impl Status {
             },
             Status::Verifying => t(lang, "status.verifying").into(),
             Status::Paused => t(lang, "status.paused").into(),
+            Status::Cupo(h) => i18n::cupo(lang, h.saturating_sub(mega::ahora())),
             Status::Done => t(lang, "status.done").into(),
             // Etiqueta corta: el mensaje íntegro se ve al pasar el ratón, así
             // la pill nunca se sale de su columna.
@@ -547,6 +554,11 @@ impl Status {
     fn brief(&self) -> String {
         match self {
             Status::Error(e) => e.clone(),
+            Status::Cupo(_) => msg_lang(
+                "MEGA limita los datos por conexión cada pocas horas. Seguirá sola donde iba.",
+                "MEGA limits the data per connection every few hours. It will carry on by itself where it was.",
+            )
+            .into(),
             _ => String::new(),
         }
     }
@@ -555,6 +567,7 @@ impl Status {
             Status::Done => GREEN(),
             Status::Downloading | Status::Resolving | Status::Verifying => CYAN(),
             Status::Paused => AMBER(),
+            Status::Cupo(_) => AMBER(),
             Status::Error(_) => RED(),
             _ => MUTED(),
         }
@@ -562,7 +575,7 @@ impl Status {
     fn is_active(&self) -> bool {
         matches!(
             self,
-            Status::Waiting | Status::Downloading | Status::Resolving | Status::Verifying
+            Status::Waiting | Status::Downloading | Status::Resolving | Status::Verifying | Status::Cupo(_)
         )
     }
 }
@@ -734,6 +747,8 @@ enum Ev {
     Calidades(u64, Result<calidad::Info, String>),
     /// Carpetas de la nube encontradas en este ordenador.
     Nubes(Vec<nube::Nube>),
+    /// Dirección con la que se sale a internet, o por qué no se sale.
+    ProxyProbado(Result<String, String>),
     /// Motor de JavaScript para YouTube. `None` = no hay ninguno.
     Js(Option<motor_js::Motor>),
     JsProgress(f32),
@@ -1116,9 +1131,12 @@ fn es_grupo_facebook(url: &str) -> bool {
 /// `PYTHONIOENCODING` fija la codificación de stdout/stderr; `PYTHONUTF8`
 /// activa el modo UTF-8 completo, que además cubre los nombres de archivo.
 /// En Linux y macOS ya es lo normal, así que no cambia nada allí.
+///
+/// Y el proxy, si lo hay: es el único sitio por el que pasan todos.
 fn utf8_env(cmd: &mut tokio::process::Command) {
     cmd.env("PYTHONIOENCODING", "utf-8");
     cmd.env("PYTHONUTF8", "1");
+    red::entorno(cmd);
 }
 
 /// Reescribe un perfil de Weibo hacia la pestaña «álbum».
@@ -1740,6 +1758,9 @@ struct Settings {
     /// resolutor descarta los destinos IPv6 cuando la máquina no tiene una
     /// dirección IPv6 global.
     forzar_ipv4: bool,
+    /// Proxy propio del usuario (ver `red.rs`), y si está encendido.
+    proxy_url: String,
+    proxy_on: bool,
     /// Kemono/Coomer: si el archivo original no llega, guardar la vista previa
     /// (JPEG de unos 533×800) con `_preview` en el nombre.
     ///
@@ -1836,6 +1857,8 @@ impl Default for Settings {
             // Apagado por omisión: quien SÍ tenga IPv6 no debe perderlo por
             // un problema que no tiene.
             forzar_ipv4: false,
+            proxy_url: String::new(),
+            proxy_on: false,
             kemono_preview: true,
             booru_creds: std::collections::BTreeMap::new(),
             booru_user: String::new(),
@@ -2868,6 +2891,9 @@ struct App {
     /// Consulta de calidades en curso (ver `Ev::Calidades`).
     consulta_num: u64,
     nubes: Arc<Vec<nube::Nube>>,
+    /// Cómo ha ido la última prueba del proxy (`None`: en curso o sin hacer).
+    proxy_probando: bool,
+    proxy_dice: Option<Result<String, String>>,
     js: Option<motor_js::Motor>,
     js_installing: bool,
     js_progress: f32,
@@ -3118,31 +3144,10 @@ impl App {
 
         let (tx, rx) = unbounded_channel::<Ev>();
 
-        // Sin Referer fijo: se calcula por petición según el dominio (ver
-        // `referer_for`). Mandar el de TikTok a un CDN de Douyin activaba su
-        // protección anti-hotlink y tumbaba las descargas de imágenes.
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(reqwest::header::USER_AGENT, UA.parse().unwrap());
-        headers.insert(
-            reqwest::header::ACCEPT,
-            "image/avif,image/webp,image/apng,image/*,video/*,*/*;q=0.8".parse().unwrap(),
-        );
-        let mut cb = reqwest::Client::builder()
-            .default_headers(headers)
-            .connect_timeout(Duration::from_secs(15))
-            // PLAZO POR LECTURA, no total: se reinicia con cada trozo que
-            // llega, así que no corta una descarga grande y lenta. Lo que sí
-            // corta es un servidor que acepta la conexión y luego no manda
-            // nada. Sin esto, `send()` esperaba indefinidamente las cabeceras
-            // de los servidores de Kemono y las filas se quedaban al 0 %
-            // «Descargando» para siempre, sin error y sin reintento.
-            .read_timeout(Duration::from_secs(60));
-        if settings.forzar_ipv4 {
-            // Atarse a la dirección IPv4 comodín obliga a un zócalo IPv4, con
-            // lo que las direcciones IPv6 del sitio ni se intentan.
-            cb = cb.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-        }
-        let client = cb.build().expect("reqwest client");
+        settings.proxy_on &= red::normalizar(&settings.proxy_url).is_ok();
+        red::poner(if settings.proxy_on { red::normalizar(&settings.proxy_url).ok() } else { None });
+        let client = construir_cliente(settings.forzar_ipv4);
+        red::guardar_general(&client);
 
         let clip_enabled = Arc::new(AtomicBool::new(settings.clipboard_watch));
         let grab_any_flag = Arc::new(AtomicBool::new(settings.grab_any_url));
@@ -3228,6 +3233,8 @@ impl App {
             alta: None,
             consulta_num: 0,
             nubes: Arc::default(),
+            proxy_probando: false,
+            proxy_dice: None,
             js: None,
             js_installing: false,
             js_progress: 0.0,
@@ -3543,7 +3550,7 @@ impl App {
                 let te = ui.add_sized(
                     [360.0, 32.0],
                     egui::TextEdit::singleline(&mut self.art_tag)
-                        .hint_text("yukinoshita_yukino"),
+                        .hint_text(pista_gris("yukinoshita_yukino")),
                 );
                 if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     buscar = true;
@@ -4991,6 +4998,9 @@ impl App {
                                 self.rows[i].dir = None;
                             }
                         }
+                        if matches!(self.rows[i].status, Status::Cupo(_)) {
+                            self.rows[i].speed = 0.0;
+                        }
                         if self.rows[i].status == Status::Done {
                             self.rows[i].speed = 0.0;
                             if self.rows[i].size > 0 {
@@ -5069,6 +5079,10 @@ impl App {
                     }
                 }
                 Ev::Calidades(n, r) => self.recibir_calidades(n, r),
+                Ev::ProxyProbado(r) => {
+                    self.proxy_probando = false;
+                    self.proxy_dice = Some(r);
+                }
                 Ev::Nubes(n) => self.nubes = Arc::new(n),
                 Ev::Js(m) => {
                     self.js = m;
@@ -5616,22 +5630,18 @@ struct DlSpec {
     audio_url: String,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn download_task(
-    client: reqwest::Client,
-    spec: DlSpec,
-    sem: Arc<Semaphore>,
-    tx: UnboundedSender<Ev>,
-    ytdlp: Option<String>,
-    galdl: Option<String>,
-    cyberdrop: Option<String>,
-) {
+/// Espera turno para bajar. `None` = no hay que seguir, y ya se ha dicho por qué.
+async fn reservar_hueco(
+    sem: &Arc<Semaphore>,
+    spec: &DlSpec,
+    tx: &UnboundedSender<Ev>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
     // Aquí había un `else { return }` mudo. Si el semáforo se cierra o se
     // reemplaza mientras hay tareas esperando turno, `acquire_owned` devuelve
     // Err y la tarea se moría sin decir nada: la fila se quedaba en «Esperando»
     // eternamente, sin error, sin progreso y sin forma de saber por qué.
     // Un fallo invisible es peor que uno ruidoso.
-    let _permit = match sem.clone().acquire_owned().await {
+    let hueco = match sem.clone().acquire_owned().await {
         Ok(p) => p,
         Err(e) => {
             let _ = tx.send(Ev::ErrorDetail(
@@ -5642,13 +5652,62 @@ async fn download_task(
                 spec.id,
                 Status::Error(msg_lang("cola interrumpida; pulsa Reintentar", "queue interrupted; press Retry").into()),
             ));
-            return;
+            return None;
         }
     };
     if spec.cancel.load(Ordering::Relaxed) {
         let _ = tx.send(Ev::Status(spec.id, Status::Paused));
+        return None;
+    }
+    Some(hueco)
+}
+
+/// Espera a que MEGA vuelva a dar datos, si no los da. `false` = el usuario ha
+/// pulsado Pausa.
+///
+/// Por la hora del reloj y no contando: si el ordenador se suspende, al
+/// despertar ya habrá pasado.
+async fn esperar_cupo(spec: &DlSpec, tx: &UnboundedSender<Ev>) -> bool {
+    let mut dicho = None;
+    while let Some(h) = mega::cupo_hasta() {
+        if dicho != Some(h) {
+            dicho = Some(h);
+            let _ = tx.send(Ev::Status(spec.id, Status::Cupo(h)));
+        }
+        if mega::sleep_cancellable(Duration::from_secs(1), &spec.cancel).await {
+            let _ = tx.send(Ev::Status(spec.id, Status::Paused));
+            return false;
+        }
+    }
+    if dicho.is_some() {
+        let _ = tx.send(Ev::Status(spec.id, Status::Waiting));
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_task(
+    client: reqwest::Client,
+    spec: DlSpec,
+    sem: Arc<Semaphore>,
+    tx: UnboundedSender<Ev>,
+    ytdlp: Option<String>,
+    galdl: Option<String>,
+    cyberdrop: Option<String>,
+) {
+    // MEGA va aparte: cuando se agota el cupo hay que esperar horas, y
+    // esperar sin soltar el hueco pararía todas las demás descargas.
+    if spec.engine == Engine::Mega {
+        while esperar_cupo(&spec, &tx).await {
+            let Some(_hueco) = reservar_hueco(&sem, &spec, &tx).await else { return };
+            // Puede haberse agotado mientras se esperaba el hueco.
+            if mega::cupo_hasta().is_none() && !run_mega(&red::vigente(&client), &spec, &tx).await {
+                return;
+            }
+        }
         return;
     }
+    let Some(_permit) = reservar_hueco(&sem, &spec, &tx).await else { return };
 
     match spec.engine {
         Engine::YtDlp => {
@@ -5667,11 +5726,7 @@ async fn download_task(
             run_cyberdrop(&spec, &spec.url.clone(), &tx, cyberdrop.as_deref()).await;
             return;
         }
-        Engine::Mega => {
-            run_mega(&client, &spec, &tx).await;
-            return;
-        }
-        Engine::Http => {}
+        Engine::Mega | Engine::Http => {}
     }
 
     let _ = tx.send(Ev::Status(spec.id, Status::Downloading));
@@ -6532,7 +6587,7 @@ async fn patreon_resolver_coleccion(url: String, cookies: &[String]) -> String {
     let Some(coleccion) = patreon_coleccion_id(&url) else {
         return url;
     };
-    let cliente = match reqwest::Client::builder()
+    let cliente = match red::constructor()
         .connect_timeout(Duration::from_secs(10))
         .build()
     {
@@ -6609,7 +6664,7 @@ async fn patreon_listar_post(
          &fields%5Bpost%5D=title,published_at,current_user_can_view,url"
     );
 
-    let cliente = reqwest::Client::builder()
+    let cliente = red::constructor()
         .connect_timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
@@ -6925,7 +6980,7 @@ async fn patreon_listar_por_api(
     };
     let autor = patreon_autor_de_url(url);
 
-    let Ok(cliente) = reqwest::Client::builder()
+    let Ok(cliente) = red::constructor()
         .connect_timeout(Duration::from_secs(10))
         .build()
     else {
@@ -7632,7 +7687,7 @@ async fn patreon_campaign_id(url: &str, cookies: &[String]) -> Option<String> {
     if let Some(id) = patreon_id_de_url(url) {
         return Some(id);
     }
-    let cliente = reqwest::Client::builder()
+    let cliente = red::constructor()
         .connect_timeout(Duration::from_secs(10))
         .build()
         .ok()?;
@@ -10622,13 +10677,14 @@ fn pista_ytdlp(url: &str, err: &str) -> Option<&'static str> {
 /// fila se expande en una por archivo, reutilizando el mismo mecanismo que ya
 /// usan los hosters nativos: así cada archivo tiene su propio progreso, su
 /// pausa y su error, en vez de una barra única y opaca.
-async fn run_mega(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSender<Ev>) {
+/// Devuelve `true` si se ha quedado sin cupo: hay que esperar y repetir.
+async fn run_mega(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSender<Ev>) -> bool {
     // Pausar mientras 100 filas están resolviendo debe notarse YA. Sin esta
     // comprobación, cada tarea encolada seguía haciendo su petición aunque el
     // usuario ya hubiera pulsado Pausa.
     if spec.cancel.load(Ordering::Relaxed) {
         let _ = tx.send(Ev::Status(spec.id, Status::Paused));
-        return;
+        return false;
     }
     let _ = tx.send(Ev::Status(spec.id, Status::Resolving));
 
@@ -10639,7 +10695,7 @@ async fn run_mega(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSender<
             // se informa sin incluir la URL, que podría llevar la clave.
             let _ = tx.send(Ev::ErrorDetail(spec.id, e.to_string()));
             let _ = tx.send(Ev::Status(spec.id, Status::Error(e.to_string())));
-            return;
+            return false;
         }
     };
 
@@ -10651,6 +10707,16 @@ async fn run_mega(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSender<
     fn detail(link: &mega::MegaLink, e: &mega::MegaError) -> String {
         format!("{e}\n\nenlace: {}\nid: {}", link.redacted(), link.handle())
     }
+    // Todo error de MEGA pasa por aquí: el de cupo no es un fallo, es esperar.
+    let fallo = |link: &mega::MegaLink, e: &mega::MegaError| -> bool {
+        if let mega::MegaError::TransferQuotaExceeded(segundos) = e {
+            mega::agotar_cupo(*segundos);
+            return true;
+        }
+        let _ = tx.send(Ev::ErrorDetail(spec.id, detail(link, e)));
+        let _ = tx.send(Ev::Status(spec.id, Status::Error(e.to_string())));
+        false
+    };
 
     // ---------------- Carpeta pública: expandir en una fila por archivo -------
     //
@@ -10696,15 +10762,13 @@ async fn run_mega(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSender<
                             "MEGA: the folder contains no downloadable files",
                         );
                         let _ = tx.send(Ev::Status(spec.id, Status::Error(aviso.into())));
-                        return;
+                        return false;
                     }
                     let _ = tx.send(Ev::FileHostResolved(spec.id, items));
-                    return;
+                    return false;
                 }
                 Err(e) => {
-                    let _ = tx.send(Ev::ErrorDetail(spec.id, detail(&link, &e)));
-                    let _ = tx.send(Ev::Status(spec.id, Status::Error(e.to_string())));
-                    return;
+                    return fallo(&link, &e);
                 }
             }
         }
@@ -10726,13 +10790,11 @@ async fn run_mega(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSender<
                         let err = mega::MegaError::NotFound;
                         let _ = tx.send(Ev::ErrorDetail(spec.id, detail(&link, &err)));
                         let _ = tx.send(Ev::Status(spec.id, Status::Error(err.to_string())));
-                        return;
+                        return false;
                     }
                 },
                 Err(e) => {
-                    let _ = tx.send(Ev::ErrorDetail(spec.id, detail(&link, &e)));
-                    let _ = tx.send(Ev::Status(spec.id, Status::Error(e.to_string())));
-                    return;
+                    return fallo(&link, &e);
                 }
             }
         }
@@ -10752,15 +10814,13 @@ async fn run_mega(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSender<
     let info = match mega::resolve_file(client, &query_link, folder.as_deref()).await {
         Ok(i) => i,
         Err(e) => {
-            let _ = tx.send(Ev::ErrorDetail(spec.id, detail(&link, &e)));
-            let _ = tx.send(Ev::Status(spec.id, Status::Error(e.to_string())));
-            return;
+            return fallo(&link, &e);
         }
     };
 
     if spec.cancel.load(Ordering::Relaxed) {
         let _ = tx.send(Ev::Status(spec.id, Status::Paused));
-        return;
+        return false;
     }
 
     // El tamaño real llega con los metadatos: nunca se muestra un 0 % inventado
@@ -10808,10 +10868,10 @@ async fn run_mega(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSender<
             let _ = tx.send(Ev::Status(spec.id, Status::Paused));
         }
         Err(e) => {
-            let _ = tx.send(Ev::ErrorDetail(spec.id, detail(&link, &e)));
-            let _ = tx.send(Ev::Status(spec.id, Status::Error(e.to_string())));
+            return fallo(&link, &e);
         }
     }
+    false
 }
 
 /// Descarga y decodifica la previsualización de un elemento de galería.
@@ -11407,7 +11467,7 @@ async fn v2ph_login(
     };
 
     // Cliente propio SIN redirecciones automáticas, solo para el envío
-    let sin_redir = reqwest::Client::builder()
+    let sin_redir = red::constructor()
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(ua)
         .build()
@@ -12986,6 +13046,35 @@ async fn analyze_profile(program: String, url: String, extra_args: Vec<String>, 
     }
 }
 
+/// El cliente HTTP de la aplicación. Se vuelve a crear al cambiar el proxy.
+fn construir_cliente(ipv4: bool) -> reqwest::Client {
+    // Sin Referer fijo: se calcula por petición según el dominio (ver
+    // `referer_for`). Mandar el de TikTok a un CDN de Douyin activaba su
+    // protección anti-hotlink y tumbaba las descargas de imágenes.
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(reqwest::header::USER_AGENT, UA.parse().unwrap());
+    headers.insert(
+        reqwest::header::ACCEPT,
+        "image/avif,image/webp,image/apng,image/*,video/*,*/*;q=0.8".parse().unwrap(),
+    );
+    let mut cb = red::constructor()
+        .default_headers(headers)
+        .connect_timeout(Duration::from_secs(15))
+        // PLAZO POR LECTURA, no total: se reinicia con cada trozo que
+        // llega, así que no corta una descarga grande y lenta. Lo que sí
+        // corta es un servidor que acepta la conexión y luego no manda
+        // nada. Sin esto, `send()` esperaba indefinidamente las cabeceras
+        // de los servidores de Kemono y las filas se quedaban al 0 %
+        // «Descargando» para siempre, sin error y sin reintento.
+        .read_timeout(Duration::from_secs(60));
+    if ipv4 {
+        // Atarse a la dirección IPv4 comodín obliga a un zócalo IPv4, con
+        // lo que las direcciones IPv6 del sitio ni se intentan.
+        cb = cb.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    }
+    cb.build().expect("reqwest client")
+}
+
 /// Carpeta de datos de la aplicación: la cola y los motores integrados.
 fn dir_datos() -> PathBuf {
     let base = if cfg!(windows) {
@@ -13119,10 +13208,9 @@ fn version_de_location(location: &str) -> Option<String> {
 
 /// Cliente que NO sigue redirecciones, compartido. Lo usan quienes necesitan
 /// leer el `Location` o las cookies de una respuesta 302 antes de seguirla.
-fn cliente_sin_redireccion() -> &'static reqwest::Client {
-    static CLIENTE: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENTE.get_or_init(|| {
-        reqwest::Client::builder()
+fn cliente_sin_redireccion() -> reqwest::Client {
+    red::sin_redireccion(|| {
+        red::constructor()
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(UA)
             .connect_timeout(Duration::from_secs(15))
@@ -13379,6 +13467,7 @@ async fn install_cyberdrop(tx: UnboundedSender<Ev>) {
 
     // 2) uv tool install cyberdrop-dl-patched (el paquete mantenido en PyPI)
     let mut cmd = tokio::process::Command::new(&uv);
+    red::entorno(&mut cmd);
     cmd.args([
         "tool", "install", "--managed-python", "-p", "<3.14",
         "--force", "cyberdrop-dl-patched>=10.0,<11.0",
@@ -13437,15 +13526,15 @@ async fn ensure_uv(tx: &UnboundedSender<Ev>) -> Result<String, String> {
             "-NoProfile", "-ExecutionPolicy", "ByPass", "-c",
             "irm https://astral.sh/uv/install.ps1 | iex",
         ]);
+        red::entorno(&mut c);
         c.creation_flags(0x0800_0000);
         c.status().await
     };
     #[cfg(not(windows))]
     let install = {
-        tokio::process::Command::new("sh")
-            .args(["-c", "curl -LsSf https://astral.sh/uv/install.sh | sh"])
-            .status()
-            .await
+        let mut c = tokio::process::Command::new("sh");
+        red::entorno(&mut c);
+        c.args(["-c", "curl -LsSf https://astral.sh/uv/install.sh | sh"]).status().await
     };
 
     match install {
@@ -14027,7 +14116,9 @@ fn apply_theme(ctx: &egui::Context) {
     v.window_fill = PANEL();
     v.window_rounding = Rounding::same(12.0);
     v.window_stroke = Stroke::new(1.0f32,CARD_HOVER());
-    v.extreme_bg_color = CARD(); // fondo de TextEdit / ProgressBar
+    // Fondo de TextEdit / ProgressBar. Con el de la tarjeta, un campo vacío no
+    // se veía: solo quedaba su rótulo.
+    v.extreme_bg_color = CARD_HOVER();
     v.faint_bg_color = Color32::from_rgb(25, 28, 36); // striped
     v.selection.bg_fill = ACCENT().gamma_multiply(0.35);
     v.selection.stroke = Stroke::new(1.0f32,ACCENT());
@@ -14069,6 +14160,12 @@ fn apply_theme(ctx: &egui::Context) {
 }
 
 // ============================= Componentes UI =============================
+
+/// El ejemplo de dentro de un campo vacío, en gris: con el color normal
+/// parecía que ya había algo escrito.
+fn pista_gris(texto: impl Into<String>) -> RichText {
+    RichText::new(texto).color(MUTED())
+}
 
 fn card_frame() -> egui::Frame {
     egui::Frame::none()
@@ -14644,7 +14741,7 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_sized(
                     [200.0, 30.0],
-                    egui::TextEdit::singleline(&mut self.search).hint_text(t(lang, "btn.search_hint")),
+                    egui::TextEdit::singleline(&mut self.search).hint_text(pista_gris(t(lang, "btn.search_hint"))),
                 );
             });
         });
@@ -14655,6 +14752,16 @@ impl App {
                 ui.label(RichText::new(&self.cola_aviso).size(12.0).color(AMBER()));
                 if self.cola.is_some() && ui.small_button("✖").clicked() {
                     self.cola_aviso.clear();
+                }
+            });
+            ui.add_space(8.0);
+        }
+
+        if let (Some(h), true) = (mega::cupo_hasta(), self.rows.iter().any(|r| matches!(r.status, Status::Cupo(_)))) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(i18n::cupo_aviso(lang, h.saturating_sub(mega::ahora()))).size(12.0).color(AMBER()));
+                if ui.small_button(msg_lang("Reintentar ya", "Retry now")).clicked() {
+                    mega::olvidar_cupo();
                 }
             });
             ui.add_space(8.0);
@@ -14866,6 +14973,7 @@ impl App {
                                     Status::Downloading
                                     | Status::Waiting
                                     | Status::Resolving
+                                    | Status::Cupo(_)
                                     | Status::Verifying => {
                                         if ui.small_button("⏸").on_hover_text(t(lang, "tip.pause")).clicked() {
                                             actions.push((i, RowAction::Pause));
@@ -14986,10 +15094,10 @@ impl App {
                 ui.add_sized(
                     [420.0, 30.0],
                     egui::TextEdit::singleline(&mut self.profile_url)
-                        .hint_text(msg_lang(
+                        .hint_text(pista_gris(msg_lang(
                             "https://www.tiktok.com/@usuario  ·  threads.com/@usuario  ·  weibo.com/u/…",
                             "https://www.tiktok.com/@user  ·  threads.com/@user  ·  weibo.com/u/…",
-                        )),
+                        ))),
                 );
                 if soft_button(ui, t(lang, "btn.paste")).clicked() {
                     if let Ok(mut cb) = arboard::Clipboard::new() {
@@ -16425,7 +16533,7 @@ impl App {
             ui.horizontal(|ui| {
                 let te = ui.add_sized(
                     [360.0, 30.0],
-                    egui::TextEdit::singleline(&mut self.kemono_busqueda).hint_text(t(lang, "kemono.creador_hint")),
+                    egui::TextEdit::singleline(&mut self.kemono_busqueda).hint_text(pista_gris(t(lang, "kemono.creador_hint"))),
                 );
                 if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     buscar = true;
@@ -16444,11 +16552,11 @@ impl App {
                 ui.label(RichText::new(t(lang, "kemono.filtros")).size(12.0).color(MUTED()));
                 ui.add_sized(
                     [220.0, 26.0],
-                    egui::TextEdit::singleline(&mut self.kemono_q).hint_text(t(lang, "kemono.q_hint")),
+                    egui::TextEdit::singleline(&mut self.kemono_q).hint_text(pista_gris(t(lang, "kemono.q_hint"))),
                 );
                 ui.add_sized(
                     [160.0, 26.0],
-                    egui::TextEdit::singleline(&mut self.kemono_tag).hint_text(t(lang, "kemono.tag_hint")),
+                    egui::TextEdit::singleline(&mut self.kemono_tag).hint_text(pista_gris(t(lang, "kemono.tag_hint"))),
                 );
             });
             ui.add_space(6.0);
@@ -16555,7 +16663,7 @@ impl App {
                 let te = ui.add_sized(
                     [420.0, 30.0],
                     egui::TextEdit::singleline(&mut self.booru_tags)
-                        .hint_text("landscape scenery 1girl  ·  rating:general"),
+                        .hint_text(pista_gris("landscape scenery 1girl  ·  rating:general")),
                 );
                 // Enter también busca
                 if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -17140,7 +17248,7 @@ impl App {
                 ui.add_sized(
                     [440.0, 30.0],
                     egui::TextEdit::singleline(&mut self.torrent_input)
-                        .hint_text("magnet:?xt=…   ·   https://…/archivo.torrent"),
+                        .hint_text(pista_gris("magnet:?xt=…   ·   https://…/archivo.torrent")),
                 );
                 if soft_button(ui, t(lang, "btn.paste")).clicked() {
                     if let Ok(mut cb) = arboard::Clipboard::new() {
@@ -17651,7 +17759,7 @@ impl App {
             ui.horizontal(|ui| {
                 let mut f = self.settings.cookies_file.clone();
                 if ui
-                    .add_sized([300.0, 26.0], egui::TextEdit::singleline(&mut f).hint_text("cookies.txt"))
+                    .add_sized([300.0, 26.0], egui::TextEdit::singleline(&mut f).hint_text(pista_gris("cookies.txt")))
                     .changed()
                 {
                     self.settings.cookies_file = f;
@@ -17680,7 +17788,7 @@ impl App {
                 ui.add_sized(
                     [ancho, 26.0],
                     egui::TextEdit::singleline(&mut self.settings.user_agent)
-                        .hint_text(UA),
+                        .hint_text(pista_gris(UA)),
                 );
                 if soft_button(ui, t(lang, "set.ua_clear")).clicked() {
                     self.settings.user_agent.clear();
@@ -17947,6 +18055,8 @@ impl App {
                 self.toast(t(lang, "set.ipv4_reinicio"));
             }
             ui.label(RichText::new(t(lang, "set.ipv4_note")).size(11.5).color(MUTED()));
+            ui.add_space(8.0);
+            self.ajuste_proxy(ui);
         });
         ui.add_space(12.0);
 
@@ -17990,7 +18100,7 @@ impl App {
                     );
                     ui.add_sized(
                         [140.0, 24.0],
-                        egui::TextEdit::singleline(&mut c.user).hint_text(pista),
+                        egui::TextEdit::singleline(&mut c.user).hint_text(pista_gris(pista)),
                     );
                     // password(true): la clave no queda a la vista de nadie
                     // que mire la pantalla ni en una captura — que es
@@ -17999,7 +18109,7 @@ impl App {
                         [200.0, 24.0],
                         egui::TextEdit::singleline(&mut c.key)
                             .password(true)
-                            .hint_text(t(lang, "set.booru_hint_key")),
+                            .hint_text(pista_gris(t(lang, "set.booru_hint_key"))),
                     );
                     if let Some(u) = site.api_key_url {
                         if ui.small_button(t(lang, "set.booru_get_key")).clicked() {

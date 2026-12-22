@@ -24,7 +24,8 @@ pub enum MegaError {
     /// Acceso denegado (API -11 EACCESS / -16 blocked)
     AccessDenied,
     /// Cuota de transferencia agotada (HTTP 509, API -17 ETOOMANY)
-    TransferQuotaExceeded,
+    /// Con los segundos que faltan para tener más, si MEGA lo dice.
+    TransferQuotaExceeded(Option<u64>),
     /// Limitación de ritmo: hay que esperar (API -4 ERATELIMIT)
     RateLimited,
     /// Congestión temporal; MEGA pide reintento con espera (API -3 EAGAIN)
@@ -62,7 +63,7 @@ impl MegaError {
             -11 => MegaError::AccessDenied,        // EACCESS
             -15 => MegaError::AccessDenied,        // ESID
             -16 => MegaError::AccessDenied,        // EBLOCKED
-            -17 => MegaError::TransferQuotaExceeded, // ETOOMANY
+            -17 => MegaError::TransferQuotaExceeded(None), // ETOOMANY
             -18 => MegaError::TemporaryUnavailable, // EEXPIRED / temporarily unavailable
             other => MegaError::Api(other),
         }
@@ -130,7 +131,7 @@ impl fmt::Display for MegaError {
                 "MEGA: acceso denegado a este enlace",
                 "MEGA: access denied for this link"
             )),
-            MegaError::TransferQuotaExceeded => write!(f, "{}", m!(
+            MegaError::TransferQuotaExceeded(_) => write!(f, "{}", m!(
                 "MEGA: cuota de transferencia agotada; inténtalo más tarde",
                 "MEGA: transfer quota exhausted; try again later"
             )),

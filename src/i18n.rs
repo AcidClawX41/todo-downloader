@@ -1117,6 +1117,30 @@ pub fn cola_recuperada(lang: Lang, n: usize) -> String {
     }
 }
 
+/// «2 h 14 min», «5 min».
+fn falta(segundos: u64) -> String {
+    match segundos.div_ceil(60) {
+        m if m >= 60 => format!("{} h {} min", m / 60, m % 60),
+        m => format!("{} min", m.max(1)),
+    }
+}
+
+/// MEGA sin cupo, en la columna de estado.
+pub fn cupo(lang: Lang, segundos: u64) -> String {
+    match lang {
+        Lang::Es => format!("Cupo · {}", falta(segundos)),
+        Lang::En => format!("Quota · {}", falta(segundos)),
+    }
+}
+
+pub fn cupo_aviso(lang: Lang, segundos: u64) -> String {
+    let f = falta(segundos);
+    match lang {
+        Lang::Es => format!("MEGA ha agotado los datos gratuitos de tu conexión. Las descargas de MEGA siguen solas dentro de {f}, donde iban; las demás no esperan."),
+        Lang::En => format!("MEGA has used up your connection's free data. MEGA downloads carry on by themselves in {f}, where they were; the others do not wait."),
+    }
+}
+
 /// Varios vídeos en la ventana de añadir.
 pub fn para_los_videos(lang: Lang, n: usize) -> String {
     match lang {
