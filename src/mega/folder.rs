@@ -142,12 +142,13 @@ pub async fn list(
         return Err(MegaError::MalformedResponse("demasiados nodos"));
     }
 
-    // El primer nodo es la raíz: su clave compartida es la del enlace
-    let mut share_keys: HashMap<String, [u8; 16]> = HashMap::new();
-    if let Some(h) = nodes.first().and_then(|n| n.get("h")).and_then(|v| v.as_str()) {
-        share_keys.insert(h.to_string(), folder_key);
-    }
+    leer(nodes, &folder_key)
+}
 
+/// Los elementos que manda MEGA, descifrados con la clave del enlace.
+fn leer(nodes: &[serde_json::Value], folder_key: &[u8; 16]) -> Result<Vec<MegaFolderEntry>> {
+    // El primer nodo es la raíz: su clave compartida es la del enlace
+    let raiz = nodes.first().and_then(|n| n.get("h")).and_then(|v| v.as_str()).unwrap_or("");
     let mut out: Vec<MegaFolderEntry> = Vec::new();
 
     for (idx, n) in nodes.iter().enumerate() {
@@ -159,26 +160,19 @@ pub async fn list(
         }
         let is_root = idx == 0;
 
-        let node_key: Vec<u8> = if is_root {
-            folder_key.to_vec()
+        let a = n.get("a").and_then(|v| v.as_str()).unwrap_or("");
+        let nombre = |clave: &[u8]| crypto::decrypt_attributes_with(a, &crypto::node_attr_key(clave)?).ok();
+        let mut claves = if is_root {
+            vec![folder_key.to_vec()]
         } else {
-            let k = n.get("k").and_then(|v| v.as_str()).unwrap_or("");
-            match decrypt_node_key(k, &folder_key, &share_keys) {
-                Some(k) => k,
-                // Sin `k` utilizable se usa la clave de la carpeta, que es lo
-                // habitual en carpetas públicas planas
-                None => folder_key.to_vec(),
-            }
+            claves_del_nodo(n.get("k").and_then(|v| v.as_str()).unwrap_or(""), raiz, folder_key)
         };
-
-        let name = n
-            .get("a")
-            .and_then(|v| v.as_str())
-            .and_then(|a| {
-                crypto::node_attr_key(&node_key)
-                    .and_then(|k| crypto::decrypt_attributes_with(a, &k).ok())
-            })
-            .unwrap_or_else(|| if is_root { "MEGA".into() } else { handle.to_string() });
+        // La buena es la que abre el nombre. Si ninguna, la primera.
+        let i = claves.iter().position(|k| nombre(k).is_some()).unwrap_or(0);
+        // Sin `k` utilizable se usa la clave de la carpeta, que es lo habitual
+        // en carpetas públicas planas.
+        let node_key = if claves.is_empty() { folder_key.to_vec() } else { claves.swap_remove(i) };
+        let name = nombre(&node_key).unwrap_or_else(|| if is_root { "MEGA".into() } else { handle.to_string() });
 
         let Some(safe) = safe_component(&name) else {
             // Un nombre que no se puede sanear se descarta: mejor perder un
@@ -199,23 +193,20 @@ pub async fn list(
     Ok(out)
 }
 
-/// Descifra la clave de un nodo. `k` tiene la forma `handle:claveBase64`,
-/// posiblemente varias separadas por `/`.
-fn decrypt_node_key(
-    k: &str,
-    folder_key: &[u8; 16],
-    share_keys: &HashMap<String, [u8; 16]>,
-) -> Option<Vec<u8>> {
-    for part in k.split('/') {
-        let (key_handle, enc) = part.split_once(':')?;
-        let dec_key = share_keys.get(key_handle).unwrap_or(folder_key);
-        if let Ok(bytes) = crypto::base64url_decode(enc) {
-            if bytes.len() >= 16 {
-                return Some(crypto::aes128_ecb_decrypt(&bytes, dec_key));
-            }
-        }
-    }
-    None
+/// Las claves que puede tener un nodo. `k` tiene la forma `handle:claveBase64`,
+/// una por cada carpeta COMPARTIDA que lo contiene, separadas por `/`: si alguien
+/// comparte además una subcarpeta, sus archivos traen también la de esa. Solo una
+/// se abre con la clave del enlace, y no siempre es la primera: antes se cogía
+/// esa, y ni el nombre ni el archivo se podían descifrar.
+fn claves_del_nodo(k: &str, raiz: &str, folder_key: &[u8; 16]) -> Vec<Vec<u8>> {
+    let mut v: Vec<(&str, &str)> = k.split('/').filter_map(|p| p.split_once(':')).collect();
+    v.sort_by_key(|(de, _)| *de != raiz);
+    v.into_iter()
+        .filter_map(|(_, enc)| crypto::base64url_decode(enc).ok())
+        // Las más largas van cifradas para una cuenta concreta.
+        .filter(|b| matches!(b.len(), 16 | 32))
+        .map(|b| crypto::aes128_ecb_decrypt(&b, folder_key))
+        .collect()
 }
 
 /// Los archivos que hay dentro de la carpeta `desde` (o en toda la compartida),
@@ -262,6 +253,45 @@ pub fn repartir<'a>(entries: &'a [MegaFolderEntry], desde: Option<&str>) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cifra(clave: &[u8; 16], datos: &[u8], encadenado: bool) -> String {
+        use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
+        let c = aes::Aes128::new(GenericArray::from_slice(clave));
+        let (mut antes, mut v) = ([0u8; 16], Vec::new());
+        for b in datos.chunks(16) {
+            let mut x = [0u8; 16];
+            x[..b.len()].copy_from_slice(b);
+            if encadenado {
+                x.iter_mut().zip(antes).for_each(|(x, a)| *x ^= a);
+            }
+            let mut g = GenericArray::from(x);
+            c.encrypt_block(&mut g);
+            antes = g.into();
+            v.extend_from_slice(&g);
+        }
+        crypto::base64url_encode(&v)
+    }
+
+    #[test]
+    fn de_varias_claves_se_coge_la_que_abre() {
+        let enlace = [7u8; 16];
+        let clave: Vec<u8> = (0..32).collect();
+        let nombre = cifra(&crypto::node_attr_key(&clave).unwrap(), br#"MEGA{"n":"foto.jpg"}"#, true);
+        let (buena, mala) = (cifra(&enlace, &clave, false), cifra(&[9; 16], &clave, false));
+        // Una clave para una cuenta, que es mucho más larga, no cuenta.
+        let ajena = crypto::base64url_encode(&[1; 200]);
+        for k in [
+            format!("RAIZ:{buena}"),
+            format!("OTRA:{mala}/RAIZ:{buena}"),
+            format!("RAIZ:{buena}/OTRA:{mala}"),
+            // La de la raíz, con un nombre que no es el del primer elemento.
+            format!("OTRA:{mala}/uno:{ajena}/DISTINTA:{buena}"),
+        ] {
+            let nodos = json!([{"h": "RAIZ", "t": 1, "a": ""}, {"h": "F", "p": "RAIZ", "t": 0, "s": 5, "a": nombre, "k": k}]);
+            let v = leer(nodos.as_array().unwrap(), &enlace).unwrap();
+            assert_eq!((v[1].name.as_str(), v[1].key.as_slice()), ("foto.jpg", clave.as_slice()), "{k}");
+        }
+    }
 
     #[test]
     fn safe_component_bloquea_travesias() {

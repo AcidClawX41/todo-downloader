@@ -985,8 +985,8 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
             "Installing cyberdrop-dl via uv (downloads Python, takes a while)…"
         ),
         "eng.cyberdrop_note" => entry!(
-            "Opcional. Usa Python gestionado por uv (~astral.sh). Solo hace falta para hosters que se defienden de los scrapers; Pixeldrain, GoFile y MediaFire NO lo necesitan.",
-            "Optional. Uses Python managed by uv (~astral.sh). Only needed for hosts that fight scrapers; Pixeldrain, GoFile and MediaFire do NOT need it."
+            "Opcional. Usa Python gestionado por uv (~astral.sh). Solo hace falta para los sitios que se defienden de los descargadores; MediaFire, Drive, Dropbox, GoFile y los demás NO lo necesitan.",
+            "Optional. Uses Python managed by uv (~astral.sh). Only needed for hosts that fight downloaders; MediaFire, Drive, Dropbox, GoFile and the rest do NOT need it."
         ),
 
         "side.ffmpeg_active" => entry!("● ffmpeg activo", "● ffmpeg active"),
@@ -1194,11 +1194,11 @@ pub fn puesto_en_cola(n: u32) -> String {
 }
 
 /// Resumen de una búsqueda de eMule.
-pub fn emule_resumen(n: usize, bien: usize, total: usize) -> String {
+pub fn emule_resumen(n: usize, bien: usize, total: usize, kad: bool) -> String {
     let r = cuantos(n, ["resultado", "resultados"], ["result", "results"]);
     match lang() {
-        Lang::Es => format!("{r} · han contestado {bien} de {total} servidores"),
-        Lang::En => format!("{r} · {bien} of {total} servers answered"),
+        Lang::Es => format!("{r} · han contestado {bien} de {total} servidores{}", if kad { " y la red Kad" } else { "" }),
+        Lang::En => format!("{r} · {bien} of {total} servers{} answered", if kad { " and the Kad network" } else { "" }),
     }
 }
 
@@ -1353,8 +1353,8 @@ pub fn list_cleared(lang: Lang, n: usize) -> String {
 
 pub fn host_resolved(lang: Lang, n: usize) -> String {
     match lang {
-        Lang::Es if n == 1 => "🔗 1 archivo resuelto del hoster".into(),
-        Lang::Es => format!("🔗 {n} archivos resueltos del hoster"),
+        Lang::Es if n == 1 => "🔗 1 archivo encontrado".into(),
+        Lang::Es => format!("🔗 {n} archivos encontrados"),
         Lang::En if n == 1 => "🔗 1 file resolved from the host".into(),
         Lang::En => format!("🔗 {n} files resolved from the host"),
     }

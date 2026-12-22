@@ -721,7 +721,7 @@ impl Row {
         // Solo con un archivo suelto de tamaño conocido; los demás motores
         // comprueban ellos mismos lo que ya tienen.
         let completa = f.estado == cola::Estado::EnMarcha
-            && engine == Engine::Http
+            && matches!(engine, Engine::Http | Engine::FileHost)
             && f.bytes > 0
             && f.audio.is_empty()
             && dir.as_ref().is_some_and(|d| {
@@ -782,8 +782,8 @@ struct HostItem {
     /// Dentro de la de destino. Vacía, en la de destino misma.
     carpeta: PathBuf,
     cookie: String,
-    /// Motor de la fila resultante. Los hosters nativos resuelven a HTTP
-    /// directo; una carpeta de MEGA expande a filas Engine::Mega.
+    /// Motor de la fila resultante: `Mega` en las carpetas de MEGA y `FileHost`
+    /// en las demás. Cada una saca su enlace cuando le toca.
     engine: Engine,
 }
 
@@ -850,6 +850,8 @@ enum Ev {
     TorrentVpn(String, bool),
     /// Lo que va contestando la búsqueda de eMule, y con quién se pudo hablar.
     Emule(u64, Vec<emule::Hallazgo>),
+    /// Lo que se ha encontrado en Kad.
+    EmuleKad(u64, Vec<emule::Hallazgo>),
     /// La última versión publicada de esta aplicación, y cuándo se miró.
     Novedad(String, u64),
     EmuleFin(u64, Result<(usize, usize), String>),
@@ -932,7 +934,7 @@ enum Engine {
     Http,      // enlace directo a archivo (CDN)
     YtDlp,     // página de vídeo (TikTok, YouTube, Instagram, X…)
     GalleryDl, // post de imágenes (TikTok /photo/, Douyin /note/)
-    FileHost,  // hoster con API abierta resuelto en Rust (Pixeldrain, GoFile, MediaFire)
+    FileHost,  // sitios de compartir archivos, resueltos en Rust: ver `hosters`
     Cyberdrop, // motor opcional para hosters difíciles (Bunkr, Cyberdrop…): necesita Python
     Mega,      // enlaces públicos de MEGA: descifrado nativo en Rust (src/mega)
 }
@@ -974,12 +976,26 @@ const KNOWN_SITES: &[&str] = &[
     "tiktok.com", "douyin.com", "youtube.com", "youtu.be", "instagram.com",
     "twitter.com", "x.com", "reddit.com", "twitch.tv", "vimeo.com",
     "facebook.com", "bilibili.com", "b23.tv", "soundcloud.com", "dailymotion.com",
-    // Hosters de archivos (grupo 2)
-    "pixeldrain.com", "gofile.io", "mediafire.com", "bunkr.", "cyberdrop.",
+    "bunkr.", "cyberdrop.",
     "saint.to", "saint2.su", "pixl.li",
     // Álbumes resueltos de forma nativa (src/v2ph.rs)
     "v2ph.com",
 ];
+
+/// ¿Lo recoge el LinkGrabber al copiarlo?
+///
+/// MEGA y los sitios de compartir archivos, por su reconocedor y no por el
+/// nombre: así entra lo compartido y no la portada ni la carpeta propia. Los
+/// documentos de Google, solo pegándolos: copiar la dirección del que se está
+/// escribiendo es lo más normal del mundo, y no es querer bajarlo.
+fn se_recoge(url: &str) -> bool {
+    // Por servidor: «dropbox.com» y «netflix.com» contienen «x.com». Los que
+    // acaban en punto cambian de terminación cada poco.
+    let h = host_of(&url.to_ascii_lowercase()).unwrap_or_default();
+    KNOWN_SITES.iter().any(|s| if s.ends_with('.') { h.contains(s) } else { host_matches(&h, s) })
+        || mega::is_mega_url(url)
+        || (hosters::is_filehost(url) && !url.contains("docs.google.com"))
+}
 
 /// ¿Es un enlace directo a archivo (descargable por HTTP puro)?
 fn is_direct_media(url: &str) -> bool {
@@ -1428,7 +1444,7 @@ fn engine_for_url(url: &str) -> Engine {
     if mega::is_mega_url(url) {
         return Engine::Mega;
     }
-    // Hosters con API abierta (Pixeldrain, GoFile, MediaFire): resolución nativa
+    // Sitios de compartir archivos (MediaFire, Drive…): resolución nativa
     if hosters::is_filehost(url) {
         return Engine::FileHost;
     }
@@ -4905,7 +4921,7 @@ impl App {
 
         // Lo que va a una carpeta de la nube se baja aparte (ver `nube.rs`).
         // Las galerías no: gallery-dl mira en el destino qué tiene ya.
-        let aparte = (matches!(self.rows[i].engine, Engine::Http | Engine::YtDlp | Engine::Mega)
+        let aparte = (matches!(self.rows[i].engine, Engine::Http | Engine::YtDlp | Engine::Mega | Engine::FileHost)
             && nube::dentro(&dir, &self.nubes))
         .then(|| Self::en_curso(&dir, &self.rows[i]));
 
@@ -5346,6 +5362,7 @@ impl App {
                 }
                 Ev::TorrentVpn(..) => {}
                 Ev::Emule(vez, v) => self.emule.llega(vez, v),
+                Ev::EmuleKad(vez, v) => self.emule.llega_kad(vez, v),
                 Ev::Novedad(v, cuando) => self.novedad(v, cuando),
                 Ev::EmuleFin(vez, r) => self.emule.termina(vez, r),
                 Ev::TorrentClientReady(c, recordados) => {
@@ -5814,7 +5831,7 @@ async fn download_task(
             return;
         }
         Engine::FileHost => {
-            run_filehost(&client, &spec, &tx).await;
+            run_filehost(&client, &spec, &tx, galdl.as_deref()).await;
             return;
         }
         Engine::Cyberdrop => {
@@ -10100,6 +10117,13 @@ async fn try_http(
         break resp;
     };
 
+    // Un enlace que ya no vale, muchos lo contestan con su página y un «todo
+    // bien»: quedaría guardada con el nombre del archivo.
+    let web = spec.path.extension().is_some_and(|e| e.to_string_lossy().to_lowercase().starts_with("htm"));
+    if spec.engine == Engine::FileHost && hosters::es_pagina(&resp) && !web {
+        anyhow::bail!(msg_lang("el sitio ha dado una página en vez del archivo", "the site returned a page instead of the file"));
+    }
+
     let resuming = resp.status().as_u16() == 206 && offset > 0;
     let base = if resuming { offset } else { 0 };
     let total = resp.content_length().map(|len| base + len);
@@ -12432,7 +12456,7 @@ fn spawn_clipboard_watcher(tx: UnboundedSender<Ev>, enabled: Arc<AtomicBool>, gr
                     let links: Vec<String> = re
                         .find_iter(&text)
                         .map(|m| m.as_str().to_string())
-                        .filter(|u| any || KNOWN_SITES.iter().any(|s| u.contains(s)))
+                        .filter(|u| any || se_recoge(u))
                         .collect();
                     if !links.is_empty() && tx.send(Ev::Clipboard(links)).is_err() {
                         return;
@@ -12995,33 +13019,91 @@ async fn run_gallerydl(
     }
 }
 
-/// Motor de hosters nativos (Pixeldrain, GoFile, MediaFire): resuelve la URL
-/// de página a enlaces directos y los emite para que se conviertan en filas
-/// HTTP normales, que ya saben reanudar por Range.
-async fn run_filehost(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSender<Ev>) {
+/// Un sitio de compartir archivos: ver `hosters`. Una carpeta se convierte en
+/// una fila por archivo; un archivo se baja aquí, con un enlace fresco en cada
+/// intento, porque los que dan estos sitios valen unas horas.
+async fn run_filehost(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSender<Ev>, galdl: Option<&str>) {
+    let sitio = hosters::host_name(&spec.url);
     let _ = tx.send(Ev::Status(spec.id, Status::Resolving));
-    match hosters::resolve(client, &spec.url).await {
-        Ok(items) => {
-            let mapped: Vec<HostItem> = items
-                .into_iter()
-                .map(|r| HostItem {
-                    engine: Engine::Http,
-                    url: r.url,
-                    filename: r.filename,
-                    carpeta: PathBuf::new(),
-                    cookie: r.cookie.unwrap_or_default(),
-                })
-                .collect();
-            // La expansión (crear filas hijas y arrancarlas) la hace el hilo de
-            // UI, que es quien puede tocar la cola.
-            let _ = tx.send(Ev::FileHostResolved(spec.id, mapped));
+    let _turno = hosters::turno(&spec.url).await;
+    let mut nombre = spec.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut fallo = String::new();
+    for intento in 1..=MAX_RETRIES as u64 {
+        let d = match hosters::mirar(client, &spec.url, &spec.cancel).await {
+            _ if spec.cancel.load(Ordering::Relaxed) => {
+                let _ = tx.send(Ev::Status(spec.id, Status::Paused));
+                return;
+            }
+            Ok(hosters::Hallado::Archivo(d)) => d,
+            Ok(hosters::Hallado::Carpeta(v)) => {
+                // Las filas las crea el hilo de la interfaz, que es quien puede
+                // tocar la cola.
+                let v = v.into_iter().map(|h| HostItem {
+                    engine: Engine::FileHost,
+                    url: h.pagina,
+                    filename: h.nombre,
+                    carpeta: h.carpeta,
+                    cookie: String::new(),
+                });
+                let _ = tx.send(Ev::FileHostResolved(spec.id, v.collect()));
+                return;
+            }
+            Ok(hosters::Hallado::GalleryDl) => {
+                run_gallerydl(spec, &spec.url, tx, galdl, None).await;
+                return;
+            }
+            // Lo que contesta el sitio no cambia por insistir.
+            Err(e) => {
+                fallo = e.to_string();
+                break;
+            }
+        };
+        // Pegado suelto, la fila no sabía cómo se llama.
+        if nombre.ends_with(&format!("({sitio})")) {
+            nombre = nombre_sin_usar(&spec.path.with_file_name(""), &sanitize_conservando_ext(&d.nombre, 150));
+            let _ = tx.send(Ev::Renamed(spec.id, nombre.clone()));
         }
-        Err(e) => {
-            let msg = format!("{}: {e}", hosters::host_name(&spec.url));
-            let _ = tx.send(Ev::ErrorDetail(spec.id, msg.clone()));
-            let _ = tx.send(Ev::Status(spec.id, Status::Error(msg.chars().take(60).collect())));
+        let s = DlSpec {
+            url: d.url,
+            page_url: String::new(),
+            path: spec.path.with_file_name(&nombre),
+            cookie: d.cookie,
+            auth: String::new(),
+            conexiones: if hosters::una_conexion(&spec.url) { 1 } else { spec.conexiones },
+            ..spec.clone()
+        };
+        let _ = tx.send(Ev::Status(spec.id, Status::Downloading));
+        match try_http(client, &s, tx).await {
+            Ok(HttpOutcome::Done) => {
+                let _ = tx.send(Ev::Status(spec.id, Status::Done));
+                return;
+            }
+            Ok(HttpOutcome::Cancelled) => {
+                let _ = tx.send(Ev::Status(spec.id, Status::Paused));
+                return;
+            }
+            Ok(HttpOutcome::Expired(codigo)) => fallo = format!("HTTP {codigo}"),
+            Err(e) => fallo = e.to_string(),
         }
+        tokio::time::sleep(Duration::from_millis(1500 * intento)).await;
     }
+    let fallo = format!("{sitio}: {fallo}");
+    let _ = tx.send(Ev::ErrorDetail(spec.id, fallo.clone()));
+    let _ = tx.send(Ev::Status(spec.id, Status::Error(fallo.chars().take(60).collect())));
+}
+
+/// Un nombre que no tenga ya otra descarga, ni la carpeta: dos enlaces sueltos
+/// a «foto.jpg» escribirían en el mismo `.part`.
+fn nombre_sin_usar(dir: &std::path::Path, nombre: &str) -> String {
+    static DADOS: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut dados = DADOS.lock().unwrap_or_else(|e| e.into_inner());
+    (1..)
+        .map(|n| numerado(nombre, n))
+        .find(|n| {
+            let p = dir.join(n);
+            !p.exists() && !dir.join(format!("{n}.part")).exists() && dados.insert(p.to_string_lossy().to_lowercase())
+        })
+        .unwrap_or_else(|| nombre.into())
 }
 
 /// Motor opcional cyberdrop-dl para hosters difíciles (Bunkr, Cyberdrop…).
@@ -15103,7 +15185,10 @@ impl App {
                                 if let Some(d) = r.repetida {
                                     ui.label(RichText::new(i18n::ya_bajado(lang, d)).size(11.0).color(AMBER()));
                                 }
-                                ui.label(RichText::new(r.rotulo()).color(TEXT()))
+                                // Recortado aquí y no solo en la columna: lo que
+                                // el texto pide de más ensancha la tabla, y los
+                                // botones acababan fuera de la ventana.
+                                ui.add(egui::Label::new(RichText::new(r.rotulo()).color(TEXT())).truncate())
                                     .on_hover_text(&r.url);
                             });
                             row.col(|ui| {
@@ -18340,6 +18425,12 @@ mod tests {
     /// dominios muy comunes que contienen «x.com» y no tienen nada que ver.
     #[test]
     fn el_enrutado_de_galerias_mira_el_host_no_la_cadena() {
+        for u in ["https://mega.nz/folder/AbCdEfGh#0123456789abcdefghijkl/folder/IjKlMnOp", "https://www.mediafire.com/file/abcdefghij12345/a.7z/file", "https://youtu.be/x", "https://vm.tiktok.com/x", "https://x.com/a", "https://bunkr.si/a/x"] {
+            assert!(se_recoge(u), "{u}");
+        }
+        for u in ["https://docs.google.com/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz012345/edit", "https://www.dropbox.com/home", "https://www.netflix.com/title/1", "https://example.org/?u=https://x.com/a"] {
+            assert!(!se_recoge(u), "{u}");
+        }
         assert!(is_gallery_site("https://x.com/uchiha22631"));
         assert!(is_gallery_site("https://twitter.com/algo"));
         assert!(is_gallery_site("https://mobile.x.com/algo/media"));

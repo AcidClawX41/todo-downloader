@@ -3,8 +3,7 @@
 //!
 //! CÓMO SE ENCUENTRA A LA GENTE. Se está en UN servidor de forma fija, y los
 //! demás se visitan de vez en cuando; además, cada fuente cuenta qué otras
-//! conoce. No hay Kad (la red sin servidores): lo que ningún servidor conozca
-//! no aparecerá.
+//! conoce, y se pregunta en Kad, la red sin servidores.
 //!
 //! EL «ID BAJO». Si nadie puede conectar con este equipo (router, proxy), se
 //! puede bajar de quien sí admite conexiones, pero no de otro en el mismo caso.
@@ -29,6 +28,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, sleep_until, timeout, Instant};
 
+use super::kad::{Kad, Nodo};
 use super::archivo::{escribir_en, leer_en, Archivo, Bloque, Comprobar, Ficha, Hash, PARTE};
 use super::{
     con_largo, conectar, entrada, etiqueta_num, identidad, limpiar, paquete, publica, recibir, Canal, Lector, Nombre,
@@ -58,6 +58,12 @@ const TROZO: u64 = 10_240;
 /// segundos. Los de ahora contestan a siete cada 28 y tiran las demás sin decir
 /// nada: aquel archivo se quedaba sin fuentes hasta la vuelta siguiente.
 const CREDITO: f64 = 5.0;
+/// Entre una consulta a Kad y la siguiente: allí tiran a quien repite mucho.
+const ENTRE_KAD: Duration = Duration::from_secs(8);
+/// Cada cuánto se vuelve a mirar un archivo, y a decir que se tiene. Lo segundo
+/// se olvida a las cinco horas.
+const REPASO_KAD: Duration = Duration::from_secs(60 * 60);
+const ANUNCIO_KAD: Duration = Duration::from_secs(5 * 3600 - 600);
 /// Lo más grande que admite la red.
 pub const MAXIMO: u64 = 256 << 30;
 
@@ -71,11 +77,13 @@ pub struct Opciones {
     pub sube_kbps: u32,
     /// Seguir compartiendo lo que ya está entero.
     pub compartir: bool,
+    /// Buscar también en Kad.
+    pub kad: bool,
 }
 
 impl Default for Opciones {
     fn default() -> Self {
-        Self { puerto: 0, upnp: false, baja_kbps: 0, sube_kbps: 0, compartir: true }
+        Self { puerto: 0, upnp: false, baja_kbps: 0, sube_kbps: 0, compartir: true, kad: true }
     }
 }
 
@@ -132,6 +140,9 @@ struct Bajada {
     error: Option<String>,
     /// Cuándo se preguntó a cada servidor.
     preguntado: HashMap<SocketAddrV4, Instant>,
+    /// Cuándo se miró en Kad, y cuándo se dijo allí que se tiene.
+    en_kad: Option<Instant>,
+    dicho_en_kad: Option<Instant>,
     comprobando: usize,
     bajado: u64,
     v_baja: f64,
@@ -147,6 +158,8 @@ impl Bajada {
             fuentes: HashMap::new(),
             error: None,
             preguntado: HashMap::new(),
+            en_kad: None,
+            dicho_en_kad: None,
             comprobando: 0,
             bajado: 0,
             v_baja: 0.0,
@@ -232,8 +245,15 @@ struct Dentro {
     oye: bool,
 }
 
-/// De dónde salen los servidores. Se mira cuando ya se puede salir a la red.
-pub type Servidores = std::pin::Pin<Box<dyn std::future::Future<Output = Vec<SocketAddrV4>> + Send>>;
+/// Por dónde se entra: los servidores, y los primeros conocidos de Kad.
+#[derive(Default)]
+pub struct Entradas {
+    pub servidores: Vec<SocketAddrV4>,
+    pub nodos: Vec<Nodo>,
+}
+
+/// Se miran cuando ya se puede salir a la red.
+pub type Servidores = std::pin::Pin<Box<dyn std::future::Future<Output = Entradas> + Send>>;
 
 struct Turno {
     quien: Hash,
@@ -245,6 +265,8 @@ pub struct Motor {
     d: Mutex<Dentro>,
     salida: Salida,
     compartir: bool,
+    con_kad: bool,
+    kad: std::sync::OnceLock<Kad>,
     quien: Hash,
     puerto: u16,
     baja: Limite,
@@ -297,6 +319,8 @@ pub struct Red {
     /// El puerto está libre y se escucha en él.
     pub oye: bool,
     pub sin_vpn: bool,
+    /// Cuántos contestaron en la última consulta a Kad.
+    pub kad: usize,
 }
 
 fn bajo(id: u32) -> bool {
@@ -334,8 +358,10 @@ impl Motor {
         }
         let m = Arc::new(Self {
             d: Mutex::new(d),
-            salida,
             compartir: o.compartir,
+            // Va por UDP, que se saltaría el proxy.
+            con_kad: o.kad && salida.proxy.is_none(),
+            kad: std::sync::OnceLock::new(),
             quien,
             puerto,
             baja: Limite::nuevo(),
@@ -343,6 +369,7 @@ impl Motor {
             huecos: Arc::new(Semaphore::new(HUECOS)),
             carpeta,
             solo_publicas,
+            salida,
             tarea: Mutex::new(None),
         });
         m.limitar(o.baja_kbps, o.sube_kbps);
@@ -415,7 +442,7 @@ impl Motor {
 
     pub fn red(&self) -> Red {
         let d = self.d();
-        Red { servidor: d.servidor.filter(|_| d.id != 0), id_alto: !bajo(d.id), puerto: self.puerto, oye: d.oye, sin_vpn: d.sin_vpn }
+        Red { servidor: d.servidor.filter(|_| d.id != 0), id_alto: !bajo(d.id), puerto: self.puerto, oye: d.oye, sin_vpn: d.sin_vpn, kad: self.kad.get().map_or(0, Kad::vivos) }
     }
 
     pub fn vistas(&self) -> Vec<Vista> {
@@ -567,7 +594,11 @@ async fn latido(m: Arc<Motor>, servidores: Servidores, upnp: bool) {
     }
     m.d().sin_vpn = !crate::torrents::hay_vpn(&m.salida.adaptador);
     crate::torrents::esperar_vpn(&m.salida.adaptador, true).await;
-    let servidores = Arc::new(servidores.await);
+    let Entradas { servidores, nodos } = servidores.await;
+    let servidores = Arc::new(servidores);
+    if m.con_kad {
+        let _ = m.kad.set(Kad::nuevo(nodos, m.nodos().as_deref(), m.salida.clone(), m.solo_publicas));
+    }
     loop {
         // Sin la VPN pedida no sale nada, ni siquiera se escucha.
         crate::torrents::esperar_vpn(&m.salida.adaptador, true).await;
@@ -589,11 +620,36 @@ async fn latido(m: Arc<Motor>, servidores: Servidores, upnp: bool) {
         red.spawn(servidor_fijo(m.clone(), servidores.clone()));
         red.spawn(visitas(m.clone(), servidores.clone()));
         red.spawn(cada_segundo(m.clone()));
+        red.spawn(por_kad(m.clone()));
         crate::torrents::esperar_vpn(&m.salida.adaptador, false).await;
         red.shutdown().await;
         m.fuera_del_servidor();
         let mut d = m.d();
         (d.sin_vpn, d.oye) = (true, false);
+    }
+}
+
+/// Busca en Kad, archivo por archivo, y dice allí lo que se tiene.
+async fn por_kad(m: Arc<Motor>) {
+    let Some(kad) = m.kad.get().filter(|k| !k.vacio()) else { return };
+    loop {
+        sleep(if m.solo_publicas { ENTRE_KAD } else { Duration::from_millis(300) }).await;
+        let Some((h, bytes, anunciar)) = m.toca_en_kad() else { continue };
+        if anunciar {
+            let _ = kad.anunciar(&h, bytes, &m.quien, m.puerto).await;
+        } else if let Ok(v) = kad.fuentes(&h, bytes).await {
+            m.llegan_de_kad(&h, v);
+        }
+        if let Some(r) = m.nodos() {
+            kad.guardar(&r);
+        }
+        if kad.vivos() == 0 {
+            // No hay red, o no deja pasar esto: se prueba otra vez, sin prisa.
+            if let Some(b) = m.d().bajadas.get_mut(&h) {
+                *(if anunciar { &mut b.dicho_en_kad } else { &mut b.en_kad }) = None;
+            }
+            sleep(Duration::from_secs(120)).await;
+        }
     }
 }
 
@@ -779,6 +835,36 @@ impl Motor {
                     g.llamar.push_back(id);
                 }
             }
+        }
+    }
+
+    fn nodos(&self) -> Option<PathBuf> {
+        Some(self.carpeta.as_ref()?.join("nodos"))
+    }
+
+    /// Lo siguiente que hacer en Kad: antes buscar que anunciar, y de cada cosa,
+    /// lo que lleve más tiempo sin hacerse.
+    fn toca_en_kad(&self) -> Option<(Hash, u64, bool)> {
+        let mut d = self.d();
+        // Si no nos pueden llamar, no sirve de nada decir que se tiene.
+        let nos_llaman = !bajo(d.id);
+        let hace = |t: Option<Instant>, cada| t.is_none_or(|t| t.elapsed() > cada);
+        let buscar = d.bajadas.values_mut().filter(|b| b.quiere() && b.fuentes.len() < FUENTES && hace(b.en_kad, REPASO_KAD));
+        if let Some(b) = buscar.min_by_key(|b| b.en_kad) {
+            b.en_kad = Some(Instant::now());
+            return Some((b.a.ficha.hash, b.a.ficha.bytes, false));
+        }
+        let decir = d.bajadas.values_mut().filter(|b| nos_llaman && b.da(self.compartir) && hace(b.dicho_en_kad, ANUNCIO_KAD));
+        let b = decir.min_by_key(|b| b.dicho_en_kad)?;
+        b.dicho_en_kad = Some(Instant::now());
+        Some((b.a.ficha.hash, b.a.ficha.bytes, true))
+    }
+
+    fn llegan_de_kad(&self, h: &Hash, v: Vec<SocketAddrV4>) {
+        let mut d = self.d();
+        let yo = SocketAddrV4::new(ip_de(d.id), self.puerto);
+        if let Some(b) = d.bajadas.get_mut(h) {
+            sumar(b, v.into_iter().filter(|a| *a != yo), self);
         }
     }
 
@@ -1864,7 +1950,9 @@ mod tests {
     }
 
     async fn abierto(servidores: Vec<SocketAddrV4>, c: Option<PathBuf>, o: &Opciones) -> Arc<Motor> {
-        let m = Motor::abrir(Box::pin(std::future::ready(servidores)), c, o, Salida::default(), false).unwrap();
+        let nodos = std::env::var("TD_NODOS").ok().map(|r| super::super::kad::leer_lista(&std::fs::read(r).unwrap()).unwrap());
+        let e = Entradas { servidores, nodos: nodos.unwrap_or_default() };
+        let m = Motor::abrir(Box::pin(std::future::ready(e)), c, o, Salida::default(), false).unwrap();
         hasta("escucha", || m.red().oye).await;
         m
     }
