@@ -37,6 +37,8 @@ mod pruebas_reanudar;
 mod pruebas_mega;
 mod receiver;
 mod red;
+mod emule;
+mod emule_ui;
 mod scripts;
 mod threads;
 mod torrents;
@@ -786,6 +788,9 @@ enum Ev {
     TorrentContenido(torrents::Contenido),
     /// El adaptador de la VPN ha desaparecido (`false`) o ha vuelto.
     TorrentVpn(String, bool),
+    /// Lo que va contestando la búsqueda de eMule, y con quién se pudo hablar.
+    Emule(u64, Vec<emule::Hallazgo>),
+    EmuleFin(u64, Result<(usize, usize), String>),
     TorrentClientReady(Arc<torrents::Client>, Vec<Arc<librqbit::ManagedTorrent>>),
     /// Torrent añadido: id de la app, handle de librqbit, nombre provisional
     TorrentAdded(u64, Arc<librqbit::ManagedTorrent>, String),
@@ -1609,6 +1614,7 @@ enum View {
     Booru,
     Kemono,
     Torrents,
+    Emule,
     Support,
     Done,
     Failed,
@@ -1804,6 +1810,8 @@ struct Settings {
     /// Límite de subida de torrents en KiB/s (0 = sin límite)
     torrent_up_kbps: u32,
     torrent: torrents::Opciones,
+    /// Lista de servidores de eMule. Vacía, la de `emule::LISTA`.
+    emule_lista: String,
 }
 
 impl Default for Settings {
@@ -1858,6 +1866,7 @@ impl Default for Settings {
             torrent_down_kbps: 0,
             torrent_up_kbps: 0,
             torrent: Default::default(),
+            emule_lista: String::new(),
         }
     }
 }
@@ -2899,6 +2908,7 @@ struct App {
     torrents: Vec<torrents::Handle>,
     next_torrent_id: u64,
     torrent_ui: torrents_ui::Estado,
+    emule: emule_ui::Estado,
     /// Ancla del desplazamiento automático con el botón central del ratón
     autoscroll: Option<egui::Pos2>,
     /// Textura del fondo personalizado y ruta con la que se cargó
@@ -3232,6 +3242,7 @@ impl App {
             torrents: Vec::new(),
             next_torrent_id: 0,
             torrent_ui: Default::default(),
+            emule: Default::default(),
             autoscroll: None,
             bg_texture: None,
             bg_loaded_from: String::new(),
@@ -5185,6 +5196,8 @@ impl App {
                     }
                 }
                 Ev::TorrentVpn(..) => {}
+                Ev::Emule(vez, v) => self.emule.llega(vez, v),
+                Ev::EmuleFin(vez, r) => self.emule.termina(vez, r),
                 Ev::TorrentClientReady(c, recordados) => {
                     self.torrent_ui.sin_vpn = false;
                     for inner in recordados {
@@ -14454,6 +14467,9 @@ impl eframe::App for App {
                         if nav_item(ui, self.view == View::Torrents, "🌀", t(lang, "nav.torrents"), self.torrents.len()) {
                             self.view = View::Torrents;
                         }
+                        if nav_item(ui, self.view == View::Emule, "🐴", "eMule", self.emule.cuantos()) {
+                            self.view = View::Emule;
+                        }
                         if nav_item(ui, self.view == View::Done, "✅", t(lang, "nav.completed"), n_done) {
                             self.view = View::Done;
                         }
@@ -14539,6 +14555,7 @@ impl eframe::App for App {
                             .id_source("support_scroll")
                             .show(ui, |ui| self.support_ui(ui));
                     }
+                    View::Emule => self.emule_ui(ui),
                     View::Torrents => {
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
@@ -14668,7 +14685,7 @@ impl App {
                     }
                 }
                 View::Settings | View::Profile | View::Capture | View::Torrents | View::Booru
-                | View::Kemono | View::Artistas | View::Support => {}
+                | View::Kemono | View::Artistas | View::Support | View::Emule => {}
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_sized(
@@ -14711,7 +14728,7 @@ impl App {
                 View::Done => r.status == Status::Done,
                 View::Failed => matches!(r.status, Status::Error(_)),
                 View::Settings | View::Profile | View::Capture | View::Torrents | View::Booru
-                | View::Kemono | View::Artistas | View::Support => false,
+                | View::Kemono | View::Artistas | View::Support | View::Emule => false,
             })
             .filter(|(_, r)| {
                 search.is_empty()

@@ -1167,6 +1167,29 @@ pub fn torrent_conexion(puerto: &str, bloqueados: usize) -> String {
     s
 }
 
+/// Resumen de una búsqueda de eMule.
+pub fn emule_resumen(n: usize, bien: usize, total: usize) -> String {
+    let r = cuantos(n, ["resultado", "resultados"], ["result", "results"]);
+    match lang() {
+        Lang::Es => format!("{r} · han contestado {bien} de {total} servidores"),
+        Lang::En => format!("{r} · {bien} of {total} servers answered"),
+    }
+}
+
+pub fn emule_error(e: &str) -> String {
+    match lang() {
+        Lang::Es => format!("No ha contestado ningún servidor ({e})."),
+        Lang::En => format!("No server answered ({e})."),
+    }
+}
+
+pub fn emule_abrir(n: usize) -> String {
+    match lang() {
+        Lang::Es => format!("⬇  Abrir en eMule ({n})"),
+        Lang::En => format!("⬇  Open in eMule ({n})"),
+    }
+}
+
 pub fn vpn_no_esta(cual: &str) -> String {
     match lang() {
         Lang::Es => format!("la VPN «{cual}» no está conectada. Los torrents esperan a que lo esté"),

@@ -5527,6 +5527,7 @@ dependencies = [
  "arboard",
  "eframe",
  "egui_extras",
+ "flate2",
  "image",
  "libc",
  "librqbit",
@@ -5540,6 +5541,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-socks",
  "winres",
  "zip",
 ]
