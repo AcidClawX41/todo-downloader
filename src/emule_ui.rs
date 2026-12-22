@@ -215,23 +215,19 @@ impl App {
     }
 
     pub fn emule_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new(msg_lang("Red de eMule", "eMule network")).size(24.0).strong().color(Color32::WHITE));
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(msg_lang(
-                "Busca y descarga desde aquí, sin instalar nada más.",
-                "Search and download right here, with nothing else to install.",
-            ))
-            .color(MUTED()),
-        );
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            for (a, texto) in [
-                (Apartado::Buscar, msg_lang("🔍  Buscar", "🔍  Search").to_string()),
-                (Apartado::Descargas, format!("{} ({})", msg_lang("⬇  Descargas", "⬇  Downloads"), self.emule.vistas.len())),
-            ] {
-                ui.selectable_value(&mut self.emule.apartado, a, RichText::new(texto).size(14.0));
-            }
+        // Los dos apartados van dentro: son letras blancas sin fondo propio.
+        self.cristal_si_hay_fondo(ui, |app, ui| {
+            let explica = msg_lang("Busca y descarga desde aquí, sin instalar nada más.", "Search and download right here, with nothing else to install.");
+            pinta_titulo(ui, msg_lang("Red de eMule", "eMule network"), RichText::new(explica));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                for (a, texto) in [
+                    (Apartado::Buscar, msg_lang("🔍  Buscar", "🔍  Search").to_string()),
+                    (Apartado::Descargas, format!("{} ({})", msg_lang("⬇  Descargas", "⬇  Downloads"), app.emule.vistas.len())),
+                ] {
+                    ui.selectable_value(&mut app.emule.apartado, a, RichText::new(texto).size(14.0));
+                }
+            });
         });
         ui.add_space(8.0);
         match self.emule.apartado {
@@ -275,14 +271,7 @@ impl App {
             ui.add_space(8.0);
             if self.emule.vistas.is_empty() {
                 ui.add_space(40.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("🐴").size(42.0));
-                    ui.label(
-                        RichText::new(msg_lang("Busca algo, o pega un enlace ed2k.", "Search for something, or paste an ed2k link."))
-                            .size(15.0)
-                            .color(MUTED()),
-                    );
-                });
+                self.mensaje_vacio(ui, "🐴", msg_lang("Busca algo, o pega un enlace ed2k.", "Search for something, or paste an ed2k link."));
             }
             let vistas = std::mem::take(&mut self.emule.vistas);
             for v in &vistas {

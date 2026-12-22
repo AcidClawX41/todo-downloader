@@ -240,9 +240,7 @@ impl App {
 
     pub fn torrents_ui(&mut self, ui: &mut egui::Ui) {
         let lang = self.settings.lang;
-        ui.label(RichText::new(t(lang, "torrent.title")).size(24.0).strong().color(Color32::WHITE));
-        ui.add_space(4.0);
-        ui.label(RichText::new(t(lang, "torrent.subtitle")).color(MUTED()));
+        self.titulo(ui, t(lang, "torrent.title"), RichText::new(t(lang, "torrent.subtitle")));
         ui.add_space(14.0);
         self.torrent_alta(ui);
         ui.add_space(12.0);
@@ -260,11 +258,7 @@ impl App {
 
         if self.torrents.is_empty() {
             ui.add_space(40.0);
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new("🌀").size(42.0));
-                ui.add_space(6.0);
-                ui.label(RichText::new(t(lang, "torrent.empty")).size(15.0).color(MUTED()));
-            });
+            self.mensaje_vacio(ui, "🌀", t(lang, "torrent.empty"));
         }
         for h in self.torrents.clone() {
             self.torrent_tarjeta(ui, &h);
