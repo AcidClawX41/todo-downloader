@@ -312,8 +312,8 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
         // ---------- Ventana Añadir enlaces ----------
         "add.title" => entry!("Añadir enlaces", "Add links"),
         "add.hint" => entry!(
-            "Uno por línea: vídeos de YouTube o TikTok, archivos directos, MEGA, magnet: o ed2k://…",
-            "One per line: YouTube or TikTok videos, direct files, MEGA, magnet: or ed2k://…"
+            "Uno por línea: vídeos de YouTube o TikTok, archivos directos, MEGA, MediaFire, Drive…, magnet: o ed2k://…",
+            "One per line: YouTube or TikTok videos, direct files, MEGA, MediaFire, Drive…, magnet: or ed2k://…"
         ),
         "add.confirm" => entry!("Añadir a la cola", "Add to queue"),
 

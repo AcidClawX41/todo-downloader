@@ -25,11 +25,16 @@ A Windows installer is published alongside it for anyone who prefers one.
 
 **Search and download from the eMule network**, with nothing else installed: each
 result with its seeders and leechers, and each download with who sends it and
-from which country.
+from which country. It asks the servers and Kad, the network that needs none.
 
 ![Search the eMule network, with seeders and leechers, and tick the files to download](docs/media/demo-emule-search.gif)
 
 ![Two eMule downloads with the country, program and speed of who sends them](docs/media/demo-emule-download.gif)
+
+**A shared folder, whole.** MediaFire, Google Drive, Dropbox, GoFile and four more:
+paste the link and each file is one row, with its real name and in its subfolder.
+
+![Paste a shared folder link; it unfolds into one row per file and downloads](docs/media/demo-hosts.gif)
 
 **Quality, or only the sound.** Paste a video, choose the maximum resolution or
 MP3, M4A or Opus, and the folder.
@@ -47,7 +52,8 @@ here; otherwise it waits paused).
 
 ![Switch to the Night theme and back; the icon changes with it](docs/media/demo-night.gif)
 
-<sub>Recorded with the real application on a local test network: the files,
+<sub>Recorded with the real application. The shared folder is a real GoFile one,
+with pictures made for this; the rest runs on a local test network, where files,
 servers and speeds are test ones, addresses are blurred, and the eMule download
 runs at double speed.</sub>
 
@@ -134,12 +140,16 @@ and grew into something that handles 1000+ sites:
   server still has the same file.
 - **Quality, audio only and folder** chosen before downloading a video, with your
   synced cloud folders among the options.
-- **MEGA waits for its quota** and carries on by itself, and there is an optional
-  HTTP or SOCKS5 proxy.
+- **Eight file hosts with their folders**: MediaFire, Google Drive, Dropbox, GoFile,
+  Pixeldrain, Yandex Disk, SendSpace and 1fichier. Pausing for hours no longer
+  breaks them, because each start asks for a fresh link.
+- **MEGA waits for its quota** and carries on by itself, opens a folder inside a
+  shared one, and copes with very large shares. There is also an optional HTTP or
+  SOCKS5 proxy.
 - **A complete torrent client**: seeders and leechers with their country, file
   selection, VPN-only mode, SOCKS5 without leaks, blocklist and share ratio.
-- **An eMule tab** that searches and downloads from the eD2k network with nothing
-  else installed.
+- **An eMule tab** that searches and downloads from the eD2k network, through its
+  servers and **Kad**, with nothing else installed.
 - **Queue control**: speed limit, schedule, order, a warning for what you already
   downloaded, a notification at the end, and unzip.
 - **Safer**: keys in the system keyring, and engines checked by SHA-256.
