@@ -707,18 +707,16 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
         "nav.torrents" => entry!("Torrent", "Torrent"),
         "torrent.title" => entry!("Descargas por Torrent", "Torrent downloads"),
         "torrent.subtitle" => entry!(
-            "Pega un enlace magnet o un archivo .torrent. Motor BitTorrent nativo (DHT, sin proceso externo).",
-            "Paste a magnet link or a .torrent file. Native BitTorrent engine (DHT, no external process)."
+            "Pega un enlace magnet o un archivo .torrent. Sin anuncios, sin otro programa que instalar.",
+            "Paste a magnet link or a .torrent file. No ads, no other program to install."
         ),
         "torrent.add_label" => entry!("MAGNET O ARCHIVO .TORRENT", "MAGNET OR .TORRENT FILE"),
         "torrent.pick_file" => entry!("📄 Archivo…", "📄 File…"),
         "torrent.add_btn" => entry!("➕ Añadir torrent", "➕ Add torrent"),
-        "torrent.adding" => entry!("Iniciando sesión BitTorrent…", "Starting BitTorrent session…"),
         "torrent.ya_estaba" => entry!("Ese torrent ya está en la lista: continúa", "That torrent is already in the list: carrying on"),
         "torrent.added" => entry!("Torrent añadido", "Torrent added"),
         "torrent.empty" => entry!("No hay torrents activos", "No active torrents"),
         "torrent.remove" => entry!("Quitar de la lista (conserva archivos)", "Remove from list (keeps files)"),
-        "torrent.state_init" => entry!("Conectando…", "Connecting…"),
         "torrent.state_down" => entry!("Descargando", "Downloading"),
         "torrent.state_seeding" => entry!("Compartiendo", "Seeding"),
         "torrent.legal" => entry!(
@@ -968,14 +966,6 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
         "torrent.down_limit" => entry!("Descarga:", "Download:"),
         "torrent.up_limit" => entry!("Subida:", "Upload:"),
         "torrent.limit_zero" => entry!("0 = sin límite", "0 = unlimited"),
-        "torrent.peers_tip" => entry!(
-            "Peers conectados ahora mismo (BitTorrent no separa seeders de leechers a nivel agregado)",
-            "Peers connected right now (BitTorrent doesn't split seeders from leechers at aggregate level)"
-        ),
-        "torrent.limit_restart" => entry!(
-            "Los límites se aplican al iniciar la sesión; si ya hay torrents, reinicia la app para cambiarlos.",
-            "Limits apply when the session starts; if torrents are already running, restart the app to change them."
-        ),
 
         // ---------- Hosters de archivos ----------
         "err.need_cyberdrop" => entry!(
@@ -1138,6 +1128,56 @@ pub fn cupo_aviso(lang: Lang, segundos: u64) -> String {
     match lang {
         Lang::Es => format!("MEGA ha agotado los datos gratuitos de tu conexión. Las descargas de MEGA siguen solas dentro de {f}, donde iban; las demás no esperan."),
         Lang::En => format!("MEGA has used up your connection's free data. MEGA downloads carry on by themselves in {f}, where they were; the others do not wait."),
+    }
+}
+
+/// Frase con un número delante, en el idioma activo: «1 semilla», «3 semillas».
+fn cuantos(n: usize, es: [&str; 2], en: [&str; 2]) -> String {
+    let f = if lang() == Lang::Es { es } else { en };
+    format!("{n} {}", f[usize::from(n != 1)])
+}
+
+pub fn semillas(n: usize) -> String {
+    cuantos(n, ["semilla", "semillas"], ["seeder", "seeders"])
+}
+
+pub fn clientes(n: usize) -> String {
+    cuantos(n, ["cliente", "clientes"], ["leecher", "leechers"])
+}
+
+pub fn semillas_titulo(n: usize) -> String {
+    format!("{} · {}", semillas(n), crate::msg_lang("lo tienen entero", "have all of it"))
+}
+
+pub fn clientes_titulo(n: usize) -> String {
+    format!("{} · {}", clientes(n), crate::msg_lang("todavía lo están bajando", "still downloading it"))
+}
+
+pub fn torrent_elegidos(n: usize, bytes: &str) -> String {
+    format!("{} · {bytes}", cuantos(n, ["archivo elegido", "archivos elegidos"], ["file chosen", "files chosen"]))
+}
+
+/// Estado de la conexión: puerto y lista de bloqueo.
+pub fn torrent_conexion(puerto: &str, bloqueados: usize) -> String {
+    let es = lang() == Lang::Es;
+    let mut s = if es { format!("En marcha. Puerto que escucha: {puerto}") } else { format!("Running. Listening port: {puerto}") };
+    if bloqueados > 0 {
+        s += &if es { format!(" · {bloqueados} rangos bloqueados") } else { format!(" · {bloqueados} ranges blocked") };
+    }
+    s
+}
+
+pub fn vpn_no_esta(cual: &str) -> String {
+    match lang() {
+        Lang::Es => format!("la VPN «{cual}» no está conectada. Los torrents esperan a que lo esté"),
+        Lang::En => format!("the VPN “{cual}” is not connected. Torrents wait until it is"),
+    }
+}
+
+pub fn vpn_esperando(cual: &str) -> String {
+    match lang() {
+        Lang::Es => format!("🔒 La VPN «{cual}» no está conectada: torrents cortados. Siguen solos cuando vuelva."),
+        Lang::En => format!("🔒 The VPN “{cual}” is not connected: torrents are cut. They carry on by themselves when it returns."),
     }
 }
 

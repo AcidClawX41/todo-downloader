@@ -40,6 +40,7 @@ mod red;
 mod scripts;
 mod threads;
 mod torrents;
+mod torrents_ui;
 mod v2ph;
 mod ytdlp_plugins;
 use calidad::Calidad;
@@ -781,6 +782,10 @@ enum Ev {
     CyberdropError(String),
     /// La sesión BitTorrent quedó lista (creada de forma perezosa al 1er torrent)
     /// y con ella los torrents que ha recuperado de la sesión anterior
+    /// Lo que trae un torrent que aún no se ha añadido.
+    TorrentContenido(torrents::Contenido),
+    /// El adaptador de la VPN ha desaparecido (`false`) o ha vuelto.
+    TorrentVpn(String, bool),
     TorrentClientReady(Arc<torrents::Client>, Vec<Arc<librqbit::ManagedTorrent>>),
     /// Torrent añadido: id de la app, handle de librqbit, nombre provisional
     TorrentAdded(u64, Arc<librqbit::ManagedTorrent>, String),
@@ -1579,26 +1584,6 @@ fn es_medio_weibo(url: &str) -> bool {
             .is_some_and(|(_, ruta)| ruta.starts_with("media/play"))
 }
 
-/// Decodifica %XX y '+' (espacios) de un valor de query, para el `dn=` del magnet
-fn urldecode_plus(s: &str) -> String {
-    let s = s.replace('+', " ");
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(b);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Hash corto y estable de la URL, para nombrar archivos sin identificador
 fn short_hash(url: &str) -> String {
     use std::hash::{Hash, Hasher};
@@ -1818,6 +1803,7 @@ struct Settings {
     torrent_down_kbps: u32,
     /// Límite de subida de torrents en KiB/s (0 = sin límite)
     torrent_up_kbps: u32,
+    torrent: torrents::Opciones,
 }
 
 impl Default for Settings {
@@ -1871,6 +1857,7 @@ impl Default for Settings {
             torrent_dir: String::new(),
             torrent_down_kbps: 0,
             torrent_up_kbps: 0,
+            torrent: Default::default(),
         }
     }
 }
@@ -2911,10 +2898,7 @@ struct App {
     torrent_celda: Arc<tokio::sync::OnceCell<Arc<torrents::Client>>>,
     torrents: Vec<torrents::Handle>,
     next_torrent_id: u64,
-    torrent_input: String,
-    torrent_adding: bool,
-    /// Cálculo de velocidad por torrent: (bytes previos, instante, velocidad)
-    torrent_speed: std::collections::HashMap<u64, (u64, Instant, f64)>,
+    torrent_ui: torrents_ui::Estado,
     /// Ancla del desplazamiento automático con el botón central del ratón
     autoscroll: Option<egui::Pos2>,
     /// Textura del fondo personalizado y ruta con la que se cargó
@@ -3247,9 +3231,7 @@ impl App {
             torrent_celda: Arc::new(tokio::sync::OnceCell::new()),
             torrents: Vec::new(),
             next_torrent_id: 0,
-            torrent_input: String::new(),
-            torrent_adding: false,
-            torrent_speed: std::collections::HashMap::new(),
+            torrent_ui: Default::default(),
             autoscroll: None,
             bg_texture: None,
             bg_loaded_from: String::new(),
@@ -3343,77 +3325,15 @@ impl App {
         self.cola.is_some().then(|| dir_datos().join("torrents"))
     }
 
-    /// La sesión BitTorrent, creándola si hace falta. `None` = no ha abierto, y
-    /// ya se ha dicho por qué.
-    fn sesion_torrent(&self) -> impl std::future::Future<Output = Option<Arc<torrents::Client>>> + Send + 'static {
-        let celda = self.torrent_celda.clone();
-        let folder = self.settings.torrent_folder();
-        let limits = torrents::Limits {
-            download_kbps: self.settings.torrent_down_kbps,
-            upload_kbps: self.settings.torrent_up_kbps,
-        };
-        let memoria = self.memoria_torrents();
-        let tx = self.tx.clone();
-        async move {
-            let r = celda
-                .get_or_try_init(|| async {
-                    let c = Arc::new(torrents::Client::new(folder, limits, memoria).await?);
-                    let _ = tx.send(Ev::TorrentClientReady(c.clone(), c.recordados()));
-                    anyhow::Ok(c)
-                })
-                .await;
-            match r {
-                Ok(c) => Some(c.clone()),
-                Err(e) => {
-                    let _ = tx.send(Ev::TorrentError(e.to_string()));
-                    None
-                }
-            }
-        }
-    }
-
     /// Trae los torrents de la sesión anterior. Sin ninguno no se abre la
     /// sesión: arrancaría la red de pares para nada.
     fn recuperar_torrents(&mut self) {
         let Some(carpeta) = self.memoria_torrents() else { return };
+        self.torrent_ui.compartido = torrents::Compartido::abrir(Some(carpeta.join("compartido.json")));
         if torrents::preparar_memoria(&carpeta, !self.settings.continuar_al_abrir) > 0 {
             let sesion = self.sesion_torrent();
             self.rt.spawn(sesion);
         }
-    }
-
-    /// Añade un magnet / URL .torrent / ruta local a la sesión BitTorrent,
-    /// creando la sesión de forma perezosa la primera vez.
-    fn add_torrent(&mut self, source: String) {
-        let src = source.trim().to_string();
-        if src.is_empty() {
-            return;
-        }
-        self.torrent_adding = true;
-        let id = self.next_torrent_id;
-        self.next_torrent_id += 1;
-        // Nombre provisional: el `dn=` del magnet, si lo trae
-        let provisional = Regex::new(r"[?&]dn=([^&]+)")
-            .ok()
-            .and_then(|re| re.captures(&src).map(|c| urldecode_plus(&c[1])))
-            .unwrap_or_else(|| "torrent".into());
-
-        // La carpeta base la fija la sesión (creada una vez). Como destino de
-        // ESTE torrent se pasa también la carpeta actual, así respeta cambios.
-        let out = self.settings.torrent_folder().to_string_lossy().into_owned();
-        let tx = self.tx.clone();
-        let sesion = self.sesion_torrent();
-        self.rt.spawn(async move {
-            let Some(client) = sesion.await else { return };
-            match client.add(&src, Some(out)).await {
-                Ok(h) => {
-                    let _ = tx.send(Ev::TorrentAdded(id, h, provisional));
-                }
-                Err(e) => {
-                    let _ = tx.send(Ev::TorrentError(e.to_string()));
-                }
-            }
-        });
     }
 
     /// Desplazamiento automático estilo navegador: clic central para anclar,
@@ -5253,7 +5173,20 @@ impl App {
                     let msg = i18n::install_error(self.settings.lang, "cyberdrop-dl", &e);
                     self.toast(msg);
                 }
+                Ev::TorrentContenido(c) => self.torrent_contenido(c),
+                Ev::TorrentVpn(cual, esta) if cual == self.settings.torrent.adaptador => {
+                    if !esta {
+                        self.torrent_ui.sin_vpn = true;
+                        // La sesión ya está cerrada: sus botones no harían nada.
+                        self.torrent_client = None;
+                    } else if self.torrent_ui.sin_vpn {
+                        self.torrent_ui.sin_vpn = false;
+                        self.reabrir_torrents();
+                    }
+                }
+                Ev::TorrentVpn(..) => {}
                 Ev::TorrentClientReady(c, recordados) => {
+                    self.torrent_ui.sin_vpn = false;
                     for inner in recordados {
                         let id = self.next_torrent_id;
                         self.next_torrent_id += 1;
@@ -5266,19 +5199,17 @@ impl App {
                 Ev::TorrentAdded(_, handle, _)
                     if self.torrents.iter().any(|t| t.inner.info_hash() == handle.info_hash()) =>
                 {
-                    self.torrent_adding = false;
                     if let Some(c) = self.torrent_client.clone() {
                         self.rt.spawn(async move { c.resume(&handle).await });
                     }
                     self.toast(t(self.settings.lang, "torrent.ya_estaba"));
                 }
                 Ev::TorrentAdded(id, handle, name) => {
-                    self.torrent_adding = false;
                     self.torrents.push(torrents::Handle { id, inner: handle, name });
                     self.toast(t(self.settings.lang, "torrent.added"));
                 }
                 Ev::TorrentError(e) => {
-                    self.torrent_adding = false;
+                    self.torrent_deja_de_mirar();
                     self.toast(i18n::torrent_error(self.settings.lang, &e));
                 }
                 Ev::GalleryResults(_, _, epoch) if epoch != self.gallery_epoch => {}
@@ -14300,6 +14231,7 @@ impl eframe::App for App {
         self.drain_events(ctx);
         self.guardar_cola();
         self.seguir_cola();
+        self.atender_torrents();
         // Halos difuminados de fondo (solo en los temas que los usan)
         paint_bg_glow(ctx, self.settings.theme);
 
@@ -17228,273 +17160,6 @@ impl App {
             self.toast(i18n::added_to_queue(lang, n));
             self.view = View::Downloads;
         }
-    }
-
-    // ---------------- Vista de torrents ----------------
-
-    fn torrents_ui(&mut self, ui: &mut egui::Ui) {
-        let lang = self.settings.lang;
-        ui.label(RichText::new(t(lang, "torrent.title")).size(24.0).strong().color(Color32::WHITE));
-        ui.add_space(4.0);
-        ui.label(RichText::new(t(lang, "torrent.subtitle")).color(MUTED()));
-        ui.add_space(14.0);
-
-        // Alta de torrent
-        card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width().min(760.0));
-            ui.label(RichText::new(t(lang, "torrent.add_label")).size(11.0).color(MUTED()).strong());
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [440.0, 30.0],
-                    egui::TextEdit::singleline(&mut self.torrent_input)
-                        .hint_text(pista_gris("magnet:?xt=…   ·   https://…/archivo.torrent")),
-                );
-                if soft_button(ui, t(lang, "btn.paste")).clicked() {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        if let Ok(txt) = cb.get_text() {
-                            self.torrent_input = txt.trim().to_string();
-                        }
-                    }
-                }
-                if soft_button(ui, t(lang, "torrent.pick_file")).clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("torrent", &["torrent"]).pick_file() {
-                        self.torrent_input = p.to_string_lossy().into_owned();
-                    }
-                }
-            });
-            ui.add_space(8.0);
-            if self.torrent_adding {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new(t(lang, "torrent.adding")).color(CYAN()));
-                });
-            } else if primary_button(ui, t(lang, "torrent.add_btn")).clicked() {
-                let src = std::mem::take(&mut self.torrent_input);
-                self.add_torrent(src);
-            }
-            ui.label(RichText::new(t(lang, "torrent.legal")).size(11.0).color(AMBER()));
-        });
-        ui.add_space(12.0);
-
-        // Ajustes (carpeta + velocidad) plegados por defecto: no saturan y
-        // quedan a un clic cuando hacen falta.
-        let session_live = self.torrent_client.is_some();
-        egui::CollapsingHeader::new(RichText::new(t(lang, "torrent.options")).size(12.5).color(MUTED()))
-            .id_source("torrent_opts")
-            .show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.label(RichText::new(t(lang, "torrent.folder_label")).size(11.0).color(MUTED()).strong());
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let shown = self.settings.torrent_folder().to_string_lossy().into_owned();
-                    let mut dir = if self.settings.torrent_dir.trim().is_empty() { shown } else { self.settings.torrent_dir.clone() };
-                    if ui.add_sized([380.0, 28.0], egui::TextEdit::singleline(&mut dir)).changed() {
-                        self.settings.torrent_dir = dir;
-                    }
-                    if soft_button(ui, t(lang, "btn.browse")).clicked() {
-                        if let Some(d) = rfd::FileDialog::new().pick_folder() {
-                            self.settings.torrent_dir = d.to_string_lossy().into_owned();
-                        }
-                    }
-                    if soft_button(ui, t(lang, "btn.open")).clicked() {
-                        let _ = open::that(self.settings.torrent_folder());
-                    }
-                });
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(t(lang, "torrent.limits_label")).size(11.0).color(MUTED()).strong(),
-                );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("↓ {}", t(lang, "torrent.down_limit"))).size(12.0).color(MUTED()));
-                    ui.add(egui::DragValue::new(&mut self.settings.torrent_down_kbps).suffix(" KiB/s").range(0..=1_000_000));
-                    ui.add_space(12.0);
-                    ui.label(RichText::new(format!("↑ {}", t(lang, "torrent.up_limit"))).size(12.0).color(MUTED()));
-                    ui.add(egui::DragValue::new(&mut self.settings.torrent_up_kbps).suffix(" KiB/s").range(0..=1_000_000));
-                    ui.label(RichText::new(t(lang, "torrent.limit_zero")).size(11.0).color(MUTED()));
-                });
-                if session_live && (self.settings.torrent_down_kbps > 0 || self.settings.torrent_up_kbps > 0) {
-                    ui.label(RichText::new(t(lang, "torrent.limit_restart")).size(11.0).color(AMBER()));
-                }
-            });
-        ui.add_space(10.0);
-
-        if self.torrents.is_empty() {
-            ui.add_space(40.0);
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new("🌀").size(42.0));
-                ui.add_space(6.0);
-                ui.label(RichText::new(t(lang, "torrent.empty")).size(15.0).color(MUTED()));
-            });
-            return;
-        }
-
-        // Chip compacto (icono + valor) con fondo tenue del color dado
-        fn chip(ui: &mut egui::Ui, text: String, color: Color32) {
-            egui::Frame::none()
-                .fill(color.gamma_multiply(0.14))
-                .rounding(Rounding::same(7.0))
-                .inner_margin(Margin::symmetric(8.0, 2.0))
-                .show(ui, |ui| {
-                    ui.label(RichText::new(text).size(11.5).color(color));
-                });
-        }
-
-        // Acciones diferidas (fuera del préstamo de la lista)
-        enum TAct {
-            Pause(usize),
-            Resume(usize),
-            Remove(usize, bool),
-        }
-        let mut acts: Vec<TAct> = Vec::new();
-
-        for (idx, h) in self.torrents.iter().enumerate() {
-            let snap = h.snapshot();
-            // Velocidad estimada por delta de bytes
-            let now = Instant::now();
-            let speed = {
-                let e = self.torrent_speed.entry(h.id).or_insert((snap.downloaded, now, 0.0));
-                let dt = now.duration_since(e.1).as_secs_f64();
-                if dt >= 0.5 {
-                    let db = snap.downloaded.saturating_sub(e.0) as f64;
-                    e.2 = db / dt;
-                    e.0 = snap.downloaded;
-                    e.1 = now;
-                }
-                e.2
-            };
-            // ETA a partir de la velocidad actual
-            let eta = if speed > 1.0 && !snap.finished {
-                fmt_eta((snap.total.saturating_sub(snap.downloaded)) as f64 / speed)
-            } else {
-                "—".into()
-            };
-
-            egui::Frame::none()
-                .fill(CARD())
-                .rounding(Rounding::same(12.0))
-                .inner_margin(Margin::symmetric(16.0, 12.0))
-                .stroke(Stroke::new(1.0f32, CARD_HOVER()))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width().min(880.0));
-
-                    // Cabecera: nombre + acciones a la derecha
-                    ui.horizontal(|ui| {
-                        let name: String = h.display_name().chars().take(72).collect();
-                        ui.label(RichText::new(name).size(14.0).color(TEXT()).strong());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("🗑").on_hover_text(t(lang, "torrent.remove")).clicked() {
-                                acts.push(TAct::Remove(idx, false));
-                            }
-                            if snap.state == self::torrents::State::Paused {
-                                if ui.small_button("▶").on_hover_text(t(lang, "tip.start")).clicked() {
-                                    acts.push(TAct::Resume(idx));
-                                }
-                            } else if !snap.finished
-                                && ui.small_button("⏸").on_hover_text(t(lang, "tip.pause")).clicked()
-                            {
-                                acts.push(TAct::Pause(idx));
-                            }
-                            // Porcentaje grande a la derecha del nombre
-                            ui.label(
-                                RichText::new(format!("{:.0}%", snap.progress * 100.0))
-                                    .size(13.0)
-                                    .strong()
-                                    .color(if snap.finished { GREEN() } else { CYAN() }),
-                            );
-                        });
-                    });
-
-                    ui.add_space(6.0);
-                    // Barra de progreso fina
-                    ui.add(
-                        egui::ProgressBar::new(snap.progress)
-                            .desired_height(7.0)
-                            .fill(if snap.finished { GREEN() } else { ACCENT() }),
-                    );
-                    ui.add_space(8.0);
-
-                    // Fila de stats con chips
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-
-                        // Estado
-                        let (state_txt, state_col) = match snap.state {
-                            self::torrents::State::Initializing if snap.downloaded > 0 => (t(lang, "torrent.state_down"), CYAN()),
-                            self::torrents::State::Initializing => (t(lang, "torrent.state_init"), MUTED()),
-                            self::torrents::State::Live if snap.finished => (t(lang, "torrent.state_seeding"), GREEN()),
-                            self::torrents::State::Live => (t(lang, "torrent.state_down"), CYAN()),
-                            self::torrents::State::Paused => (t(lang, "status.paused"), AMBER()),
-                            self::torrents::State::Error => (t(lang, "status.error"), RED()),
-                        };
-                        chip(ui, state_txt.to_string(), state_col);
-
-                        if speed > 0.0 && !snap.finished {
-                            chip(ui, format!("↓ {}/s", fmt_size(speed)), CYAN());
-                        }
-                        let peer_col = if snap.peers > 0 { CYAN() } else { MUTED() };
-                        let r = ui.scope(|ui| chip(ui, format!("👥 {}", snap.peers), peer_col)).response;
-                        r.on_hover_text(t(lang, "torrent.peers_tip"));
-
-                        if snap.state == self::torrents::State::Live && !snap.finished {
-                            chip(ui, format!("⏱ {eta}"), MUTED());
-                        }
-                        if snap.uploaded > 0 {
-                            chip(ui, format!("↑ {}", fmt_size(snap.uploaded as f64)), MUTED());
-                        }
-
-                        // Tamaño a la derecha
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} / {}",
-                                    fmt_size(snap.downloaded as f64),
-                                    fmt_size(snap.total as f64)
-                                ))
-                                .size(11.5)
-                                .color(MUTED()),
-                            );
-                        });
-                    });
-
-                    if let Some(err) = &snap.error {
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(err).size(11.0).color(RED()));
-                    }
-                });
-            ui.add_space(10.0);
-        }
-
-        // Aplicar acciones
-        for a in acts {
-            match a {
-                TAct::Pause(i) => {
-                    if let (Some(c), Some(h)) = (self.torrent_client.clone(), self.torrents.get(i)) {
-                        let inner = h.inner.clone();
-                        self.rt.spawn(async move { c.pause(&inner).await });
-                    }
-                }
-                TAct::Resume(i) => {
-                    if let (Some(c), Some(h)) = (self.torrent_client.clone(), self.torrents.get(i)) {
-                        let inner = h.inner.clone();
-                        self.rt.spawn(async move { c.resume(&inner).await });
-                    }
-                }
-                TAct::Remove(i, del) => {
-                    if let (Some(c), Some(h)) = (self.torrent_client.clone(), self.torrents.get(i)) {
-                        let inner = h.inner.clone();
-                        self.rt.spawn(async move { c.remove(&inner, del).await });
-                        let id = h.id;
-                        self.torrent_speed.remove(&id);
-                        self.torrents.remove(i);
-                    }
-                }
-            }
-        }
-
-        // Repintar en vivo mientras haya torrents activos
-        ui.ctx().request_repaint_after(Duration::from_millis(700));
     }
 
     // ---------------- Vista de ajustes ----------------
