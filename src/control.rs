@@ -288,24 +288,42 @@ pub fn descomprimir(zip: &Path) -> anyhow::Result<(usize, PathBuf)> {
     Ok((r?, destino))
 }
 
+/// El nombre que trae el ZIP, hecho ruta relativa y con cada parte admisible en
+/// Windows. `None` = se sale de la carpeta («../../algo», «C:\\algo», «/algo»).
+///
+/// No se usa `enclosed_name`: en Windows también da `None` a un nombre con «:» o
+/// a un «CON.txt», que no se salen de ningún sitio y aquí solo se limpian.
+fn ruta_dentro(nombre: &str) -> Option<PathBuf> {
+    let unidad = nombre.as_bytes().get(1) == Some(&b':') && nombre.as_bytes()[0].is_ascii_alphabetic();
+    if unidad || nombre.starts_with(['/', '\\']) || nombre.contains('\0') {
+        return None;
+    }
+    let mut partes: Vec<&str> = Vec::new();
+    for p in nombre.split(['/', '\\']) {
+        match p {
+            "" | "." => {}
+            ".." => {
+                partes.pop()?;
+            }
+            _ => partes.push(p),
+        }
+    }
+    (!partes.is_empty()).then(|| partes.iter().map(|p| crate::sanitize_conservando_ext(p, 150)).collect())
+}
+
 fn sacar<R: std::io::Read + std::io::Seek>(a: &mut zip::ZipArchive<R>, destino: &Path, tope: u64) -> anyhow::Result<usize> {
     use std::io::Read;
     let (mut n, mut van) = (0, 0u64);
     for i in 0..a.len() {
         let mut f = a.by_index(i)?;
-        // `None` = se sale de la carpeta («../../algo»).
-        let Some(ruta) = f.enclosed_name() else {
-            anyhow::bail!("{}: {}", crate::msg_lang("intenta escribir fuera de su carpeta", "it tries to write outside its folder"), f.name());
+        let nombre = f.name().map_or_else(|_| String::from_utf8_lossy(f.name_raw()).into_owned(), |n| n.into_owned());
+        let Some(limpia) = ruta_dentro(&nombre) else {
+            anyhow::bail!("{}: {nombre}", crate::msg_lang("intenta escribir fuera de su carpeta", "it tries to write outside its folder"));
         };
         // Un enlace simbólico también podría sacar los siguientes de ahí.
         if f.is_symlink() {
             continue;
         }
-        // Cada parte, con un nombre que Windows admita.
-        let limpia: PathBuf = ruta
-            .components()
-            .map(|c| crate::sanitize_conservando_ext(&c.as_os_str().to_string_lossy(), 150))
-            .collect();
         let sale = destino.join(limpia);
         if f.is_dir() {
             std::fs::create_dir_all(sale)?;
@@ -336,6 +354,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn un_nombre_raro_se_limpia_y_uno_que_se_sale_se_rechaza() {
+        for malo in ["../a.txt", "a/../../b", "/etc/passwd", "\\\\pc\\c", "C:\\Windows\\a.dll", "c:a", "..\\..\\a", "a\0b", "", "./"] {
+            assert_eq!(ruta_dentro(malo), None, "{malo:?}");
+        }
+        assert_eq!(ruta_dentro("fotos/./x/../a.jpg"), Some(Path::new("fotos").join("a.jpg")));
+        assert_eq!(ruta_dentro("fotos\\한국어.jpg"), Some(Path::new("fotos").join("한국어.jpg")));
+        for raro in ["Tema 1: intro.txt", "d/CON.txt", "fin. ", "a/b?.png"] {
+            let r = ruta_dentro(raro).unwrap_or_else(|| panic!("{raro:?}"));
+            let s = r.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(!s.contains([':', '?', '*', '"', '<', '>', '|']) && !s.ends_with(['.', ' ']) && s != "CON.txt", "{raro:?} -> {s:?}");
+        }
     }
 
     #[test]
