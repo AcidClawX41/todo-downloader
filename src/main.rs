@@ -18,6 +18,8 @@ mod artistas;
 mod booru;
 mod buscar_x;
 mod cookies;
+mod ehentai;
+mod ehentai_red;
 mod gallery;
 mod hf;
 mod hosters;
@@ -452,8 +454,8 @@ fn paginas_encadenadas(url: &str) -> u32 {
     if kemono::es_kemono(url) {
         return 0;
     }
-    // Threads tampoco: recorre sus propias páginas (`threads_recorrer`).
-    if is_threads(url) {
+    // Threads y E-Hentai tampoco: recorren sus propias páginas.
+    if is_threads(url) || ehentai::es_ehentai(url) {
         return 0;
     }
     match host_of(&url.to_ascii_lowercase()) {
@@ -663,6 +665,9 @@ enum Ev {
     /// del navegador —que no las trae— se quedaba con «—» para siempre aunque
     /// la aplicación acabara de tener el archivo entero en memoria.
     GalleryDims(usize, u32, u32, u64),
+    /// Lo que dice la página de una foto de E-Hentai que está a la vista.
+    /// `None` = no se ha podido leer.
+    GalleryInfo(usize, Option<Box<ehentai_red::Info>>, u64),
     /// Miniatura de una entrada del análisis de perfil (TikTok, Bilibili…)
     ProfileThumb(usize, egui::ColorImage),
     /// La miniatura no se pudo obtener (CDN caducado, anti-hotlink, formato
@@ -2857,6 +2862,10 @@ struct App {
     /// Índices con petición en vuelo, para no pedir la misma dos veces
     gallery_pending: std::collections::HashSet<usize>,
     gallery_failed: std::collections::HashSet<usize>,
+    /// Fotos de E-Hentai de las que ya se ha pedido la resolución.
+    gallery_info_pedida: std::collections::HashSet<usize>,
+    /// De esas, cuántas no han contestado aún.
+    gallery_info_vuelo: usize,
     booru_searching: bool,
     booru_min_w: u32,
     /// Filtro de clasificación: "" = todo, si no la letra del booru (g/s/q/e)
@@ -3121,6 +3130,8 @@ impl App {
             gallery_thumbs: std::collections::HashMap::new(),
             gallery_pending: std::collections::HashSet::new(),
             gallery_failed: std::collections::HashSet::new(),
+            gallery_info_pedida: std::collections::HashSet::new(),
+            gallery_info_vuelo: 0,
             booru_searching: false,
             booru_min_w: 0,
             booru_rating: String::new(),
@@ -3969,6 +3980,38 @@ impl App {
         ));
     }
 
+    /// Pone en la rejilla una galería de E-Hentai (ver `ehentai.rs`).
+    fn explorar_ehentai(&mut self, url: String) {
+        self.profile_entries.clear();
+        self.profile_thumbs.clear();
+        self.profile_pending.clear();
+        self.profile_failed.clear();
+
+        self.gallery_url = url.clone();
+        self.gallery_items.clear();
+        self.gallery_error.clear();
+        self.gallery_aviso.clear();
+        self.gallery_info_pedida.clear();
+        self.gallery_info_vuelo = 0;
+        self.gallery_page = 1;
+        self.gallery_loading = true;
+        // Va en flujo: la primera página no es el final.
+        self.gallery_flujo = true;
+        self.gallery_prefetching = true;
+        self.gallery_prefetch_left = 0;
+        self.gallery_epoch += 1;
+        let ep = self.gallery_epoch;
+        self.gallery_cancel.store(false, Ordering::Relaxed);
+        self.rt.spawn(ehentai_red::listar(
+            self.client.clone(),
+            url,
+            cookie_args(&self.settings),
+            self.tx.clone(),
+            ep,
+            self.gallery_cancel.clone(),
+        ));
+    }
+
     /// «Cargar más» en un perfil de Threads: la tanda siguiente, desde donde
     /// se quedó la anterior (o donde se detuvo).
     fn seguir_threads(&mut self) {
@@ -4119,6 +4162,14 @@ impl App {
             self.toast(t(self.settings.lang, "queue.threads"));
             return;
         }
+        // Una galería de E-Hentai, también: se eligen las fotos en Perfil. Una
+        // foto suelta no: esa se baja (ver `ehentai_red::descargar`).
+        if ehentai::galeria(url).is_some() {
+            self.profile_url = url.to_string();
+            self.view = View::Profile;
+            self.toast(t(self.settings.lang, "queue.ehentai"));
+            return;
+        }
         let canonical;
         let url: &str = match mega::canonicalize(url) {
             Some(c) => {
@@ -4137,7 +4188,7 @@ impl App {
         // corrige el caso de yt-dlp, que es el cajón de sastre del final de
         // `engine_for_url`, para no pisar a MEGA ni a los hosters.
         let engine = match engine_for_url(url) {
-            Engine::YtDlp if !ext_hint.is_empty() => Engine::Http,
+            Engine::YtDlp if !ext_hint.is_empty() || ehentai::es_foto(url) => Engine::Http,
             otro => otro,
         };
 
@@ -4818,7 +4869,11 @@ impl App {
                         // Kemono no pasa por gallery-dl ni pide sesión, y
                         // Threads tampoco: su tarjeta y su aviso ya dicen lo
                         // que pasa.
-                        if items.is_empty() && !kemono::es_kemono(&self.gallery_url) && !is_threads(&self.gallery_url) {
+                        if items.is_empty()
+                            && !kemono::es_kemono(&self.gallery_url)
+                            && !is_threads(&self.gallery_url)
+                            && !ehentai::es_ehentai(&self.gallery_url)
+                        {
                             self.toast(t(self.settings.lang, "gal.empty"));
                         }
                         self.gallery_items = items;
@@ -4883,6 +4938,22 @@ impl App {
                             it.width = w;
                             it.height = h;
                         }
+                    }
+                }
+                Ev::GalleryInfo(_, _, ep) if ep != self.gallery_epoch => {}
+                Ev::GalleryInfo(idx, info, _) => {
+                    self.gallery_info_vuelo = self.gallery_info_vuelo.saturating_sub(1);
+                    if let (Some(it), Some(info)) = (self.gallery_items.get_mut(idx), info) {
+                        // Lo que se enseña es lo que se va a bajar; las dos
+                        // versiones, al pasar el ratón.
+                        let foto = &info.foto;
+                        let original = foto.original.as_ref().unwrap_or(&foto.web);
+                        let baja = if info.con_sesion { original } else { &foto.web };
+                        (it.width, it.height, it.filesize) = (baja.ancho, baja.alto, baja.bytes);
+                        if !info.con_sesion && foto.original.is_some() {
+                            it.ext = ehentai::extension(&foto.web.url).unwrap_or_else(|| "webp".into());
+                        }
+                        it.description = i18n::eh_foto(self.settings.lang, foto);
                     }
                 }
                 Ev::GalleryThumb(idx, img, _) => {
@@ -5132,6 +5203,12 @@ async fn download_task(
     let _ = tx.send(Ev::Status(spec.id, Status::Downloading));
     let mut last_err = String::new();
     let mut expired = false;
+
+    // E-Hentai: lo encolado es la página de la foto, no la imagen.
+    if ehentai::es_foto(&spec.url) {
+        ehentai_red::descargar(&client, spec, &tx).await;
+        return;
+    }
 
     // Kemono/Coomer van por su propio camino: original con su redirección y
     // sus cookies, disyuntor de caídas y vista previa de respaldo. Ver
@@ -14105,6 +14182,8 @@ impl App {
                     self.view = View::Capture;
                     self.capture_site = 3;
                 }
+            } else if ehentai::es_ehentai(&self.profile_url) {
+                ui.label(RichText::new(t(lang, "profile.eh_note")).size(11.5).color(CYAN()));
             } else if is_douyin_profile(&self.profile_url) {
                 ui.label(RichText::new(t(lang, "profile.douyin_note")).size(11.5).color(RED()));
             } else if es_huggingface(&self.profile_url)
@@ -14183,6 +14262,8 @@ impl App {
                         self.capture_site = 3;
                         self.toast(t(lang, "profile.threads_unsupported"));
                     }
+                } else if ehentai::es_ehentai(&url) {
+                    self.explorar_ehentai(url);
                 } else if is_douyin_profile(&url) {
                     self.toast(t(lang, "profile.douyin_unsupported"));
                 } else if v2ph::is_v2ph(&url) {
@@ -14352,6 +14433,11 @@ impl App {
                     if self.threads_sigue.is_some() && soft_button(ui, t(lang, "gal.more")).clicked() {
                         self.seguir_threads();
                     }
+                    return;
+                }
+                // E-Hentai tampoco es gallery-dl: solo hay que decir su error.
+                if ehentai::es_ehentai(&self.gallery_url) {
+                    ui.label(RichText::new(&self.gallery_error).size(12.0).color(AMBER()));
                     return;
                 }
                 let host_perfil = host_of(&self.profile_url.to_ascii_lowercase()).unwrap_or_default();
@@ -14570,6 +14656,7 @@ impl App {
                 const CELDA: f32 = 150.0;
                 const ALTO_CELDA: f32 = 250.0;
                 let ancho_util = ui.available_width();
+                let es_eh = ehentai::es_ehentai(&self.gallery_url);
 
                 egui::ScrollArea::vertical()
                     .max_height(520.0)
@@ -14614,7 +14701,7 @@ impl App {
                             let mut sel = marcado;
                             let descripcion = self.gallery_items[i].description.clone();
 
-                            ui.allocate_ui(egui::vec2(CELDA, ALTO_CELDA), |ui| {
+                            let celda = ui.allocate_ui(egui::vec2(CELDA, ALTO_CELDA), |ui| {
                             ui.set_max_width(CELDA);
                             ui.push_id(i, |ui| {
                                 let marco = egui::Frame::none()
@@ -14710,6 +14797,26 @@ impl App {
                             });
                             });
 
+                            // En E-Hentai la resolución sale de la página de
+                            // cada foto: se piden solo las que están a la vista.
+                            if es_eh
+                                && self.gallery_info_vuelo < ehentai_red::INFO_A_LA_VEZ
+                                && self.gallery_items[i].width == 0
+                                && ui.is_rect_visible(celda.response.rect)
+                                && self.gallery_info_pedida.insert(i)
+                            {
+                                self.gallery_info_vuelo += 1;
+                                self.rt.spawn(ehentai_red::informar(
+                                    self.client.clone(),
+                                    i,
+                                    self.gallery_items[i].url.clone(),
+                                    cookie_args(&self.settings),
+                                    self.tx.clone(),
+                                    self.gallery_epoch,
+                                    self.gallery_cancel.clone(),
+                                ));
+                            }
+
                             if sel != marcado {
                                 self.gallery_items[i].selected = sel;
                             }
@@ -14739,8 +14846,14 @@ impl App {
                             // deduce: viene dado. En una galería sí, porque
                             // ahí `filename` es una etiqueta del extractor y
                             // no un nombre único dentro de una carpeta.
+                            // E-Hentai también lo sabe: es el de la galería.
+                            let de_eh = if ehentai::es_foto(&it.url) {
+                                sanitize_conservando_ext(&it.filename, 150)
+                            } else {
+                                String::new()
+                            };
                             let exacto: &str =
-                                if es_huggingface(&url_galeria) { &it.filename } else { "" };
+                                if es_huggingface(&url_galeria) { &it.filename } else { &de_eh };
                             let antes = self.rows.len();
                             self.add_url_ext(
                                 &it.url,
@@ -14845,7 +14958,11 @@ impl App {
                     // estable que redirige a una firmada NUEVA en cada
                     // petición. Meter prisa donde no la hay es tan malo como
                     // no avisar donde sí.
-                    if !es_huggingface(&self.gallery_url) && !kemono::es_kemono(&self.gallery_url) {
+                    // Los de E-Hentai, tampoco: se encola la página de la foto.
+                    if !es_huggingface(&self.gallery_url)
+                        && !kemono::es_kemono(&self.gallery_url)
+                        && !ehentai::es_ehentai(&self.gallery_url)
+                    {
                         ui.label(
                             RichText::new(t(lang, "gal.expiry_note"))
                                 .size(10.5)
@@ -17818,6 +17935,90 @@ mod tests {
             let completo = aviso.contains("perfil completo") || aviso.contains("whole profile");
             assert!(completo || sigue.is_some(), "o se ha leído entero, o «Cargar más» puede seguir: {aviso}");
             assert!(!aviso.contains('⚠'), "sin cortes: {aviso}");
+        });
+    }
+
+    /// Una galería de E-Hentai de verdad, con el código de la aplicación:
+    /// listarla entera, sus miniaturas, y bajar la foto que se pega suelta.
+    /// `TD_EH_URL` cambia la galería; con `TD_EH_COOKIES=<cookies.txt>` prueba
+    /// además que baja el ORIGINAL, que es lo que no se pudo medir sin cuenta.
+    /// `cargo test -- --ignored ehentai_en_vivo --nocapture`
+    #[test]
+    #[ignore]
+    fn ehentai_en_vivo() {
+        let url = std::env::var("TD_EH_URL").unwrap_or_else(|_| "https://e-hentai.org/s/3621bd7609/4138432-8".into());
+        let cookies: Vec<String> =
+            std::env::var("TD_EH_COOKIES").map(|c| vec!["--cookies".into(), c]).unwrap_or_default();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let client = reqwest::Client::builder().user_agent(UA).build().unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            ehentai_red::listar(client.clone(), url.clone(), cookies.clone(), tx.clone(), 1, Arc::new(AtomicBool::new(false))).await;
+            tokio::time::sleep(Duration::from_secs(8)).await; // las miniaturas van aparte
+            let (mut items, mut minis, mut fin) = (Vec::new(), std::collections::HashSet::new(), false);
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    Ev::GalleryResults(i, p, _) => {
+                        eprintln!("página {p}: {} fotos", i.len());
+                        items.extend(i);
+                    }
+                    Ev::GalleryThumb(i, img, _) => {
+                        assert!(img.size[0] > 20 && img.size[1] > 20);
+                        minis.insert(i);
+                    }
+                    Ev::GalleryNotice(a, _) => eprintln!("{a}"),
+                    Ev::GalleryError(e, _) => panic!("{e}"),
+                    Ev::GalleryDone(_) => fin = true,
+                    _ => {}
+                }
+            }
+            assert!(fin && !items.is_empty());
+            assert_eq!(items.len(), items[0].count_in_post as usize, "la galería entera");
+            assert!(items.iter().enumerate().all(|(i, it)| it.index_in_post == i as u32 + 1), "en orden y sin repetir");
+            eprintln!("{} fotos, {} miniaturas", items.len(), minis.len());
+
+            let elegida = items.iter().find(|i| i.selected).unwrap_or(&items[0]).clone();
+            if ehentai::es_foto(&url) {
+                assert_eq!(elegida.index_in_post, ehentai::posicion(&url), "la pegada llega marcada");
+            }
+            let dir = std::env::temp_dir().join(format!("td-eh-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let spec = DlSpec {
+                id: 1,
+                url: elegida.url.clone(),
+                page_url: elegida.post_url.clone(),
+                path: dir.join(&elegida.filename),
+                engine: Engine::Http,
+                extra_args: cookies.clone(),
+                ffmpeg: None,
+                prefer_bitrate: false,
+                cancel: Arc::new(AtomicBool::new(false)),
+                lang: Lang::Es,
+                cookie: String::new(),
+                auth: String::new(),
+                conexiones: 4,
+                kemono_preview: false,
+                num_en_post: elegida.index_in_post,
+                audio_url: String::new(),
+            };
+            ehentai_red::descargar(&client, spec, &tx).await;
+            let mut hecho = false;
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    Ev::Status(_, Status::Done) => hecho = true,
+                    Ev::Toast(a) | Ev::ErrorDetail(_, a) => eprintln!("aviso: {a}"),
+                    _ => {}
+                }
+            }
+            let nombres: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+            let medidas: Vec<_> = nombres.iter().map(|n| image::image_dimensions(dir.join(n)).unwrap()).collect();
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("bajado: {nombres:?} {medidas:?}");
+            assert!(hecho);
+            assert_eq!(nombres.len(), 1, "sin restos");
+            if !cookies.is_empty() {
+                assert!(!nombres[0].contains("px."), "con sesión tiene que ser el original: {nombres:?}");
+            }
         });
     }
 

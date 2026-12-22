@@ -947,7 +947,7 @@ fn extension_imagen(url: &str) -> String {
 
 /// `taken_at` (segundos Unix) → `AAAA-MM-DD`, en UTC. Algoritmo de días civiles
 /// de Howard Hinnant: sin depender de una biblioteca de fechas para esto.
-fn fecha_de_unix(s: i64) -> String {
+pub fn fecha_de_unix(s: i64) -> String {
     let dias = s.div_euclid(86_400);
     let z = dias + 719_468;
     let era = z.div_euclid(146_097);
