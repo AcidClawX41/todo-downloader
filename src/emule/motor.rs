@@ -54,6 +54,10 @@ const REPASO: Duration = Duration::from_secs(22 * 60);
 const REPASO_BAJO: Duration = Duration::from_secs(12 * 60);
 const VISITAS: Duration = Duration::from_secs(25 * 60);
 const TROZO: u64 = 10_240;
+/// Preguntas seguidas que se le hacen a un servidor; después, una cada veinte
+/// segundos. Los de ahora contestan a siete cada 28 y tiran las demás sin decir
+/// nada: aquel archivo se quedaba sin fuentes hasta la vuelta siguiente.
+const CREDITO: f64 = 5.0;
 /// Lo más grande que admite la red.
 pub const MAXIMO: u64 = 256 << 30;
 
@@ -170,15 +174,49 @@ impl Bajada {
     }
 }
 
+/// Los turnos pedidos a alguien, con su misma cuenta: pedir de más es que nos
+/// bloquee dos horas.
+///
+/// eMule cuenta por archivo, y de eso ya se ocupa `Fuente::proxima`. aMule
+/// (`CheckForAggressive`) cuenta por persona: cada petición a menos de diez
+/// minutos de la anterior suma 3, una con más resta 1, y con 10 bloquea.
+#[derive(Clone, Copy)]
+struct Pedida {
+    ultima: Instant,
+    puntos: u32,
+    /// Se está en su cola: pedirle otra cosa cambiaría lo que se le pidió.
+    en_cola: bool,
+}
+
+const SEGUIDAS: Duration = Duration::from_secs(10 * 60);
+
+impl Pedida {
+    fn tras(antes: Option<&Self>, ahora: Instant, por_persona: bool) -> Self {
+        let puntos = match antes {
+            Some(p) if por_persona && ahora - p.ultima < SEGUIDAS => p.puntos + 3,
+            Some(p) => p.puntos.saturating_sub(1),
+            None => 0,
+        };
+        Self { ultima: ahora, puntos, en_cola: true }
+    }
+
+    /// ¿Se le puede pedir otro turno sin que cuente como insistir?
+    fn admite(&self, ahora: Instant) -> bool {
+        let hace = ahora - self.ultima;
+        if self.en_cola { hace >= REPASO_BAJO - Duration::from_secs(10) } else { hace >= SEGUIDAS || self.puntos + 3 < 10 }
+    }
+}
+
 #[derive(Default)]
 struct Dentro {
     bajadas: HashMap<Hash, Bajada>,
     /// Con quién se está hablando: a la misma persona, una sola conexión.
     hablando: HashSet<SocketAddrV4>,
     echados: HashSet<SocketAddrV4>,
-    /// Cuándo se pidió turno a cada uno. El plazo es por persona, no por
-    /// archivo: con varios suyos, van por turnos.
-    pedidas: HashMap<SocketAddrV4, Instant>,
+    /// Los turnos que se han pedido a cada uno.
+    pedidas: HashMap<SocketAddrV4, Pedida>,
+    /// Cuánto se puede preguntar aún a cada servidor, y desde cuándo.
+    credito: HashMap<SocketAddrV4, (f64, Instant)>,
     /// Nuestro número en el servidor fijo. 0 = no se está en ninguno.
     id: u32,
     servidor: Option<SocketAddrV4>,
@@ -571,7 +609,8 @@ async fn cada_segundo(m: Arc<Motor>) {
             let mut d = m.d();
             let d = &mut *d;
             let ahora = Instant::now();
-            d.pedidas.retain(|_, t| t.elapsed() < REPASO_BAJO - Duration::from_secs(10));
+            // Con lo que dura un bloqueo sobra para acordarse de los puntos.
+            d.pedidas.retain(|_, p| ahora - p.ultima < Duration::from_secs(2 * 3600));
             d.turno.retain(|t| t.conectado || ahora - t.visto < Duration::from_secs(3600));
             for (h, b) in &mut d.bajadas {
                 let (baja, sube) = (b.bajado - b.antes.0, b.a.ficha.subido - b.antes.1);
@@ -594,7 +633,7 @@ async fn cada_segundo(m: Arc<Motor>) {
                         && f.proxima.is_some_and(|t| t <= ahora)
                         && !d.echados.contains(a)
                         && !d.hablando.contains(a)
-                        && !d.pedidas.contains_key(a)
+                        && d.pedidas.get(a).is_none_or(|p| p.admite(ahora))
                     {
                         f.proxima = None;
                         f.trato = Trato::Conectando;
@@ -744,16 +783,30 @@ impl Motor {
     }
 
     /// Los archivos por los que toca preguntar a un servidor.
-    fn por_preguntar(&self, s: SocketAddrV4, cada: Duration) -> Vec<(Hash, u64)> {
+    fn por_preguntar(&self, s: SocketAddrV4, cada: Duration, de_golpe: bool) -> Vec<(Hash, u64)> {
         let mut d = self.d();
-        let mut v = Vec::new();
-        for (h, b) in d.bajadas.iter_mut().filter(|(_, b)| b.quiere() && b.fuentes.len() < FUENTES) {
-            if b.preguntado.get(&s).is_none_or(|t| t.elapsed() > cada) && v.len() < 20 {
-                b.preguntado.insert(s, Instant::now());
-                v.push((*h, b.a.ficha.bytes));
-            }
+        let d = &mut *d;
+        let c = d.credito.entry(s).or_insert_with(|| (CREDITO, Instant::now()));
+        *c = (CREDITO.min(c.0 + c.1.elapsed().as_secs_f64() / 20.0), Instant::now());
+        if c.0 < if de_golpe { CREDITO } else { 1.0 } {
+            return Vec::new();
         }
-        v
+        let mut v: Vec<_> = d
+            .bajadas
+            .iter_mut()
+            .filter(|(_, b)| b.quiere() && b.fuentes.len() < FUENTES)
+            .filter(|(_, b)| b.preguntado.get(&s).is_none_or(|t| t.elapsed() > cada))
+            .collect();
+        // Primero de los que nunca se ha preguntado, y luego los más antiguos.
+        v.sort_by_key(|(_, b)| b.preguntado.get(&s).copied());
+        v.truncate(c.0 as usize);
+        c.0 -= v.len() as f64;
+        v.into_iter()
+            .map(|(h, b)| {
+                b.preguntado.insert(s, Instant::now());
+                (*h, b.a.ficha.bytes)
+            })
+            .collect()
     }
 
     fn fuera_del_servidor(&self) {
@@ -841,7 +894,7 @@ async fn estar_en(m: &Arc<Motor>, a: SocketAddrV4) -> Result<()> {
             ofrecido = ahora;
             ultimo = Instant::now();
         }
-        for (h, n) in m.por_preguntar(a, Duration::from_secs(15 * 60)) {
+        for (h, n) in m.por_preguntar(a, Duration::from_secs(15 * 60), false) {
             t.manda(&pedir_fuentes(&h, n)).await?;
             ultimo = Instant::now();
         }
@@ -892,7 +945,7 @@ async fn visitas(m: Arc<Motor>, lista: Arc<Vec<SocketAddrV4>>) {
         let fijo = m.d().servidor;
         let mut todas = JoinSet::new();
         for s in lista.iter().take(CUANTOS).copied().filter(|s| Some(*s) != fijo) {
-            let v = m.por_preguntar(s, VISITAS);
+            let v = m.por_preguntar(s, VISITAS, true);
             if !v.is_empty() {
                 let m = m.clone();
                 todas.spawn(async move { timeout(Duration::from_secs(40), visitar(&m, s, v)).await });
@@ -1197,7 +1250,13 @@ impl<'a> Charla<'a> {
         let otro = {
             let mut d = self.m.d();
             let ahora = Instant::now();
-            let mut v = d.bajadas.iter_mut().filter(|(h, b)| b.quiere() && Some(**h) != self.quiero);
+            // Ya no se está en su cola: si se añade otro archivo que tiene,
+            // pedírselo no es insistir.
+            let puede = d.pedidas.get_mut(&a).is_none_or(|p| {
+                p.en_cola = false;
+                p.admite(ahora)
+            });
+            let mut v = d.bajadas.iter_mut().filter(|(h, b)| puede && b.quiere() && Some(**h) != self.quiero);
             v.find_map(|(h, b)| {
                 let f = b.fuentes.get_mut(&a)?;
                 (!f.conectada && f.proxima.is_some_and(|t| t <= ahora)).then(|| {
@@ -1210,9 +1269,6 @@ impl<'a> Charla<'a> {
         self.apuntar(otro);
         self.preguntado = None;
         if otro.is_none() {
-            // Ya no se está en su cola: si luego se añade otro archivo que
-            // tiene, pedírselo no es insistir.
-            self.m.d().pedidas.remove(&a);
             // El hueco, para otro.
             if std::mem::take(&mut self.me_da) {
                 self.t.manda(&paquete(0x56, &[])).await?;
@@ -1263,7 +1319,11 @@ impl<'a> Charla<'a> {
         if faltan_hashes {
             self.t.manda(&paquete(0x51, &h)).await?;
         } else if interesa {
-            self.m.d().pedidas.insert(self.a, Instant::now());
+            {
+                let mut d = self.m.d();
+                let p = Pedida::tras(d.pedidas.get(&self.a), Instant::now(), !self.otro.programa.starts_with("eMule"));
+                d.pedidas.insert(self.a, p);
+            }
             self.t.manda(&paquete(0x54, &h)).await?;
         } else {
             self.pasar_a_otro().await?;
@@ -1389,7 +1449,8 @@ impl<'a> Charla<'a> {
         }
         // Mientras tanto se puede haber añadido otro archivo que esta persona
         // tenga.
-        if self.quiero.is_none() && !self.m.d().pedidas.contains_key(&self.a) {
+        let ahora = Instant::now();
+        if self.quiero.is_none() && self.m.d().pedidas.get(&self.a).is_none_or(|p| p.admite(ahora)) {
             self.pasar_a_otro().await?;
         }
         if let Some(h) = self.doy {
@@ -2016,6 +2077,54 @@ mod tests {
         a.cerrar();
         b.cerrar();
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn al_servidor_se_le_pregunta_sin_pasarse_y_ninguno_se_queda_sin_turno() {
+        let m = motor(vec![], None, 0).await;
+        let d = carpeta("credito");
+        for i in 0..12u8 {
+            m.anadir(&Enlace { hash: [i; 16], nombre: format!("{i}"), bytes: 1000, fuentes: vec![] }, &d);
+        }
+        let (s, cada) = (aqui(4661), Duration::from_secs(900));
+        let mut vistos: HashSet<Hash> = m.por_preguntar(s, cada, false).into_iter().map(|x| x.0).collect();
+        assert_eq!((vistos.len(), m.por_preguntar(s, cada, false).len()), (5, 0));
+        // Otro servidor lleva su cuenta.
+        assert_eq!(m.por_preguntar(aqui(4662), cada, true).len(), 5);
+        for _ in 0..7 {
+            m.d().credito.get_mut(&s).unwrap().0 += 1.0;
+            assert!(m.por_preguntar(s, cada, true).is_empty());
+            let v = m.por_preguntar(s, cada, false);
+            assert_eq!(v.len(), 1);
+            vistos.insert(v[0].0);
+        }
+        assert_eq!(vistos.len(), 12);
+        m.cerrar();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_un_amule_no_se_le_piden_mas_turnos_de_los_que_aguanta() {
+        let t = Instant::now();
+        let s = |n| t + Duration::from_secs(n);
+        let pide = |p: Option<Pedida>, n, por_persona| Some(Pedida { en_cola: false, ..Pedida::tras(p.as_ref(), s(n), por_persona) });
+        // Cuatro seguidas; la quinta sería el bloqueo.
+        let mut p = None;
+        for i in 0..4 {
+            assert!(p.is_none_or(|p: Pedida| p.admite(s(i))), "{i}");
+            p = pide(p, i, true);
+        }
+        assert!(!p.unwrap().admite(s(4)) && !p.unwrap().admite(s(600)) && p.unwrap().admite(s(603)));
+        // Tras esperar, una; y otra vez a esperar, que los puntos no se van de golpe.
+        p = pide(p, 603, true);
+        assert!(p.unwrap().puntos == 8 && !p.unwrap().admite(s(604)));
+        // eMule cuenta por archivo: varios suyos, sin espera.
+        p = None;
+        (0..30).for_each(|i| p = pide(p, i, false));
+        assert!(p.unwrap().admite(s(30)));
+        // En su cola se espera, tenga los puntos que tenga.
+        let en_cola = Pedida::tras(None, t, false);
+        assert!(!en_cola.admite(s(600)) && en_cola.admite(s(720)));
     }
 
     #[tokio::test(flavor = "multi_thread")]
