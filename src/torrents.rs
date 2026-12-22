@@ -561,6 +561,8 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    const PIEZA: u32 = 65536;
+
     /// Sin salir de este ordenador.
     fn cerrado() -> Opciones {
         Opciones { dht: false, ..Default::default() }
@@ -575,7 +577,7 @@ mod tests {
 
     /// Un torrent de lo que ya está en `que`, dejado al lado.
     async fn torrent_de(que: &Path, trackers: Vec<String>) -> String {
-        let o = librqbit::CreateTorrentOptions { trackers, piece_length: Some(65536), ..Default::default() };
+        let o = librqbit::CreateTorrentOptions { trackers, piece_length: Some(PIEZA), ..Default::default() };
         let t = librqbit::create_torrent(que, o, &librqbit::spawn_utils::BlockingSpawner::new(1)).await.unwrap();
         let ruta = que.with_extension("torrent");
         std::fs::write(&ruta, t.as_bytes().unwrap()).unwrap();
@@ -670,7 +672,11 @@ mod tests {
         let hm = handle(medio.add(c, texto(&dir.join("medio"))).await.unwrap());
         hasta("el segundo termina el suyo", || hm.snapshot().finished).await;
         assert!(std::fs::read(dir.join("medio/a.bin")).unwrap() == std::fs::read(origen.join("a.bin")).unwrap());
-        assert!(!hm.archivos()[2].elegido && hm.archivos()[2].bajado == 0);
+        // No siempre cero: se baja por piezas enteras, y la que comparte con el
+        // archivo elegido trae un trozo. Quién va al lado de quién lo decide el
+        // orden en que el disco lista la carpeta.
+        let otro = &hm.archivos()[2];
+        assert!(!otro.elegido && otro.bajado < PIEZA.into(), "{}", otro.bajado);
 
         // Despacio, para que dé tiempo a mirar.
         let baja = cliente(&dir, Limits { download_kbps: 700, upload_kbps: 0 }, cerrado(), None).await;
