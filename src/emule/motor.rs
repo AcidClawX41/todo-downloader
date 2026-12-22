@@ -63,6 +63,8 @@ const ENTRE_KAD: Duration = Duration::from_secs(8);
 /// Cada cuánto se vuelve a mirar un archivo, y a decir que se tiene. Lo segundo
 /// se olvida a las cinco horas.
 const REPASO_KAD: Duration = Duration::from_secs(60 * 60);
+/// Cuando de un archivo no se conoce a nadie.
+const REPASO_KAD_SOLO: Duration = Duration::from_secs(15 * 60);
 const ANUNCIO_KAD: Duration = Duration::from_secs(5 * 3600 - 600);
 /// Lo más grande que admite la red.
 pub const MAXIMO: u64 = 256 << 30;
@@ -849,7 +851,7 @@ impl Motor {
         // Si no nos pueden llamar, no sirve de nada decir que se tiene.
         let nos_llaman = !bajo(d.id);
         let hace = |t: Option<Instant>, cada| t.is_none_or(|t| t.elapsed() > cada);
-        let buscar = d.bajadas.values_mut().filter(|b| b.quiere() && b.fuentes.len() < FUENTES && hace(b.en_kad, REPASO_KAD));
+        let buscar = d.bajadas.values_mut().filter(|b| b.quiere() && b.fuentes.len() < FUENTES).filter(|b| hace(b.en_kad, if b.fuentes.is_empty() { REPASO_KAD_SOLO } else { REPASO_KAD }));
         if let Some(b) = buscar.min_by_key(|b| b.en_kad) {
             b.en_kad = Some(Instant::now());
             return Some((b.a.ficha.hash, b.a.ficha.bytes, false));
