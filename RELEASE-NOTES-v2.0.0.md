@@ -1,5 +1,7 @@
 # Todo Downloader v2.0.0
 
+<img width="2000" height="782" alt="Todo Downloader v2.0.0" src="https://raw.githubusercontent.com/AcidClawX41/todo-downloader/main/docs/media/banner-v2.0.0.png" />
+
 A queue that survives anything, a private torrent client, the eMule network
 inside the app, video quality and audio-only, and MEGA downloads that wait for
 their quota by themselves. All of it in Spanish and English, still in a single
