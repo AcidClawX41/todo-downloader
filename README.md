@@ -572,8 +572,11 @@ Download the one for your system from [**Releases**](../../releases):
 | Linux | `todo-downloader-linux-x86_64` |
 | macOS Intel | `todo-downloader-macos-x86_64` |
 
-There is no Apple Silicon build in v2.0.0: use the Intel one through Rosetta 2 (not
-tested), or [build it from source](#building-from-source).
+> [!NOTE]
+> **No Apple Silicon build until further notice.** It was dropped because of technical
+> problems: GitHub had no machine free to compile it, and that held back every other
+> system. On those Macs, use the Intel one through Rosetta 2 (not tested), or
+> [build it from source](#building-from-source).
 
 On Linux and macOS, make it executable: `chmod +x todo-downloader-*`
 
