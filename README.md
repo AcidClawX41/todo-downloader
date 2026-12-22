@@ -65,7 +65,7 @@ Patreon posts.</sub>
 
 A download manager in the spirit of JDownloader2 — but **without Java, without an
 installer, without adware and without telemetry**. A single executable (about
-14 MB on Windows) that starts instantly. A Windows installer is published
+18 MB on Windows) that starts instantly. A Windows installer is published
 alongside it for anyone who prefers one.
 
 It started as a tool to grab full TikTok and Douyin profiles in maximum quality,
