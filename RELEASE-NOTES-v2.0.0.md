@@ -1,6 +1,123 @@
-# Todo Downloader v2.0.0 (in progress)
+# Todo Downloader v2.0.0
 
-Not released. Changes land here as they are finished.
+A queue that survives anything, a private torrent client, the eMule network
+inside the app, video quality and audio-only, and MEGA downloads that wait for
+their quota by themselves. All of it in Spanish and English, still in a single
+executable with nothing else to install.
+
+**Not yet tried in the real world** when this was written, so reports are
+welcome: the public eMule servers (downloads were tested against a real aMule
+2.3.3 and a test server), a real MEGA quota running out, and macOS. The Windows
+build was tested under Wine as well as by its unit tests.
+
+## Choose quality, audio only and folder before downloading
+
+*Add links* now asks what to keep of each video:
+
+- **A maximum resolution**, MP4 if you need it to open anywhere, or **only the
+  sound** as MP3, M4A or Opus. With one video it can list the qualities it
+  really has, with their size. A row can still be changed until it starts.
+- **The folder**, including the synced cloud folders found on the computer
+  (OneDrive, Google Drive, Dropbox…). What goes to one is downloaded elsewhere
+  and moved there once complete, so the cloud never uploads a half-done file.
+  This works through the cloud's own desktop program, not by signing in to it.
+- **YouTube needs a JavaScript engine** to offer every quality. Node and Bun are
+  used if present, and Deno can be installed from *Settings*.
+- Fixed: a dubbed audio track could win over the original for having a few more
+  kbps, and a pasted video was saved as a code with `.mp4` instead of its title
+  and real extension.
+
+## MEGA waits for its quota, and an optional proxy
+
+- When MEGA says your connection's free data has run out, its downloads **wait
+  for the time it states and carry on where they were**, without holding a
+  download slot. The list says when, with a button to retry now.
+- *Settings → Network* has an optional **HTTP or SOCKS5 proxy** with a test
+  button that shows the address sites will see. Only you switch it on. It covers
+  the app's own requests, yt-dlp and gallery-dl, and site names are resolved by
+  the proxy. An address the app does not understand cannot be switched on, so
+  nothing leaves directly while you believe otherwise.
+
+## A complete, private torrent client
+
+- **Seeders and leechers, one by one**: country and flag, address, program, how
+  much each has, and what it sends you and gets from you.
+- **Choose files** before starting, and change your mind on the way.
+- **VPN only**: pick your VPN's connection, and if it drops the torrents are cut
+  and carry on when it is back. Windows checks it about once a second.
+- **SOCKS5 without leaks**: DHT, UDP trackers and incoming connections are off
+  while it is on, because they would go around it.
+- DHT, trackers, local network, incoming connections, UPnP and port, each with
+  its switch; a blocklist; and what to do once complete: keep sharing, share up
+  to a ratio, or stop.
+- Speed limits apply at once. Removing can delete the files too.
+- Fixed: opening a `.torrent` with the app already running did nothing.
+
+It does not have protocol encryption, which some providers that slow torrents
+down would need.
+
+## eMule, inside the app
+
+A new **eMule** tab searches the eD2k network and downloads from it, with no
+eMule or aMule installed. The client was written for this app, in Rust.
+
+- **Search** asks the busiest servers at once and shows size, sources and how
+  many are complete. It warns about files that run when opened, and removes from
+  names the characters used to hide an extension.
+- **Download** from several people at once, checking every 9.28 MB part against
+  its MD4 before trusting it, resuming after a restart, and sharing back.
+- High and low ID are explained in plain words, and so is your place in each
+  queue. The people table shows country and flag, as in Torrent.
+- It follows the VPN and proxy chosen in Torrent.
+- `ed2k://` links pasted in *Add links* go there too, as `magnet:` go to Torrent.
+
+It has no Kad, protocol encryption, AICH or compression. Files are only found
+through servers, and people behind a closed port only reach you if yours is open.
+
+## Countries are real, or they are not shown
+
+The country comes from who each address is registered to, looked up in a table
+inside the app: nobody is asked, and nothing is made up. An address that is not
+in it shows "—", and behind a VPN what you see is the VPN's country. The table is
+as recent as the version you use. Data: [Number Resource
+Organization](https://www.nro.net/), CC BY 4.0, through
+[ip-location-db](https://github.com/sapics/ip-location-db). Flags:
+[flag-icons](https://github.com/lipis/flag-icons), MIT.
+
+## Control of the queue
+
+- **A speed limit for the whole queue.** Exact for the app's own downloads and
+  MEGA; approximate for yt-dlp and gallery-dl, which are separate programs.
+  Torrent and eMule have their own.
+- **A schedule**: download only between two times, or more slowly the rest of
+  the day. What it cuts carries on by itself where it was. The app has to be open.
+- **This one first**, up and down. Free slots now follow the order of the list.
+- **"You already downloaded this"**, with a button to do it again. A fingerprint
+  of each link is kept, not the link; it can be emptied and turned off.
+- **A system notification** when the queue ends and the window is not in view.
+- **Unzip on completion**, off by default. A ZIP that tries to write outside its
+  folder or expands beyond reason is refused.
+
+## Safer
+
+- **Keys move to the system keyring**: Credential Manager on Windows, Keychain on
+  macOS, GNOME Keyring or KWallet on Linux. It covers the Hugging Face token, the
+  booru keys and the V2PH session. They are copied, read back, and only then
+  removed from the settings. Without a keyring they stay where they were, and
+  *Settings* says so. **If you go back to an older version, it will ask for them
+  again.** The proxy's password stays in the settings.
+- **yt-dlp, FFmpeg, Deno and gallery-dl are checked** against the SHA-256 their
+  project or GitHub publishes, and not installed if it differs. An update only
+  replaces a working engine once the new one runs.
+- The settings folder can only be read by your user on Linux and macOS.
+
+## Notices
+
+- **A new version**: the app asks GitHub at most once a day and only tells you; it
+  installs nothing. GitHub sees your address, as in any visit. *Settings* turns
+  it off.
+- An expired link says so and what to do, instead of a bare `HTTP 403`.
+- V2PH tells a Cloudflare check from a block for going too fast.
 
 ## The queue survives closing the app
 
