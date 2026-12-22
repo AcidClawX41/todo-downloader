@@ -116,8 +116,8 @@ and grew into something that handles 1000+ sites:
 - **Booru browser and artist discovery** — search by tags at original quality,
   or type a character and get the profiles that draw them.
 - **Native engines** for MEGA (decrypted on your machine), BitTorrent (magnet and
-  `.torrent`), the eMule network (`ed2k://`) and file hosts such as Pixeldrain,
-  GoFile and MediaFire.
+  `.torrent`), the eMule network (`ed2k://`) and file hosts: MediaFire,
+  Google Drive, Dropbox, GoFile, Pixeldrain, Yandex Disk, SendSpace and 1fichier.
 - **A queue that survives closing the app**, a crash or a power cut, with order,
   a speed limit and a schedule.
 - **LinkGrabber and browser capture** — copy a link and it is queued; a
@@ -403,12 +403,12 @@ The Moebooru pair are deliberately not queried for profiles: they expose a
 ### Downloading
 
 - **Universal**: direct file links over native HTTP, and pages from 1000+ sites (YouTube, TikTok, Instagram, X, Reddit, Twitch, Weibo, Bilibili…) through the built-in engines.
-- **File hosts, resolved natively.** Pixeldrain, GoFile and MediaFire links are resolved to their real CDN URLs in pure Rust — no extra binary, no Python — and then downloaded through the native HTTP engine with full resume. A folder link expands into one row per file. For hosts that actively fight scrapers (Bunkr, Cyberdrop…), an **optional** cyberdrop-dl engine can be installed from Settings; it's the only thing here that pulls in Python, and only if you choose to.
+- **File hosts, resolved natively.** MediaFire, Google Drive, Dropbox, GoFile, Pixeldrain, Yandex Disk, SendSpace and 1fichier pages are resolved in pure Rust — no extra binary, no Python — and downloaded through the native HTTP engine, with the real file name. A shared folder becomes one row per file and keeps its subfolders. The queue stores the page, not the direct link, which most hosts let expire within hours: a paused download asks for a fresh one and carries on. Google Docs, Sheets and Slides come as .docx, .xlsx and .pptx. Anything behind a password, a captcha or a paid account is left alone and says so. For hosts that actively fight scrapers (Bunkr, Cyberdrop…), an **optional** cyberdrop-dl engine can be installed from Settings; it's the only thing here that pulls in Python, and only if you choose to.
 - **MEGA.nz public links, natively.** Public file and folder links are downloaded by an engine compiled into the binary — no MEGAcmd, no browser automation, no helper executable. MEGA never sees your decryption key: it lives only in the URL fragment, so the file is decrypted **on your machine** while it streams to disk. Full `.part` resume works because AES-CTR is seekable, and every download is checked against MEGA's own file MAC before the final filename is created — a corrupt or truncated transfer never appears as a completed file. A folder link expands into one queue row per file, each with its own progress, pause and error. **Account login is not supported and no MEGA credentials are ever requested or stored.**
 - **Quality or only the sound.** Before a video is queued, choose a maximum resolution, MP4, or the audio alone as MP3, M4A or Opus. YouTube needs a JavaScript engine to offer every quality: Node or Bun are used if present, and Deno installs from Settings.
 - **MEGA's quota, waited out.** When the free data of your connection runs out, its downloads wait for the time MEGA states and carry on where they were.
 - **Native BitTorrent** (magnet + `.torrent`) in its own **Torrent** tab, built on [librqbit](https://github.com/ikatson/rqbit) (Rust, Apache-2.0; the four small changes made to it are listed in [`vendor/CAMBIOS.md`](vendor/CAMBIOS.md)). No external client and no ads: it compiles into the single binary. It lists **every seeder and leecher** with country, program and speeds; others see you as *Todo Downloader*, the program, never a personal name; lets you **pick files**; and has the privacy options a torrent client should: **only through your VPN** (cut if it drops), SOCKS5 without leaks, a blocklist, and switches for DHT, trackers, local discovery, incoming connections and UPnP. Downloading also shares, up to the ratio you set, and the tab says so.
-- **eMule network** in its own **eMule** tab, with a client written for this app: search the eD2k servers, download from several people at once with every part verified, resume and share back. No eMule or aMule needed. It has no Kad or protocol encryption.
+- **eMule network** in its own **eMule** tab, with a client written for this app: search the eD2k servers, download from several people at once with every part verified, resume and share back. No eMule or aMule needed. It also asks **Kad**, the network that needs no servers. It has no protocol encryption.
 - **Queue control**: a speed limit for the whole queue, a schedule, *this one first*, a warning for links you already downloaded, a notification when it ends and unzip on completion.
 - **Optional proxy** (HTTP or SOCKS5) for the app, yt-dlp and gallery-dl, with a test button. Only you switch it on.
 - **Always maximum quality.** For ByteDance images (TikTok/Douyin) it detects the CDN's `~tplv-` processing template — which applies watermarks and downscaling — and requests the unprocessed original first. The difference is real: from a recompressed thumbnail to **2160×2880, watermark-free**.
@@ -533,7 +533,7 @@ They install **with one click from Settings**, downloading the official binary f
 | **Deno** *(optional)* | Every YouTube quality, if you have no Node or Bun | `github.com/denoland/deno` |
 | **cyberdrop-dl** *(optional)* | Hard file hosts: Bunkr, Cyberdrop… | installed via `uv` (needs Python) |
 
-Pixeldrain, GoFile and MediaFire need **no engine at all** — they're resolved natively in Rust. cyberdrop-dl is the only optional, Python-based engine, off by default.
+The file hosts listed above need **no engine at all** — they're resolved natively in Rust. cyberdrop-dl is the only optional, Python-based engine, off by default.
 
 Each download is compared with the SHA-256 its project or GitHub publishes, and then run. If either fails it is not installed, and the engine you had stays.
 
@@ -619,7 +619,7 @@ cargo test
 | Download a torrent / magnet | **Torrent** tab → paste the magnet or pick a `.torrent` |
 | Search or download from the eMule network | **eMule** tab → search, or paste an `ed2k://` link |
 | Click magnet links in the browser | **Settings** → *Open magnet links with Todo Downloader*, then pick it in Windows *Default apps → MAGNET* |
-| Grab a Pixeldrain / GoFile / MediaFire link | Just paste it — resolved natively, folders expand into individual files |
+| Grab a MediaFire / Drive / Dropbox / GoFile / Pixeldrain… link | Copy it, or paste it in Downloads — folders become one row per file |
 | Grab from Bunkr / Cyberdrop | Install cyberdrop-dl once in **Settings**, then paste the link |
 | Queue a list of links | **Add links** or **Import TXT/JSON** |
 
@@ -667,7 +667,7 @@ Being upfront about these:
 - **Reading cookies straight from the browser only covers Firefox**, whose cookie database is unencrypted. It also only sees cookies **with an expiry date** — session cookies live in memory and are never on disk, so a login that issues one cannot be picked up this way by any external tool. Use a `cookies.txt` in that case. Chromium browsers are unreadable on Windows (App-Bound Encryption); on Linux and macOS yt-dlp and gallery-dl can read them, with a Keychain prompt on macOS.
 - **V2PH gates its login page behind Cloudflare**, so the in-app sign-in cannot work there and says so. Album pages are not challenged; a `cookies.txt` is the supported route.
 - **Torrents have no protocol encryption**, and on Windows the VPN-only guard needs about a second to notice that the VPN dropped.
-- **eMule has no Kad, protocol encryption, AICH or compression.** Files are only found through servers. `ed2k://` links in the browser are not registered: paste them.
+- **eMule has no protocol encryption, AICH or compression.** Kad is only asked: the app does not route or store anything for others there, people behind a closed port are not reached through it, and it is off with a proxy, which UDP would bypass. `ed2k://` links in the browser are not registered: paste them.
 - **Countries come from who an address is registered to**, in a table as recent as the version you use. Behind a VPN you see the VPN's country, and an address that is not in it shows "—".
 - Torrent and eMule open a listening port while in use, and your firewall may ask the first time. Torrent has a switch to refuse incoming connections; with a proxy neither opens one.
 - **The queue's speed limit is approximate for yt-dlp and gallery-dl**, which are separate programs. The schedule and that limit do not cover Torrent or eMule, and the app has to be open.
@@ -692,7 +692,7 @@ src/
 ├── novedades.rs  Notice of a new version
 ├── gallery.rs    Gallery listing for the Instagram/Weibo preview grid
 ├── hf.rs         Hugging Face repository listing: URL classification, tree, file naming
-├── hosters.rs    Native resolvers for open-API file hosts (Pixeldrain, GoFile, MediaFire)
+├── hosters/      Native resolvers for file hosts (MediaFire, Drive, Dropbox, GoFile…)
 ├── v2ph.rs       Native V2PH album and profile extractor (plain HTML, no engine)
 ├── cookies.rs    Reads Firefox's cookie database for the native engines
 ├── mega/         Native MEGA.nz engine: link parsing, crypto, API, folders, download

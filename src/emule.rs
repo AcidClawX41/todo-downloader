@@ -8,6 +8,7 @@
 //! con el código de aMule. Todo número va en little-endian.
 
 pub mod archivo;
+pub mod kad;
 pub mod motor;
 
 use std::collections::HashMap;
@@ -154,6 +155,24 @@ impl Salida {
     }
 }
 
+impl Salida {
+    /// Un puerto UDP nuevo, por el adaptador pedido.
+    async fn udp(&self) -> Result<tokio::net::UdpSocket> {
+        #[allow(unused_mut)]
+        let mut ip = Ipv4Addr::UNSPECIFIED;
+        #[cfg(not(target_os = "linux"))]
+        if !self.adaptador.is_empty() {
+            ip = crate::torrents::ipv4_de(&self.adaptador).context("VPN")?;
+        }
+        let s = tokio::net::UdpSocket::bind(SocketAddrV4::new(ip, 0)).await?;
+        #[cfg(target_os = "linux")]
+        if !self.adaptador.is_empty() {
+            s.bind_device(Some(self.adaptador.as_bytes()))?;
+        }
+        Ok(s)
+    }
+}
+
 /// Para pasárselo a otros.
 pub fn enlace_de(nombre: &str, bytes: u64, hash: &[u8; 16]) -> String {
     format!("ed2k://|file|{}|{bytes}|{}|/", codificar(nombre), archivo::en_hex(hash))
@@ -255,6 +274,11 @@ impl<'a> Lector<'a> {
             0x08 => Valor::Num(self.numero(2)?),
             0x09 => Valor::Num(self.numero(1)?),
             0x0B => Valor::Num(self.numero(8)?),
+            // Bytes sueltos. Con ocho, en Kad, es el tamaño de un archivo.
+            0x0A => match self.numero(1)? as usize {
+                8 => Valor::Num(self.numero(8)?),
+                n => otro(self.trozo(n))?,
+            },
             0x11..=0x20 => Valor::Texto(self.texto(usize::from(tipo) - 0x10)?),
             // Sin saber cuánto ocupa no se puede seguir leyendo.
             _ => bail!("etiqueta desconocida {tipo:#x}"),
@@ -403,13 +427,19 @@ fn identidad() -> [u8; 16] {
     h
 }
 
-/// La pregunta: palabras, y las condiciones unidas con «y» por delante.
 fn pregunta(palabras: &str, tipo: Tipo, min_bytes: u64) -> Vec<u8> {
-    let mut partes = vec![{
+    paquete(0x16, &condiciones(palabras, tipo, min_bytes))
+}
+
+/// Las palabras y lo demás que se pide, unido con «y» por delante. Vacío si no
+/// se pide nada.
+fn condiciones(palabras: &str, tipo: Tipo, min_bytes: u64) -> Vec<u8> {
+    let mut partes = Vec::new();
+    if !palabras.is_empty() {
         let mut b = vec![0x01];
         con_largo(&mut b, palabras);
-        b
-    }];
+        partes.push(b);
+    }
     if let Some(t) = tipo.en_la_red() {
         let mut b = vec![0x02];
         con_largo(&mut b, t);
@@ -422,15 +452,14 @@ fn pregunta(palabras: &str, tipo: Tipo, min_bytes: u64) -> Vec<u8> {
         b.extend([0x01, 1, 0, 0x02]);
         partes.push(b);
     }
-    let ultima = partes.len() - 1;
     let mut b = Vec::new();
     for (i, p) in partes.iter().enumerate() {
-        if i < ultima {
+        if i + 1 < partes.len() {
             b.extend([0x00, 0x00]);
         }
         b.extend(p);
     }
-    paquete(0x16, &b)
+    b
 }
 
 // ------------------------------------------------------------ conversación
@@ -573,6 +602,27 @@ impl Juntos {
                 self.lista.push(h);
             }
         }
+        self.ordenar();
+    }
+
+    /// Lo de Kad, que va el último. Ahí están también los de los servidores: de
+    /// lo ya encontrado solo se suman los que haya de más.
+    pub fn sumar_kad(&mut self, nuevos: Vec<Hallazgo>) {
+        for h in nuevos {
+            if let Some((i, _)) = self.donde.get(&h.hash) {
+                let ya = &mut self.lista[*i];
+                let mas = h.fuentes.saturating_sub(ya.fuentes);
+                ya.fuentes += mas;
+                ya.sin_saber += mas;
+            } else {
+                self.donde.insert(h.hash, (self.lista.len(), h.fuentes));
+                self.lista.push(h);
+            }
+        }
+        self.ordenar();
+    }
+
+    fn ordenar(&mut self) {
         self.lista.sort_by_key(|h| std::cmp::Reverse((h.fuentes, h.bytes)));
         for (i, h) in self.lista.iter().enumerate() {
             if let Some(d) = self.donde.get_mut(&h.hash) {
@@ -617,6 +667,18 @@ mod tests {
         let mut j = Juntos::default();
         j.sumar(vec![lee(&callado)]);
         j.sumar(vec![lee(&habla)]);
+        // Kad cuenta a los mismos: si dice menos no cambia nada, y si dice más
+        // se suma la diferencia.
+        let antes = j.lista[0].clone();
+        let de_kad = |fuentes| vec![Hallazgo { fuentes, sin_saber: fuentes, completas: 0, ..antes.clone() }];
+        j.sumar_kad(de_kad(1));
+        assert_eq!((j.lista.len(), &j.lista[0]), (1, &antes));
+        let mut mas = Juntos::default();
+        mas.sumar(vec![antes.clone()]);
+        mas.sumar_kad(de_kad(antes.fuentes + 5));
+        mas.sumar_kad(vec![Hallazgo { hash: [9; 16], ..antes.clone() }]);
+        assert_eq!(mas.lista.len(), 2);
+        assert_eq!((mas.lista[0].fuentes, mas.lista[0].sin_saber), (antes.fuentes + 5, antes.sin_saber + 5));
         assert_eq!((j.lista[0].fuentes, j.lista[0].reparto()), (61, Some((3, 6))));
     }
 

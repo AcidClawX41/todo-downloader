@@ -28,7 +28,10 @@ fn origen() -> &'static str {
 }
 /// Tope de la respuesta de metadatos. Sin esto, una respuesta hostil o rota
 /// podría hacer crecer la memoria sin límite.
-const MAX_META_BYTES: usize = 8 * 1024 * 1024;
+///
+/// Va con `MAX_NODES`: cada elemento ocupa unos 340 bytes, y los cien mil que se
+/// admiten son 34 MB. Con 8 MB no pasaba una carpeta real de 26.801.
+const MAX_META_BYTES: usize = 64 * 1024 * 1024;
 
 /// Contador de idempotencia que MEGA espera en `?id=`
 fn next_id() -> u64 {
@@ -55,7 +58,7 @@ pub async fn request(
         url.push_str(n);
     }
 
-    let resp = client
+    let mut resp = client
         .post(&url)
         .json(&json!([command]))
         .send()
@@ -70,25 +73,29 @@ pub async fn request(
         return Err(MegaError::Http(format!("HTTP {}", status.as_u16())));
     }
 
-    let bytes = resp.bytes().await.map_err(|e| MegaError::Http(e.to_string()))?;
-    if bytes.len() > MAX_META_BYTES {
-        return Err(MegaError::MalformedResponse("respuesta demasiado grande"));
+    // A trozos: mirar el tamaño al final es haberla guardado ya entera.
+    let mut bytes = Vec::new();
+    while let Some(b) = resp.chunk().await.map_err(|e| MegaError::Http(e.to_string()))? {
+        if bytes.len() + b.len() > MAX_META_BYTES {
+            return Err(MegaError::MalformedResponse("respuesta demasiado grande"));
+        }
+        bytes.extend_from_slice(&b);
     }
 
-    let v: Value = serde_json::from_slice(&bytes)
+    let mut v: Value = serde_json::from_slice(&bytes)
         .map_err(|_| MegaError::MalformedResponse("no es JSON válido"))?;
 
     // Fallo global del lote: la API responde un número suelto
     if let Some(code) = v.as_i64() {
         return Err(MegaError::from_api_code(code));
     }
-    let arr = v.as_array().ok_or(MegaError::MalformedResponse("se esperaba un array"))?;
-    let first = arr.first().ok_or(MegaError::MalformedResponse("array vacío"))?;
+    let arr = v.as_array_mut().ok_or(MegaError::MalformedResponse("se esperaba un array"))?;
+    let first = arr.first_mut().ok_or(MegaError::MalformedResponse("array vacío"))?.take();
     // Fallo del comando concreto
     if let Some(code) = first.as_i64() {
         return Err(MegaError::from_api_code(code));
     }
-    Ok(first.clone())
+    Ok(first)
 }
 
 /// Respuesta del comando `g`: metadatos y URL temporal de transferencia.

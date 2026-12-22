@@ -3,13 +3,15 @@
 <img width="2000" height="782" alt="Todo Downloader v2.0.0" src="https://raw.githubusercontent.com/AcidClawX41/todo-downloader/main/docs/media/banner-v2.0.0.png" />
 
 A queue that survives anything, a private torrent client, the eMule network
-inside the app, video quality and audio-only, and MEGA downloads that wait for
-their quota by themselves. All of it in Spanish and English, still in a single
+inside the app, eight file hosts with their folders, video quality and audio-only,
+and MEGA downloads that wait for their quota by themselves. All of it in Spanish and English, still in a single
 executable with nothing else to install.
 
 **Not yet tried in the real world** when this was written, so reports are
-welcome: a real MEGA quota running out, and macOS. eMule was tried on Windows with
-the public network, as well as against a real aMule 2.3.3.
+welcome: a real MEGA quota running out, macOS, a 1fichier download (it refuses the
+servers this was tested on), and Kad on the public network. eMule was tried on Windows
+with the public network and against a real aMule 2.3.3; Kad, against a private network
+of nine real aMule.
 
 ## Choose quality, audio only and folder before downloading
 
@@ -28,7 +30,27 @@ the public network, as well as against a real aMule 2.3.3.
   kbps, and a pasted video was saved as a code with `.mp4` instead of its title
   and real extension.
 
+## File hosts, folders included
+
+- **MediaFire, Google Drive, Dropbox, GoFile, Pixeldrain, Yandex Disk, SendSpace
+  and 1fichier**, straight from the app. Copy the link and the LinkGrabber takes it.
+- **A shared folder becomes one row per file**, with real names, in its subfolders.
+- **Pausing for hours no longer breaks them.** Direct links expire; the queue keeps
+  the page and asks for a fresh one before carrying on.
+- Google Docs, Sheets and Slides come as `.docx`, `.xlsx` and `.pptx`.
+- A deleted link says so, and a web page is never saved as if it were your file.
+- 1fichier goes one at a time, as it asks of free users.
+
+Left out on purpose: Workupload and Buzzheavier, which ask for proof that you are
+human, and anything behind a password, a captcha or a paid account.
+
 ## MEGA waits for its quota, and an optional proxy
+
+- **Links to one folder inside a shared folder** (`/folder/…#…/folder/…`) now download
+  just that folder. They used to fail.
+- **Very large shares** (over some 23,000 items) and those **shared in parts** open
+  too: they gave an error, or codes instead of names.
+- Copying a MEGA link is enough: the LinkGrabber did not notice them.
 
 - When MEGA says your connection's free data has run out, its downloads **wait
   for the time it states and carry on where they were**, without holding a
@@ -76,8 +98,15 @@ eMule or aMule installed. The client was written for this app, in Rust.
 - It follows the VPN and proxy chosen in Torrent.
 - `ed2k://` links pasted in *Add links* go there too, as `magnet:` go to Torrent.
 
-It has no Kad, protocol encryption, AICH or compression. Files are only found
-through servers, and people behind a closed port only reach you if yours is open.
+- **Kad**, the network without servers: it finds people no server knows, searches by
+  name too, and keeps working if the servers go down. Your files are announced there
+  if your port is open. It is off with a proxy, which it would bypass, and has its
+  own switch.
+- It asks each person and each server **no more often than they allow**, so that
+  nobody bans you for insisting.
+
+It has no protocol encryption, AICH or compression. Kad is only asked: the app does
+not route for others, nor reach people behind a closed port through it.
 
 ## Countries are real, or they are not shown
 
@@ -126,7 +155,8 @@ taskbar. The `.exe` file and its shortcuts keep the red one.
 
 With a background image, the eMule results and the eMule and Torrent downloads sit
 on frosted glass, and so do the page titles: the picture shows through, blurred, and the text stays readable.
-Korean file names no longer show as empty boxes.
+Korean file names no longer show as empty boxes, long names no longer push the
+buttons out of the window, and the panels that unfold have a background of their own.
 
 The booru gallery now fills the window, with larger thumbnails that show each
 picture whole instead of squashed into a square.

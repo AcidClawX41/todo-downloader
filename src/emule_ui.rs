@@ -38,6 +38,8 @@ pub struct Estado {
     pares: torrents_ui::Pares,
     banderas: paises::Banderas,
     borrar: Option<Hash>,
+    /// En la última búsqueda, Kad encontró algo.
+    con_kad: bool,
 }
 
 impl Estado {
@@ -55,6 +57,13 @@ impl Estado {
     pub fn llega(&mut self, vez: u64, v: Vec<Hallazgo>) {
         if vez == self.vez {
             self.juntos.sumar(v);
+        }
+    }
+
+    pub fn llega_kad(&mut self, vez: u64, v: Vec<Hallazgo>) {
+        if vez == self.vez {
+            self.con_kad = !v.is_empty();
+            self.juntos.sumar_kad(v);
         }
     }
 
@@ -84,11 +93,22 @@ impl App {
             l => l.to_string(),
         };
         let http = red::vigente(&self.client);
+        let kad = self.settings.emule.kad && !self.settings.torrent.proxy;
         Box::pin(async move {
-            match bajar_lista(&http, &lista).await {
-                Ok(v) if !v.is_empty() => v,
-                _ => emule::de_reserva(),
-            }
+            let nodos = async {
+                if !kad {
+                    return Vec::new();
+                }
+                bajar(&http, emule::kad::LISTA).await.and_then(|d| emule::kad::leer_lista(&d)).unwrap_or_default()
+            };
+            let servidores = async {
+                match bajar(&http, &lista).await.and_then(|d| emule::leer_lista(&d)) {
+                    Ok(v) if !v.is_empty() => v,
+                    _ => emule::de_reserva(),
+                }
+            };
+            let (servidores, nodos) = tokio::join!(servidores, nodos);
+            motor::Entradas { servidores, nodos }
         })
     }
 
@@ -198,17 +218,27 @@ impl App {
         }
         e.vez += 1;
         e.fin = None;
+        e.con_kad = false;
         e.juntos = Juntos::default();
         e.marcados.clear();
         let (vez, tipo, min) = (e.vez, e.tipo, u64::from(e.min_mb) << 20);
         let (tx, servidores) = (self.tx.clone(), self.emule_servidores());
+        let con_kad = self.settings.emule.kad && salida.proxy.is_none();
         let tarea = self.rt.spawn(async move {
-            let servidores = servidores.await;
+            let motor::Entradas { servidores, nodos } = servidores.await;
             let t = tx.clone();
-            let r = emule::buscar(&servidores, &palabras, tipo, min, &salida, move |v| {
+            let kad = emule::kad::Kad::nuevo(nodos, con_kad.then(|| dir_datos().join("emule").join("nodos")).as_deref(), salida.clone(), true);
+            let por_kad = async {
+                if con_kad { kad.buscar(&palabras, tipo, min).await.unwrap_or_default() } else { Vec::new() }
+            };
+            let por_servidores = emule::buscar(&servidores, &palabras, tipo, min, &salida, move |v| {
                 let _ = t.send(Ev::Emule(vez, v));
-            })
-            .await;
+            });
+            let (mut r, v) = tokio::join!(por_servidores, por_kad);
+            if r.is_err() && !v.is_empty() {
+                r = Ok((0, servidores.len().min(8)));
+            }
+            let _ = tx.send(Ev::EmuleKad(vez, v));
             let _ = tx.send(Ev::EmuleFin(vez, r.map_err(|e| e.to_string())));
         });
         self.emule.en_marcha = Some(tarea.abort_handle());
@@ -298,6 +328,9 @@ impl App {
             (msg_lang("Conectando con un servidor…", "Connecting to a server…").to_string(), MUTED())
         };
         ui.label(RichText::new(texto).size(11.5).color(color));
+        if r.kad > 0 {
+            ui.label(RichText::new(msg_lang("Kad: conectado, busca también sin servidores", "Kad: connected, also searching without servers")).size(11.5).color(GREEN()));
+        }
         if r.servidor.is_some() && !r.id_alto {
             ui.label(
                 RichText::new(msg_lang(
@@ -345,6 +378,12 @@ impl App {
             "Mientras algo se descarga, lo que ya tienes de ello se comparte: la red funciona así. Al quitarlo de la lista se deja de compartir.",
             "While something downloads, what you already have of it is shared: that is how the network works. Removing it from the list stops the sharing.",
         );
+        ui.checkbox(&mut o.kad, msg_lang("Buscar también en Kad, la red sin servidores", "Also search Kad, the network without servers"));
+        nota(
+            ui,
+            "Encuentra más gente, y sigue funcionando si se caen los servidores. Con un proxy no se usa: no pasaría por él.",
+            "Finds more people, and keeps working if the servers go down. Not used with a proxy: it would bypass it.",
+        );
         ui.horizontal(|ui| {
             ui.label(msg_lang("Puerto:", "Port:"));
             ui.add(egui::DragValue::new(&mut o.puerto).range(0..=65535));
@@ -357,8 +396,8 @@ impl App {
         );
         nota(
             ui,
-            "Quien te manda o recibe algo ve tu dirección, igual que tú la suya. No se cifra ni se usa Kad.",
-            "Whoever sends you or gets something from you sees your address, as you see theirs. It is not encrypted, and Kad is not used.",
+            "Quien te manda o recibe algo ve tu dirección, igual que tú la suya. La conexión no va cifrada.",
+            "Whoever sends you or gets something from you sees your address, as you see theirs. The connection is not encrypted.",
         );
         let salida = self.emule_salida().ok();
         let (Some(s), Some(con)) = (salida, &self.emule.abierto_con) else { return };
@@ -543,7 +582,7 @@ impl App {
             ui.horizontal(|ui| {
                 if let Some(t) = &self.emule.en_marcha {
                     ui.spinner();
-                    ui.label(RichText::new(msg_lang("Preguntando a los servidores…", "Asking the servers…")).color(CYAN()));
+                    ui.label(RichText::new(msg_lang("Preguntando a la red…", "Asking the network…")).color(CYAN()));
                     if ui.small_button(msg_lang("Parar", "Stop")).clicked() {
                         t.abort();
                         self.emule.en_marcha = None;
@@ -553,7 +592,7 @@ impl App {
                 }
                 match &self.emule.fin {
                     Some(Ok((bien, total))) => {
-                        ui.label(RichText::new(i18n::emule_resumen(self.emule.juntos.lista.len(), *bien, *total)).size(12.0).color(MUTED()));
+                        ui.label(RichText::new(i18n::emule_resumen(self.emule.juntos.lista.len(), *bien, *total, self.emule.con_kad)).size(12.0).color(MUTED()));
                     }
                     Some(Err(e)) => {
                         ui.label(RichText::new(i18n::emule_error(e)).size(12.0).color(RED()));
@@ -571,8 +610,8 @@ impl App {
             );
             ui.label(
                 RichText::new(msg_lang(
-                    "Los servidores ven tu dirección y lo que buscas. Se respetan la VPN y el proxy elegidos en Torrent.",
-                    "The servers see your address and what you search for. The VPN and proxy chosen in Torrent are respected.",
+                    "Los servidores y los equipos de Kad ven tu dirección y lo que buscas. Se respetan la VPN y el proxy elegidos en Torrent.",
+                    "The servers and the Kad peers see your address and what you search for. The VPN and proxy chosen in Torrent are respected.",
                 ))
                 .size(11.0)
                 .color(MUTED()),
@@ -707,10 +746,10 @@ impl App {
     }
 }
 
-async fn bajar_lista(http: &reqwest::Client, url: &str) -> anyhow::Result<Vec<std::net::SocketAddrV4>> {
+async fn bajar(http: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8>> {
     let r = http.get(url).timeout(Duration::from_secs(12)).send().await?.error_for_status()?;
     if r.content_length().is_some_and(|n| n > 2 << 20) {
         anyhow::bail!("lista demasiado grande");
     }
-    emule::leer_lista(&r.bytes().await?)
+    Ok(r.bytes().await?.to_vec())
 }
