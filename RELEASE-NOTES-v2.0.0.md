@@ -15,6 +15,9 @@ now saved as it changes, so it also survives a crash, a kill or a power cut.
 - **Before continuing, the app checks the server still has the same file**
   (size, `ETag`, `Last-Modified`). If it changed, it is downloaded whole, instead
   of joining halves of two different files.
+- Torrents come back too, paused unless that switch is on, without checking
+  again everything already downloaded. Adding one that is already listed resumes
+  it instead of showing it twice.
 - Closing the window now stops yt-dlp and gallery-dl. They used to keep running
   on their own.
 - A second window says the first one owns the queue and leaves it alone. A
