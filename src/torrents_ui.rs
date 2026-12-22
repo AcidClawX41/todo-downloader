@@ -73,7 +73,7 @@ impl Pares {
 }
 
 /// Aviso de lo que implica el proxy. Vacío si no hay nada que decir.
-fn aviso_proxy(o: &Opciones, url: &str) -> Result<Option<String>, &'static str> {
+pub fn aviso_proxy(o: &Opciones, url: &str) -> Result<Option<String>, &'static str> {
     if !o.proxy {
         return Ok(None);
     }
@@ -733,7 +733,7 @@ async fn vigilar_vpn(c: std::sync::Weak<Client>, adaptador: String, tx: Unbounde
 }
 
 /// Chip compacto (texto) con fondo tenue del color dado.
-fn chip(ui: &mut egui::Ui, text: String, color: Color32) {
+pub fn chip(ui: &mut egui::Ui, text: String, color: Color32) {
     egui::Frame::none()
         .fill(color.gamma_multiply(0.14))
         .rounding(Rounding::same(7.0))

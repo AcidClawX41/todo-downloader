@@ -91,6 +91,27 @@ pub fn vigente(antiguo: &reqwest::Client) -> reqwest::Client {
     GENERAL.read().ok().and_then(|g| g.clone()).unwrap_or_else(|| antiguo.clone())
 }
 
+/// El usuario y la clave de una URL van con `%XX`; el proxy los espera sueltos.
+pub fn descodificar(t: &str) -> String {
+    let b = t.as_bytes();
+    let mut r = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let par = b.get(i + 1..i + 3).and_then(|p| std::str::from_utf8(p).ok());
+        match par.and_then(|p| u8::from_str_radix(p, 16).ok()) {
+            Some(c) if b[i] == b'%' => {
+                r.push(c);
+                i += 3;
+            }
+            _ => {
+                r.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&r).into_owned()
+}
+
 pub fn actual() -> Option<String> {
     PROXY.read().ok()?.clone()
 }
