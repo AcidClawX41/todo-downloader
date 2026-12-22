@@ -1,11 +1,19 @@
-//! La pestaña eMule: buscar, y abrir lo encontrado en eMule o aMule.
+//! La pestaña eMule: buscar en la red, bajar de ella sin otro programa, y ver
+//! con quién.
 
 use super::*;
-use emule::{Hallazgo, Juntos, Salida, Tipo};
+use emule::motor::{self, Motor, Opciones, Vista};
+use emule::{Enlace, Hallazgo, Juntos, Salida, Tipo};
 use std::collections::HashSet;
 
-/// Cuántos enlaces se abren de una vez: cada uno es un aviso a otro programa.
-const DE_GOLPE: usize = 20;
+type Hash = [u8; 16];
+
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Apartado {
+    #[default]
+    Buscar,
+    Descargas,
+}
 
 #[derive(Default)]
 pub struct Estado {
@@ -18,11 +26,30 @@ pub struct Estado {
     /// De qué búsqueda es lo que llega: lo de una anterior se tira.
     vez: u64,
     fin: Option<Result<(usize, usize), String>>,
+    apartado: Apartado,
+    enlace: String,
+    motor: Option<Arc<Motor>>,
+    /// Con qué se abrió: si cambia, hay que volver a conectar.
+    abierto_con: Option<(Opciones, Option<String>, String)>,
+    vistas: Vec<Vista>,
+    mirado: Option<Instant>,
+    sin_acabar: HashSet<Hash>,
+    detalle: Option<Hash>,
+    pares: torrents_ui::Pares,
+    banderas: paises::Banderas,
+    borrar: Option<Hash>,
 }
 
 impl Estado {
-    pub fn cuantos(&self) -> usize {
-        self.juntos.lista.len()
+    /// Las que no están enteras.
+    pub fn bajando(&self) -> usize {
+        self.vistas.iter().filter(|v| !v.acabada).count()
+    }
+
+    pub fn cerrar(&mut self) {
+        if let Some(m) = self.motor.take() {
+            m.cerrar();
+        }
     }
 
     pub fn llega(&mut self, vez: u64, v: Vec<Hallazgo>) {
@@ -38,12 +65,111 @@ impl Estado {
         }
     }
 
-    fn enlaces(&self) -> Vec<String> {
-        self.juntos.lista.iter().filter(|h| self.marcados.contains(&h.hash)).map(Hallazgo::enlace).collect()
+    fn elegidos(&self) -> impl Iterator<Item = &Hallazgo> {
+        self.juntos.lista.iter().filter(|h| self.marcados.contains(&h.hash))
     }
 }
 
 impl App {
+    /// Por dónde se sale. Las mismas condiciones que los torrents: quien allí ha
+    /// pedido no salir sin su VPN o su proxy no espera que aquí se haga.
+    fn emule_salida(&self) -> Result<Salida, &'static str> {
+        let proxy = torrents_ui::aviso_proxy(&self.settings.torrent, &self.settings.proxy_url)?;
+        Ok(Salida { proxy, adaptador: self.settings.torrent.adaptador.clone() })
+    }
+
+    fn emule_servidores(&self) -> motor::Servidores {
+        let lista = match self.settings.emule_lista.trim() {
+            "" => emule::LISTA.to_string(),
+            l => l.to_string(),
+        };
+        let http = red::vigente(&self.client);
+        Box::pin(async move {
+            match bajar_lista(&http, &lista).await {
+                Ok(v) if !v.is_empty() => v,
+                _ => emule::de_reserva(),
+            }
+        })
+    }
+
+    /// El motor, abriéndolo si hace falta. `None` = no se puede, y ya se ha
+    /// dicho por qué.
+    fn emule_motor(&mut self) -> Option<Arc<Motor>> {
+        if let Some(m) = &self.emule.motor {
+            return Some(m.clone());
+        }
+        let r = self.emule_salida().map_err(String::from).and_then(|salida| {
+            let o = self.settings.emule.clone();
+            let con = (o.clone(), salida.proxy.clone(), salida.adaptador.clone());
+            // Con otra ventana abierta la memoria es suya.
+            let memoria = self.cola.is_some().then(|| dir_datos().join("emule"));
+            let _rt = self.rt.enter();
+            let m = Motor::abrir(self.emule_servidores(), memoria, &o, salida, true).map_err(|e| e.to_string())?;
+            Ok((m, con))
+        });
+        match r {
+            Ok((m, con)) => {
+                self.emule.motor = Some(m.clone());
+                self.emule.abierto_con = Some(con);
+                self.emule.mirado = None;
+                Some(m)
+            }
+            Err(e) => {
+                self.toast(&e);
+                None
+            }
+        }
+    }
+
+    /// Sigue con lo de la sesión anterior. Sin nada, no se conecta a nadie.
+    pub fn recuperar_emule(&mut self) {
+        let hay = std::fs::read_dir(dir_datos().join("emule"))
+            .is_ok_and(|d| d.flatten().any(|e| e.path().extension().is_some_and(|x| x == "json")));
+        if !hay || self.cola.is_none() {
+            return;
+        }
+        let Some(m) = self.emule_motor() else { return };
+        self.emule.apartado = Apartado::Descargas;
+        if !self.settings.continuar_al_abrir {
+            m.vistas().iter().filter(|v| !v.acabada).for_each(|v| m.pausar(&v.hash, true));
+        }
+    }
+
+    pub fn emule_bajar(&mut self, v: Vec<Enlace>) {
+        let Some(m) = self.emule_motor() else { return };
+        let carpeta = self.settings.emule_folder();
+        let n = v.iter().filter(|e| m.anadir(e, &carpeta)).count();
+        self.emule.mirado = None;
+        self.toast(if n == 0 {
+            msg_lang("Ya estaba en la lista.", "It was already in the list.").to_string()
+        } else {
+            i18n::emule_anadidos(n)
+        });
+    }
+
+    /// Lo que hay que hacer aunque no se esté mirando la pestaña.
+    pub fn atender_emule(&mut self) {
+        let Some(m) = self.emule.motor.clone() else { return };
+        if self.emule.mirado.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        self.emule.mirado = Some(Instant::now());
+        m.limitar(self.settings.emule.baja_kbps, self.settings.emule.sube_kbps);
+        self.emule.vistas = m.vistas();
+        let mut acabados = Vec::new();
+        let antes = std::mem::take(&mut self.emule.sin_acabar);
+        for v in &self.emule.vistas {
+            if !v.acabada {
+                self.emule.sin_acabar.insert(v.hash);
+            } else if antes.contains(&v.hash) {
+                acabados.push(v.nombre.clone());
+            }
+        }
+        for n in acabados {
+            self.toast(i18n::emule_acabado(&n));
+        }
+    }
+
     fn emule_buscar(&mut self) {
         let palabras = self.emule.palabras.trim().to_string();
         // Con una o dos letras los servidores no contestan nada útil.
@@ -51,15 +177,12 @@ impl App {
             self.toast(msg_lang("Escribe al menos tres letras.", "Type at least three letters."));
             return;
         }
-        // Las mismas condiciones que los torrents: quien allí ha pedido no salir
-        // sin su VPN o su proxy no espera que aquí se haga.
-        let proxy = match torrents_ui::aviso_proxy(&self.settings.torrent, &self.settings.proxy_url) {
-            Ok(p) => p,
+        let salida = match self.emule_salida() {
+            Ok(s) => s,
             Err(e) => return self.toast(e),
         };
-        let adaptador = self.settings.torrent.adaptador.clone();
-        if !torrents::hay_vpn(&adaptador) {
-            let e = i18n::vpn_no_esta(&adaptador);
+        if !torrents::hay_vpn(&salida.adaptador) {
+            let e = i18n::vpn_no_esta(&salida.adaptador);
             return self.toast(i18n::emule_error(&e));
         }
         let e = &mut self.emule;
@@ -71,18 +194,11 @@ impl App {
         e.juntos = Juntos::default();
         e.marcados.clear();
         let (vez, tipo, min) = (e.vez, e.tipo, u64::from(e.min_mb) << 20);
-        let lista = match self.settings.emule_lista.trim() {
-            "" => emule::LISTA.to_string(),
-            l => l.to_string(),
-        };
-        let (tx, http) = (self.tx.clone(), red::vigente(&self.client));
+        let (tx, servidores) = (self.tx.clone(), self.emule_servidores());
         let tarea = self.rt.spawn(async move {
-            let servidores = match bajar_lista(&http, &lista).await {
-                Ok(v) if !v.is_empty() => v,
-                _ => emule::de_reserva(),
-            };
+            let servidores = servidores.await;
             let t = tx.clone();
-            let r = emule::buscar(&servidores, &palabras, tipo, min, &Salida { proxy, adaptador }, move |v| {
+            let r = emule::buscar(&servidores, &palabras, tipo, min, &salida, move |v| {
                 let _ = t.send(Ev::Emule(vez, v));
             })
             .await;
@@ -91,36 +207,323 @@ impl App {
         self.emule.en_marcha = Some(tarea.abort_handle());
     }
 
-    fn emule_abrir(&mut self, enlaces: Vec<String>) {
-        for e in enlaces.iter().take(DE_GOLPE) {
-            let _ = open::that_detached(e);
-        }
-        // Que no haya quien los abra no siempre se puede saber: en Linux el
-        // sistema contesta que sí antes de mirarlo.
-        self.toast(if enlaces.len() > DE_GOLPE {
-            msg_lang(
-                "Se han abierto los 20 primeros. Para el resto, copia los enlaces y pégalos en eMule.",
-                "The first 20 were opened. For the rest, copy the links and paste them into eMule.",
-            )
-        } else {
-            msg_lang(
-                "Enviado a eMule. Si no se abre nada, instala eMule (Windows) o aMule (Linux y macOS).",
-                "Sent to eMule. If nothing opens, install eMule (Windows) or aMule (Linux and macOS).",
-            )
-        });
-    }
-
     pub fn emule_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new(msg_lang("Buscar en la red de eMule", "Search the eMule network")).size(24.0).strong().color(Color32::WHITE));
+        ui.label(RichText::new(msg_lang("Red de eMule", "eMule network")).size(24.0).strong().color(Color32::WHITE));
         ui.add_space(4.0);
         ui.label(
             RichText::new(msg_lang(
-                "Busca aquí y descarga con eMule o aMule, que son libres: los enlaces se abren en ellos.",
-                "Search here and download with eMule or aMule, both free software: links open in them.",
+                "Busca y descarga desde aquí, sin instalar nada más.",
+                "Search and download right here, with nothing else to install.",
             ))
             .color(MUTED()),
         );
-        ui.add_space(12.0);
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            for (a, texto) in [
+                (Apartado::Buscar, msg_lang("🔍  Buscar", "🔍  Search").to_string()),
+                (Apartado::Descargas, format!("{} ({})", msg_lang("⬇  Descargas", "⬇  Downloads"), self.emule.vistas.len())),
+            ] {
+                ui.selectable_value(&mut self.emule.apartado, a, RichText::new(texto).size(14.0));
+            }
+        });
+        ui.add_space(8.0);
+        match self.emule.apartado {
+            Apartado::Buscar => self.emule_busqueda(ui),
+            Apartado::Descargas => self.emule_descargas(ui),
+        }
+    }
+
+    fn emule_descargas(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().id_source("emule_descargas").auto_shrink([false, false]).show(ui, |ui| {
+            card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width().min(880.0));
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [440.0, 30.0],
+                        egui::TextEdit::singleline(&mut self.emule.enlace).hint_text(pista_gris("ed2k://|file|…")),
+                    );
+                    if soft_button(ui, t(self.settings.lang, "btn.paste")).clicked() {
+                        if let Ok(txt) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+                            self.emule.enlace = txt;
+                        }
+                    }
+                    if primary_button(ui, msg_lang("⬇  Descargar", "⬇  Download")).clicked() {
+                        // Varios de una vez: al pegarlos, los saltos de línea se pierden.
+                        let v: Vec<Enlace> =
+                            self.emule.enlace.split("ed2k://").filter_map(|e| Enlace::leer(&format!("ed2k://{e}"))).collect();
+                        if v.is_empty() {
+                            self.toast(msg_lang("Pega un enlace ed2k:// de un archivo.", "Paste an ed2k:// link to a file."));
+                        } else {
+                            self.emule.enlace.clear();
+                            self.emule_bajar(v);
+                        }
+                    }
+                });
+                self.emule_conexion(ui);
+            });
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new(RichText::new(msg_lang("Carpeta, límites y puerto", "Folder, limits & port")).size(12.5).color(MUTED()))
+                .id_source("emule_opts")
+                .show(ui, |ui| self.emule_opciones(ui));
+            ui.add_space(8.0);
+            if self.emule.vistas.is_empty() {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("🐴").size(42.0));
+                    ui.label(
+                        RichText::new(msg_lang("Busca algo, o pega un enlace ed2k.", "Search for something, or paste an ed2k link."))
+                            .size(15.0)
+                            .color(MUTED()),
+                    );
+                });
+            }
+            let vistas = std::mem::take(&mut self.emule.vistas);
+            for v in &vistas {
+                self.emule_tarjeta(ui, v);
+                ui.add_space(10.0);
+            }
+            self.emule.vistas = vistas;
+        });
+        self.emule_ventana_borrar(ui.ctx());
+        ui.ctx().request_repaint_after(Duration::from_millis(700));
+    }
+
+    /// Una línea que dice cómo va la conexión.
+    fn emule_conexion(&self, ui: &mut egui::Ui) {
+        let Some(m) = &self.emule.motor else { return };
+        let r = m.red();
+        let (texto, color) = if r.sin_vpn {
+            (i18n::vpn_esperando(&self.settings.torrent.adaptador), AMBER())
+        } else if !r.oye && !self.settings.torrent.proxy {
+            (i18n::emule_puerto_ocupado(r.puerto), AMBER())
+        } else if let Some(s) = r.servidor {
+            (i18n::emule_red(&s.to_string(), r.id_alto, r.puerto), if r.id_alto { GREEN() } else { AMBER() })
+        } else if self.emule.vistas.is_empty() {
+            return;
+        } else {
+            (msg_lang("Conectando con un servidor…", "Connecting to a server…").to_string(), MUTED())
+        };
+        ui.label(RichText::new(texto).size(11.5).color(color));
+        if r.servidor.is_some() && !r.id_alto {
+            ui.label(
+                RichText::new(msg_lang(
+                    "Funciona, pero con menos gente. Para el ID alto, abre ese puerto TCP en el router o marca UPnP más abajo.",
+                    "It works, but with fewer people. For a High ID, open that TCP port on your router or tick UPnP below.",
+                ))
+                .size(11.0)
+                .color(MUTED()),
+            );
+        }
+    }
+
+    fn emule_opciones(&mut self, ui: &mut egui::Ui) {
+        ui.set_max_width(760.0);
+        let nota = |ui: &mut egui::Ui, es, en| {
+            ui.label(RichText::new(msg_lang(es, en)).size(11.0).color(MUTED()));
+            ui.add_space(4.0);
+        };
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let mut dir = self.settings.emule_folder().to_string_lossy().into_owned();
+            if ui.add_sized([380.0, 28.0], egui::TextEdit::singleline(&mut dir)).changed() {
+                self.settings.emule_dir = dir;
+            }
+            if soft_button(ui, t(self.settings.lang, "btn.browse")).clicked() {
+                if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                    self.settings.emule_dir = d.to_string_lossy().into_owned();
+                }
+            }
+        });
+        ui.add_space(6.0);
+        let o = &mut self.settings.emule;
+        ui.horizontal(|ui| {
+            let kib = |v| egui::DragValue::new(v).suffix(" KiB/s").range(0..=1_000_000);
+            ui.label(msg_lang("↓ Bajada:", "↓ Download:"));
+            ui.add(kib(&mut o.baja_kbps));
+            ui.add_space(12.0);
+            ui.label(msg_lang("↑ Subida:", "↑ Upload:"));
+            ui.add(kib(&mut o.sube_kbps));
+            ui.label(RichText::new(msg_lang("0 = sin límite", "0 = no limit")).size(11.0).color(MUTED()));
+        });
+        ui.checkbox(&mut o.compartir, msg_lang("Seguir compartiendo lo que ya está entero", "Keep sharing files once complete"));
+        nota(
+            ui,
+            "Mientras algo se descarga, lo que ya tienes de ello se comparte: la red funciona así. Al quitarlo de la lista se deja de compartir.",
+            "While something downloads, what you already have of it is shared: that is how the network works. Removing it from the list stops the sharing.",
+        );
+        ui.horizontal(|ui| {
+            ui.label(msg_lang("Puerto:", "Port:"));
+            ui.add(egui::DragValue::new(&mut o.puerto).range(0..=65535));
+            ui.checkbox(&mut o.upnp, msg_lang("Pedir al router que lo abra (UPnP)", "Ask the router to open it (UPnP)"));
+        });
+        nota(
+            ui,
+            "0 = uno distinto cada vez. Se respetan la VPN y el proxy elegidos en Torrent; con un proxy el ID es siempre bajo.",
+            "0 = a different one each time. The VPN and proxy chosen in Torrent are respected; with a proxy the ID is always low.",
+        );
+        nota(
+            ui,
+            "Quien te manda o recibe algo ve tu dirección, igual que tú la suya. No se cifra ni se usa Kad.",
+            "Whoever sends you or gets something from you sees your address, as you see theirs. It is not encrypted, and Kad is not used.",
+        );
+        let salida = self.emule_salida().ok();
+        let (Some(s), Some(con)) = (salida, &self.emule.abierto_con) else { return };
+        let o = &self.settings.emule;
+        let igual = Opciones { baja_kbps: o.baja_kbps, sube_kbps: o.sube_kbps, ..con.0.clone() } == *o;
+        if self.emule.motor.is_none() || (igual && con.1 == s.proxy && con.2 == s.adaptador) {
+            return;
+        }
+        if self.cola.is_none() {
+            nota(ui, "Se aplicará la próxima vez que abras la aplicación.", "It will apply the next time you open the app.");
+        } else if primary_button(ui, msg_lang("Aplicar y reconectar", "Apply and reconnect")).clicked() {
+            self.emule.cerrar();
+            self.emule_motor();
+        }
+    }
+
+    fn emule_tarjeta(&mut self, ui: &mut egui::Ui, v: &Vista) {
+        let Some(m) = self.emule.motor.clone() else { return };
+        let progreso = v.bajado as f32 / v.bytes.max(1) as f32;
+        egui::Frame::none()
+            .fill(CARD())
+            .rounding(Rounding::same(12.0))
+            .inner_margin(Margin::symmetric(16.0, 12.0))
+            .stroke(Stroke::new(1.0f32, CARD_HOVER()))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width().min(880.0));
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.emule_botones(ui, v, &m);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(&v.nombre).size(14.0).color(TEXT()).strong()).truncate());
+                        });
+                    });
+                });
+                ui.add_space(6.0);
+                ui.add(egui::ProgressBar::new(progreso).desired_height(7.0).fill(if v.acabada { GREEN() } else { ACCENT() }));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    use motor::Estado as E;
+                    let (texto, color) = match &v.estado {
+                        E::Buscando => (msg_lang("Buscando a quien lo tenga", "Looking for someone who has it").to_string(), MUTED()),
+                        E::Esperando(n, p) => (i18n::emule_en_cola(*n, *p), AMBER()),
+                        E::Bajando => (msg_lang("Descargando", "Downloading").into(), CYAN()),
+                        E::Comprobando => (msg_lang("Comprobando", "Checking").into(), MUTED()),
+                        E::Pausada => (msg_lang("En pausa", "Paused").into(), AMBER()),
+                        E::Compartiendo => (msg_lang("Entero, compartiendo", "Complete, sharing").into(), GREEN()),
+                        E::Acabada => (msg_lang("Entero", "Complete").into(), GREEN()),
+                        E::Error(_) => (msg_lang("Error", "Error").into(), RED()),
+                    };
+                    torrents_ui::chip(ui, texto, color);
+                    if !matches!(v.estado, E::Pausada | E::Acabada | E::Error(_)) {
+                        torrents_ui::chip(ui, i18n::semillas(v.enteras), if v.enteras > 0 { GREEN() } else { MUTED() });
+                        torrents_ui::chip(ui, i18n::clientes(v.a_trozos), if v.a_trozos > 0 { CYAN() } else { MUTED() });
+                        if v.por_ver > 0 && !v.acabada {
+                            torrents_ui::chip(ui, i18n::emule_por_ver(v.por_ver), MUTED());
+                        }
+                        if v.v_baja > 0.0 && !v.acabada {
+                            torrents_ui::chip(ui, format!("↓ {}/s", fmt_size(v.v_baja)), CYAN());
+                            torrents_ui::chip(ui, format!("⏱ {}", fmt_eta(v.bytes.saturating_sub(v.bajado) as f64 / v.v_baja)), MUTED());
+                        }
+                        if v.v_sube > 0.0 {
+                            torrents_ui::chip(ui, format!("↑ {}/s", fmt_size(v.v_sube)), MUTED());
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let t = format!("{} / {}   ·   ↑ {}", fmt_size(v.bajado as f64), fmt_size(v.bytes as f64), fmt_size(v.subido as f64));
+                        ui.label(RichText::new(t).size(11.5).color(MUTED()));
+                    });
+                });
+                if let motor::Estado::Error(e) = &v.estado {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(e).size(11.0).color(RED()));
+                }
+                ui.add_space(6.0);
+                let abierto = self.emule.detalle == Some(v.hash);
+                let titulo = RichText::new(msg_lang("Semillas y clientes", "Seeders & leechers")).size(12.0);
+                if ui.selectable_label(abierto, titulo).clicked() {
+                    self.emule.detalle = (!abierto).then_some(v.hash);
+                }
+                if abierto {
+                    let e = &mut self.emule;
+                    e.pares.mirar(emule::archivo::en_hex(&v.hash), || m.gente(&v.hash));
+                    torrents_ui::tabla_pares(ui, &e.pares.lista, &mut e.banderas, msg_lang("CÓMO VA", "STATUS"));
+                }
+            });
+    }
+
+    fn emule_botones(&mut self, ui: &mut egui::Ui, v: &Vista, m: &Motor) {
+        ui.menu_button("🗑", |ui| {
+            if ui.button(msg_lang("Quitar de la lista", "Remove from the list")).clicked() {
+                // Lo que está a medias no se puede dejar: sin su ficha no
+                // sirve. Que se confirme.
+                if v.acabada {
+                    m.quitar(&v.hash, false);
+                } else {
+                    self.emule.borrar = Some(v.hash);
+                }
+                self.emule.mirado = None;
+                ui.close_menu();
+            }
+            if v.acabada && ui.button(msg_lang("Quitar y borrar el archivo…", "Remove and delete the file…")).clicked() {
+                self.emule.borrar = Some(v.hash);
+                ui.close_menu();
+            }
+        });
+        if ui.small_button("🔗").on_hover_text(msg_lang("Copiar el enlace", "Copy the link")).clicked() {
+            ui.ctx().copy_text(emule::enlace_de(&v.nombre, v.bytes, &v.hash));
+            self.toast(msg_lang("Enlaces copiados.", "Links copied."));
+        }
+        if ui.small_button("📁").on_hover_text(msg_lang("Abrir la carpeta", "Open the folder")).clicked() {
+            if let Some(d) = v.ruta.parent() {
+                let _ = open::that(d);
+            }
+        }
+        let parado = matches!(v.estado, motor::Estado::Pausada | motor::Estado::Error(_));
+        let pista = match (parado, v.acabada) {
+            (true, true) => msg_lang("Compartir", "Share"),
+            (true, false) => t(self.settings.lang, "tip.start"),
+            (false, true) => msg_lang("Dejar de compartir", "Stop sharing"),
+            (false, false) => t(self.settings.lang, "tip.pause"),
+        };
+        if ui.small_button(if parado { "▶" } else { "⏸" }).on_hover_text(pista).clicked() {
+            m.pausar(&v.hash, !parado);
+            self.emule.mirado = None;
+        }
+        let pc = (v.bajado as f64 * 100.0 / v.bytes.max(1) as f64).floor();
+        ui.label(RichText::new(format!("{pc:.0}%")).size(13.0).strong().color(if v.acabada { GREEN() } else { CYAN() }));
+    }
+
+    fn emule_ventana_borrar(&mut self, ctx: &egui::Context) {
+        let Some(h) = self.emule.borrar else { return };
+        let Some(v) = self.emule.vistas.iter().find(|v| v.hash == h) else {
+            self.emule.borrar = None;
+            return;
+        };
+        let (nombre, ruta) = (v.nombre.clone(), v.ruta.to_string_lossy().into_owned());
+        egui::Window::new(msg_lang("¿Borrar el archivo?", "Delete the file?")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.label(RichText::new(nombre).strong());
+            ui.label(RichText::new(ruta).size(11.5).color(MUTED()));
+            ui.label(msg_lang("Se borra lo que se ha bajado. No se puede deshacer.", "What was downloaded is deleted. This cannot be undone."));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if primary_button(ui, msg_lang("Borrar", "Delete")).clicked() {
+                    if let Some(m) = &self.emule.motor {
+                        m.quitar(&h, true);
+                    }
+                    self.emule.borrar = None;
+                    self.emule.mirado = None;
+                }
+                if soft_button(ui, msg_lang("Cancelar", "Cancel")).clicked() {
+                    self.emule.borrar = None;
+                }
+            });
+        });
+    }
+
+    fn emule_busqueda(&mut self, ui: &mut egui::Ui) {
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width().min(900.0));
             let mut ir = false;
@@ -161,7 +564,7 @@ impl App {
                 }
                 match &self.emule.fin {
                     Some(Ok((bien, total))) => {
-                        ui.label(RichText::new(i18n::emule_resumen(self.emule.cuantos(), *bien, *total)).size(12.0).color(MUTED()));
+                        ui.label(RichText::new(i18n::emule_resumen(self.emule.juntos.lista.len(), *bien, *total)).size(12.0).color(MUTED()));
                     }
                     Some(Err(e)) => {
                         ui.label(RichText::new(i18n::emule_error(e)).size(12.0).color(RED()));
@@ -207,13 +610,14 @@ impl App {
         let n = self.emule.marcados.len();
         ui.horizontal(|ui| {
             ui.add_enabled_ui(n > 0, |ui| {
-                if primary_button(ui, &i18n::emule_abrir(n)).clicked() {
-                    let v = self.emule.enlaces();
-                    self.emule_abrir(v);
+                if primary_button(ui, &i18n::emule_bajar(n)).clicked() {
+                    let v = self.emule.elegidos().map(Enlace::from).collect();
+                    self.emule.marcados.clear();
+                    self.emule_bajar(v);
                 }
                 if soft_button(ui, msg_lang("📋  Copiar enlaces", "📋  Copy links")).clicked() {
-                    let v = self.emule.enlaces().join("\n");
-                    ui.ctx().copy_text(v);
+                    let v: Vec<String> = self.emule.elegidos().map(Hallazgo::enlace).collect();
+                    ui.ctx().copy_text(v.join("\n"));
                     self.toast(msg_lang("Enlaces copiados.", "Links copied."));
                 }
                 if soft_button(ui, msg_lang("Desmarcar", "Unselect")).clicked() {
@@ -226,8 +630,8 @@ impl App {
     }
 
     fn emule_tabla(&mut self, ui: &mut egui::Ui) {
-        let mut abrir = None;
-        let Estado { juntos, marcados, .. } = &mut self.emule;
+        let mut bajar = None;
+        let Estado { juntos, marcados, vistas, .. } = &mut self.emule;
         TableBuilder::new(ui)
             .striped(true)
             .auto_shrink([false, false])
@@ -286,14 +690,16 @@ impl App {
                         ui.label(RichText::new(h.completas.to_string()).size(12.0).color(if h.completas > 0 { GREEN() } else { MUTED() }));
                     });
                     fila.col(|ui| {
-                        if ui.small_button("⬇").on_hover_text(msg_lang("Abrir en eMule o aMule", "Open in eMule or aMule")).clicked() {
-                            abrir = Some(h.enlace());
+                        if vistas.iter().any(|v| v.hash == h.hash) {
+                            ui.label("✅").on_hover_text(msg_lang("Está en Descargas", "It is in Downloads"));
+                        } else if ui.small_button("⬇").on_hover_text(msg_lang("Descargar", "Download")).clicked() {
+                            bajar = Some(Enlace::from(h));
                         }
                     });
                 });
             });
-        if let Some(e) = abrir {
-            self.emule_abrir(vec![e]);
+        if let Some(e) = bajar {
+            self.emule_bajar(vec![e]);
         }
     }
 }

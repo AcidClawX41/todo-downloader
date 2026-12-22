@@ -27,6 +27,7 @@ mod gallery;
 mod hf;
 mod hosters;
 mod i18n;
+mod limite;
 mod kemono;
 mod mega;
 mod motor_js;
@@ -1829,6 +1830,9 @@ struct Settings {
     torrent: torrents::Opciones,
     /// Lista de servidores de eMule. Vacía, la de `emule::LISTA`.
     emule_lista: String,
+    emule: emule::motor::Opciones,
+    /// Vacía, «eMule» dentro de la carpeta de descargas.
+    emule_dir: String,
     aviso_version: bool,
     /// Cuándo se preguntó por última vez y qué se contestó.
     version_mirada: u64,
@@ -1888,6 +1892,8 @@ impl Default for Settings {
             torrent_up_kbps: 0,
             torrent: Default::default(),
             emule_lista: String::new(),
+            emule: Default::default(),
+            emule_dir: String::new(),
             aviso_version: true,
             version_mirada: 0,
             version_vista: String::new(),
@@ -1902,6 +1908,13 @@ impl Settings {
     }
 
     /// Carpeta efectiva de torrents: la elegida, o <dest>/Torrents por defecto.
+    fn emule_folder(&self) -> PathBuf {
+        match self.emule_dir.trim() {
+            "" => PathBuf::from(&self.dest).join("eMule"),
+            d => PathBuf::from(d),
+        }
+    }
+
     fn torrent_folder(&self) -> PathBuf {
         if self.torrent_dir.trim().is_empty() {
             PathBuf::from(&self.dest).join("Torrents")
@@ -3354,6 +3367,7 @@ impl App {
         let tx = app.tx.clone();
         std::thread::spawn(move || tx.send(Ev::Nubes(nube::buscar())));
         app.recuperar_torrents();
+        app.recuperar_emule();
 
         app.mirar_novedades();
         // Enlace recibido por línea de comandos (clic en un magnet del navegador)
@@ -4287,6 +4301,10 @@ impl App {
         nombre_exacto: &str,
     ) {
         let trimmed = url.trim();
+        if let Some(e) = emule::Enlace::leer(trimmed) {
+            self.view = View::Emule;
+            return self.emule_bajar(vec![e]);
+        }
         // Canal seguro: forzar HTTPS en cualquier enlace http:// (TLS obligatorio)
         let upgraded;
         let url: &str = if let Some(rest) = trimmed.strip_prefix("http://") {
@@ -14234,6 +14252,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.cerrar_cola();
+        self.emule.cerrar();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -14241,6 +14260,7 @@ impl eframe::App for App {
         self.guardar_cola();
         self.seguir_cola();
         self.atender_torrents();
+        self.atender_emule();
         // Halos difuminados de fondo (solo en los temas que los usan)
         paint_bg_glow(ctx, self.settings.theme);
 
@@ -14464,7 +14484,7 @@ impl eframe::App for App {
                         if nav_item(ui, self.view == View::Torrents, "🌀", t(lang, "nav.torrents"), self.torrents.len()) {
                             self.view = View::Torrents;
                         }
-                        if nav_item(ui, self.view == View::Emule, "🐴", "eMule", self.emule.cuantos()) {
+                        if nav_item(ui, self.view == View::Emule, "🐴", "eMule", self.emule.bajando()) {
                             self.view = View::Emule;
                         }
                         if nav_item(ui, self.view == View::Done, "✅", t(lang, "nav.completed"), n_done) {

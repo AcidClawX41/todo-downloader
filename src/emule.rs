@@ -1,12 +1,14 @@
 //! Búsqueda en la red eD2k, la de eMule.
 //!
-//! Solo BUSCA: entra en unos cuantos servidores como un cliente más, pregunta,
-//! y devuelve enlaces `ed2k://` para abrirlos en eMule o aMule. Bajar de esa red
-//! pide un cliente entero (colas, créditos, intercambio de trozos), y esos dos
-//! ya son libres y sin publicidad.
+//! Aquí está lo de BUSCAR: entra en unos cuantos servidores como un cliente más,
+//! pregunta y junta lo que dicen. De bajar se encarga `motor`, y del disco,
+//! `archivo`.
 //!
 //! El protocolo no está documentado; las estructuras de aquí se han contrastado
 //! con el código de aMule. Todo número va en little-endian.
+
+pub mod archivo;
+pub mod motor;
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -74,8 +76,7 @@ pub struct Hallazgo {
 
 impl Hallazgo {
     pub fn enlace(&self) -> String {
-        let hash: String = self.hash.iter().map(|b| format!("{b:02X}")).collect();
-        format!("ed2k://|file|{}|{}|{hash}|/", codificar(&self.nombre), self.bytes)
+        enlace_de(&self.nombre, self.bytes, &self.hash)
     }
 
     /// Lo que se ejecuta con dos clics: en esta red es la forma habitual de
@@ -116,10 +117,80 @@ fn limpiar(s: &str) -> String {
 pub struct Salida {
     /// `socks5h://…` ya comprobado.
     pub proxy: Option<String>,
-    /// Solo por este adaptador. Vacío, por el que sea. Fuera de Linux no se
-    /// puede exigir: ahí basta con haber comprobado que está.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    /// Solo por este adaptador. Vacío, por el que sea.
     pub adaptador: String,
+}
+
+impl Salida {
+    /// Que la conexión solo pueda ir por el adaptador pedido. Con un puerto,
+    /// además se queda en él.
+    fn atar(&self, s: &tokio::net::TcpSocket, puerto: Option<u16>) -> Result<()> {
+        #[allow(unused_mut)]
+        let mut ip = Ipv4Addr::UNSPECIFIED;
+        if !self.adaptador.is_empty() {
+            #[cfg(target_os = "linux")]
+            s.bind_device(Some(self.adaptador.as_bytes()))?;
+            // En los demás se sale con su dirección, y el sistema no la usa
+            // por otro sitio. Si ya no está, falla, que es lo que se quiere.
+            #[cfg(not(target_os = "linux"))]
+            {
+                ip = crate::torrents::ipv4_de(&self.adaptador).context("VPN")?;
+            }
+        }
+        if puerto.is_some() || !ip.is_unspecified() {
+            #[cfg(unix)]
+            s.set_reuseaddr(true)?;
+            s.bind(SocketAddrV4::new(ip, puerto.unwrap_or(0)).into())?;
+        }
+        Ok(())
+    }
+}
+
+/// Para pasárselo a otros.
+pub fn enlace_de(nombre: &str, bytes: u64, hash: &[u8; 16]) -> String {
+    format!("ed2k://|file|{}|{bytes}|{}|/", codificar(nombre), archivo::en_hex(hash))
+}
+
+/// Un archivo de la red: el de un enlace, o el de una búsqueda.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Enlace {
+    pub hash: [u8; 16],
+    pub nombre: String,
+    pub bytes: u64,
+    pub fuentes: Vec<SocketAddrV4>,
+}
+
+impl Enlace {
+    /// `ed2k://|file|nombre|bytes|huella|…|/|sources,ip:puerto,…|/`
+    pub fn leer(s: &str) -> Option<Self> {
+        let s = crate::red::descodificar(s.trim());
+        let mut p = s.get(..8).filter(|i| i.eq_ignore_ascii_case("ed2k://|")).and(s.get(8..))?.split('|');
+        if !p.next()?.eq_ignore_ascii_case("file") {
+            return None;
+        }
+        let nombre = limpiar(p.next()?);
+        let bytes: u64 = p.next()?.parse().ok()?;
+        let h = p.next()?;
+        if h.len() != 32 || !h.is_ascii() || nombre.is_empty() || !(1..=motor::MAXIMO).contains(&bytes) {
+            return None;
+        }
+        let mut hash = [0; 16];
+        for (i, b) in hash.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        let fuentes = p
+            .filter_map(|x| x.strip_prefix("sources,"))
+            .flat_map(|x| x.split(','))
+            .filter_map(|x| x.parse().ok())
+            .collect();
+        Some(Self { hash, nombre, bytes, fuentes })
+    }
+}
+
+impl From<&Hallazgo> for Enlace {
+    fn from(h: &Hallazgo) -> Self {
+        Self { hash: h.hash, nombre: h.nombre.clone(), bytes: h.bytes, fuentes: Vec::new() }
+    }
 }
 
 // ---------------------------------------------------------------- lectura
@@ -292,10 +363,10 @@ fn paquete(orden: u8, datos: &[u8]) -> Vec<u8> {
 }
 
 /// La presentación. No lleva nada del usuario ni de su equipo.
-fn entrada(quien: &[u8; 16]) -> Vec<u8> {
+fn entrada(quien: &[u8; 16], puerto: u16) -> Vec<u8> {
     let mut b = quien.to_vec();
     b.extend([0; 4]);
-    b.extend(4662u16.to_le_bytes());
+    b.extend(puerto.to_le_bytes());
     b.extend(4u32.to_le_bytes());
     b.extend([0x02, 1, 0, 0x01]);
     con_largo(&mut b, "emule");
@@ -375,7 +446,7 @@ async fn preguntar(
     pregunta: &[u8],
     llega: &(dyn Fn(Vec<Hallazgo>) + Sync),
 ) -> Result<()> {
-    s.write_all(&entrada(&identidad())).await?;
+    s.write_all(&entrada(&identidad(), 4662)).await?;
     let mut paginas = 0;
     let mut dentro = false;
     loop {
@@ -421,10 +492,7 @@ async fn conectar(a: SocketAddrV4, salida: &Salida) -> Result<Box<dyn Canal>> {
         return Ok(Box::new(s));
     }
     let s = tokio::net::TcpSocket::new_v4()?;
-    #[cfg(target_os = "linux")]
-    if !salida.adaptador.is_empty() {
-        s.bind_device(Some(salida.adaptador.as_bytes()))?;
-    }
+    salida.atar(&s, None)?;
     Ok(Box::new(s.connect(a.into()).await?))
 }
 
