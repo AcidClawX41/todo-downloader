@@ -30,6 +30,7 @@ mod i18n;
 mod kemono;
 mod mega;
 mod motor_js;
+mod novedades;
 mod nube;
 #[cfg(test)]
 mod pruebas_reanudar;
@@ -790,6 +791,8 @@ enum Ev {
     TorrentVpn(String, bool),
     /// Lo que va contestando la búsqueda de eMule, y con quién se pudo hablar.
     Emule(u64, Vec<emule::Hallazgo>),
+    /// La última versión publicada de esta aplicación, y cuándo se miró.
+    Novedad(String, u64),
     EmuleFin(u64, Result<(usize, usize), String>),
     TorrentClientReady(Arc<torrents::Client>, Vec<Arc<librqbit::ManagedTorrent>>),
     /// Torrent añadido: id de la app, handle de librqbit, nombre provisional
@@ -1812,6 +1815,10 @@ struct Settings {
     torrent: torrents::Opciones,
     /// Lista de servidores de eMule. Vacía, la de `emule::LISTA`.
     emule_lista: String,
+    aviso_version: bool,
+    /// Cuándo se preguntó por última vez y qué se contestó.
+    version_mirada: u64,
+    version_vista: String,
 }
 
 impl Default for Settings {
@@ -1867,6 +1874,9 @@ impl Default for Settings {
             torrent_up_kbps: 0,
             torrent: Default::default(),
             emule_lista: String::new(),
+            aviso_version: true,
+            version_mirada: 0,
+            version_vista: String::new(),
         }
     }
 }
@@ -3322,6 +3332,7 @@ impl App {
         std::thread::spawn(move || tx.send(Ev::Nubes(nube::buscar())));
         app.recuperar_torrents();
 
+        app.mirar_novedades();
         // Enlace recibido por línea de comandos (clic en un magnet del navegador)
         if let Some(link) = cli_link {
             app.view = View::Torrents;
@@ -5197,6 +5208,7 @@ impl App {
                 }
                 Ev::TorrentVpn(..) => {}
                 Ev::Emule(vez, v) => self.emule.llega(vez, v),
+                Ev::Novedad(v, cuando) => self.novedad(v, cuando),
                 Ev::EmuleFin(vez, r) => self.emule.termina(vez, r),
                 Ev::TorrentClientReady(c, recordados) => {
                     self.torrent_ui.sin_vpn = false;
@@ -5793,9 +5805,38 @@ async fn download_task(
              account as the token, and set that token in Settings → Hugging Face.",
         ));
     }
-    let short: String = last_err.chars().take(60).collect();
+    let mut short: String = last_err.chars().take(60).collect();
+    if let Some((corto, largo)) = expired.then(|| por_que_no_esta(&last_err, &spec.url, &spec.page_url)).flatten() {
+        short = format!("{short} · {corto}");
+        last_err = format!("{last_err}\n\n{largo}");
+    }
     let _ = tx.send(Ev::ErrorDetail(spec.id, last_err));
     let _ = tx.send(Ev::Status(spec.id, Status::Error(short)));
+}
+
+/// Qué significa un 403, 404 o 410 y qué hacer: en breve para la fila, y entero
+/// para el detalle. `None` si no se puede decir nada seguro.
+fn por_que_no_esta(error: &str, url: &str, pagina: &str) -> Option<(&'static str, &'static str)> {
+    // Lo que añaden las redes a los enlaces que solo valen unas horas.
+    const FIRMAS: &[&str] =
+        &["expires=", "x-expires=", "expire=", "oe=", "token-time=", "x-amz-expires=", "exp=", "hdnts="];
+    let consulta = url.split_once('?').map_or("", |(_, q)| q).to_ascii_lowercase();
+    let firmado = consulta.split('&').any(|p| FIRMAS.iter().any(|f| p.starts_with(f)));
+    if firmado || (!pagina.is_empty() && pagina != url && error.contains("403")) {
+        return Some((
+            msg_lang("enlace caducado", "link expired"),
+            msg_lang(
+                "El enlace ha caducado: muchos sitios los dan para unas horas. Vuelve a analizar la página de donde salió y añádelo otra vez.",
+                "The link has expired: many sites hand them out for a few hours only. Analyse the page it came from again and add it once more.",
+            ),
+        ));
+    }
+    (error.contains("404") || error.contains("410")).then(|| {
+        (
+            msg_lang("ya no está", "no longer there"),
+            msg_lang("El archivo ya no está en el servidor.", "The file is no longer on the server."),
+        )
+    })
 }
 
 enum HttpOutcome {
@@ -11629,6 +11670,18 @@ async fn v2ph_get(
     let resp = req.send().await.map_err(|e| e.to_string())?;
     let estado = resp.status().as_u16();
     if !resp.status().is_success() {
+        // Esperar no quita una comprobación: hay que pasarla en el navegador.
+        if estado == 403 && v2ph::es_desafio_cloudflare(&resp.text().await.unwrap_or_default()) {
+            return Err(msg_lang(
+                "la página pide una comprobación de Cloudflare («¿eres humano?») que la \
+                 aplicación no puede ni debe pasar por ti. Ábrela en tu navegador y manda desde \
+                 allí las fotos con el script de la pestaña Capturar.",
+                "the page asks for a Cloudflare check (“are you human?”) that the application \
+                 cannot and should not pass for you. Open it in your browser and send the photos \
+                 from there with the script in the Capture tab.",
+            )
+            .to_string());
+        }
         // El 403 no es «no tienes permiso»: es el sitio cortándonos por
         // parecer un programa. Decirlo importa, porque la reacción correcta
         // es esperar, no cambiar de ajustes.
@@ -13105,17 +13158,22 @@ async fn galdl_version_de(programa: &str) -> Option<String> {
     (!v.is_empty() && version_numeros(&v).is_some()).then_some(v)
 }
 
-/// Última versión publicada de gallery-dl, de la API de GitHub.
+/// Última versión publicada de gallery-dl.
 ///
 /// De `mikf/gallery-dl` y no de `gdl-org/builds`, que es de donde se baja el
 /// binario: el número que importa es el de la versión del código, y es el que
 /// aparece en el registro de cambios cuando se busca un arreglo.
 async fn galdl_ultima_publicada(client: &reqwest::Client) -> Option<String> {
+    ultima_publicada(client, "mikf/gallery-dl").await
+}
+
+/// La última versión publicada de un proyecto, de la API de GitHub.
+async fn ultima_publicada(client: &reqwest::Client, proyecto: &str) -> Option<String> {
     // 1. La API. Anónima permite 60 peticiones por hora y por dirección, y
     //    detrás de una red compartida eso se agota.
     let api = async {
         let r = client
-            .get("https://api.github.com/repos/mikf/gallery-dl/releases/latest")
+            .get(format!("https://api.github.com/repos/{proyecto}/releases/latest"))
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
             .send()
             .await
@@ -13134,7 +13192,7 @@ async fn galdl_ultima_publicada(client: &reqwest::Client) -> Option<String> {
     //    responde 302 hacia `/releases/tag/v1.32.17`.
     let web = async {
         let r = cliente_sin_redireccion()
-            .get("https://github.com/mikf/gallery-dl/releases/latest")
+            .get(format!("https://github.com/{proyecto}/releases/latest"))
             .send()
             .await
             .ok()?;
@@ -14424,6 +14482,7 @@ impl eframe::App for App {
                         }
                         ui.add_space(6.0);
                         ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(11.0).color(MUTED()));
+                        self.novedad_ui(ui);
                         ui.label(RichText::new("By Eric V. Gramunt").size(11.5).color(MUTED()));
                     });
 
@@ -15159,6 +15218,11 @@ impl App {
                     self.explorar_ehentai(url);
                 } else if is_douyin_profile(&url) {
                     self.toast(t(lang, "profile.douyin_unsupported"));
+                } else if v2ph::es_del_sitio(&url) && !v2ph::is_v2ph(&url) {
+                    self.toast(msg_lang(
+                        "V2PH: pega la página de un álbum, una modelo, una agencia o una categoría; esta no tiene fotos que leer.",
+                        "V2PH: paste the page of an album, model, agency or category; this one has no photos to read.",
+                    ));
                 } else if v2ph::is_v2ph(&url) {
                     // V2PH no lo cubre ningún motor externo: gallery-dl no
                     // trae extractor y no hace falta, porque el sitio entrega
@@ -17361,6 +17425,12 @@ impl App {
 
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width().min(640.0));
+            self.ajuste_novedades(ui);
+        });
+        ui.add_space(12.0);
+
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width().min(640.0));
             ui.label(RichText::new(t(lang, "set.linkgrabber")).size(11.0).color(MUTED()).strong());
             ui.add_space(4.0);
             let clip = ui.checkbox(
@@ -17921,6 +17991,19 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn un_enlace_caducado_se_distingue_de_uno_borrado() {
+        let que = |url: &str, pagina: &str, e: &str| {
+            por_que_no_esta(e, url, pagina).map(|r| r.0.contains("caducado") || r.0.contains("expired"))
+        };
+        assert_eq!(que("https://c.net/a.jpg?_nc=1&oe=66AA", "", "HTTP 403"), Some(true));
+        assert_eq!(que("https://c.net/a.jpg", "https://sitio.net/post/1", "HTTP 403"), Some(true));
+        assert_eq!(que("https://c.net/a.jpg", "https://sitio.net/post/1", "HTTP 404"), Some(false));
+        assert_eq!(que("https://c.net/a.zip", "", "HTTP 410"), Some(false));
+        // Un 403 de un enlace pegado a mano puede ser cualquier cosa.
+        assert_eq!(que("https://c.net/a.zip?name=1", "", "HTTP 403"), None);
+    }
 
     #[test]
     fn host_of_extrae_el_dominio() {

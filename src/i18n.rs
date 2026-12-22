@@ -1167,6 +1167,13 @@ pub fn torrent_conexion(puerto: &str, bloqueados: usize) -> String {
     s
 }
 
+pub fn version_nueva(v: &str) -> String {
+    match lang() {
+        Lang::Es => format!("⬆ Nueva versión {v}"),
+        Lang::En => format!("⬆ New version {v}"),
+    }
+}
+
 /// Resumen de una búsqueda de eMule.
 pub fn emule_resumen(n: usize, bien: usize, total: usize) -> String {
     let r = cuantos(n, ["resultado", "resultados"], ["result", "results"]);
