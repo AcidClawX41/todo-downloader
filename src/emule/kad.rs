@@ -179,8 +179,9 @@ fn archivo(hash: Num, e: &Etiquetas) -> Option<Hallazgo> {
         _ => None,
     })?;
     let bytes = numero(e, 0x02)?;
-    // Hay quien dice tener millones para salir el primero.
-    let fuentes = numero(e, 0x15).filter(|n| *n <= 65_500).unwrap_or(0) as u32;
+    // Hay quien dice tener millones para salir el primero. Y quien lo publica
+    // cuenta a los demás, no a sí mismo: uno hay siempre.
+    let fuentes = numero(e, 0x15).filter(|n| *n <= 65_500).unwrap_or(0).max(1) as u32;
     (bytes > 0 && !nombre.is_empty()).then_some(Hallazgo { hash, nombre, bytes, fuentes, completas: 0, sin_saber: fuentes })
 }
 
@@ -460,6 +461,16 @@ mod tests {
         assert_eq!(f(1, 4662), Some("81.1.2.3:4662".parse().unwrap()));
         assert_eq!(f(4, 4662), f(1, 4662));
         assert_eq!((f(3, 4662), f(5, 4662), f(6, 4662), f(1, 70_000)), (None, None, None, None));
+    }
+
+    #[test]
+    fn de_lo_que_se_encuentra_hay_al_menos_quien_lo_publica() {
+        let a = |n| {
+            let e = vec![(Nombre::Num(1), Valor::Texto("a.iso".into())), (Nombre::Num(2), Valor::Num(9)), (Nombre::Num(0x15), Valor::Num(n))];
+            archivo([1; 16], &e).map(|h| (h.fuentes, h.reparto()))
+        };
+        assert_eq!((a(0), a(7), a(9_000_000)), (Some((1, None)), Some((7, None)), Some((1, None))));
+        assert_eq!(archivo([1; 16], &vec![(Nombre::Num(1), Valor::Texto("a.iso".into()))]), None);
     }
 
     #[test]
