@@ -1741,9 +1741,62 @@ pub fn galdl_version(lang: Lang, actual: &str, ultima: Option<&str>, desfasado: 
     }
 }
 
+/// Por qué Instagram no ha dado publicaciones, según la ficha del perfil.
+pub fn instagram_porque(lang: Lang, ficha: Option<&crate::gallery::FichaInstagram>) -> String {
+    let es = lang == Lang::Es;
+    let Some(f) = ficha else {
+        return if es {
+            "Instagram ha aceptado la consulta y no ha dado ninguna publicación, y tampoco ha querido enseñar la ficha del perfil. Ábrelo en el navegador con la misma cuenta: si ahí tampoco se ve, no es cosa de la aplicación; si se ve, espera un rato y vuelve a analizar."
+        } else {
+            "Instagram accepted the query and gave no posts, and would not show the profile details either. Open it in your browser with the same account: if you cannot see it there, it is not the application; if you can, wait a while and analyze again."
+        }
+        .to_string();
+    };
+    if f.privado && f.lo_sigues != Some(true) {
+        return if es {
+            "Este perfil es PRIVADO, y la cuenta de tus cookies no lo sigue. Instagram solo enseña sus publicaciones a quien ha aceptado."
+        } else {
+            "This profile is PRIVATE and the account in your cookies does not follow it. Instagram only shows its posts to people it has accepted."
+        }
+        .to_string();
+    }
+    match f.publicaciones {
+        Some(0) => if es {
+            "Instagram dice que este perfil tiene 0 publicaciones: no hay nada que descargar."
+        } else {
+            "Instagram says this profile has 0 posts: there is nothing to download."
+        }
+        .to_string(),
+        n => {
+            let cuantas = match (n, es) {
+                (Some(n), true) => format!("Instagram dice que este perfil tiene {n} publicaciones, pero ahora no ha dado ninguna."),
+                (Some(n), false) => format!("Instagram says this profile has {n} posts, but it gave none this time."),
+                (None, true) => "Instagram enseña la ficha de este perfil, pero no ha dado ninguna publicación.".to_string(),
+                (None, false) => "Instagram shows this profile's details, but gave no posts.".to_string(),
+            };
+            let resto = if es {
+                "Tus cookies funcionan: la consulta ha sido aceptada. Ábrelo en el navegador con la misma cuenta. Si ahí tampoco se ven, el perfil está restringido para ti (edad, país o bloqueo). Si se ven, puede ser un freno pasajero por muchas consultas seguidas: espera un rato y vuelve a analizar."
+            } else {
+                "Your cookies work: the query was accepted. Open it in your browser with the same account. If you cannot see the posts there either, the profile is restricted for you (age, country or a block). If you can, it may be a passing limit after many queries: wait a while and analyze again."
+            };
+            format!("{cuantas} {resto}")
+        }
+    }
+}
+
 /// Instagram devolvió una lista vacía sin error.
 pub fn instagram_vacio(lang: Lang, actual: Option<&str>, ultima: Option<&str>, desfasado: bool) -> String {
     let es = lang == Lang::Es;
+    // De la 1.32.17 en adelante, un rechazo de Instagram sale como ERROR. Vacío
+    // y sin error es que aceptó la consulta: ni versión ni sesión.
+    if actual.is_some_and(|a| !crate::version_anterior(a, "1.32.17")) {
+        return if es {
+            "Instagram ha aceptado la consulta y no ha dado ninguna publicación de este perfil. No es la versión de gallery-dl ni parecen ser las cookies."
+        } else {
+            "Instagram accepted the query and gave no posts from this profile. It is not the gallery-dl version, and it does not look like the cookies."
+        }
+        .to_string();
+    }
     let causa = if es {
         "gallery-dl no devolvió nada y terminó sin error. Con Instagram eso suele ser VERSIÓN, no sesión: hasta la 1.32.17 (17 de octubre de 2026), gallery-dl salía así —lista vacía, código 0, sin mensaje— cuando Instagram rechazaba su consulta, y esa misma versión actualizó las consultas de perfil y de publicaciones."
     } else {

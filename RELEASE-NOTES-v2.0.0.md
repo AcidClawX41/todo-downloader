@@ -131,6 +131,9 @@ Korean file names no longer show as empty boxes.
 The booru gallery now fills the window, with larger thumbnails that show each
 picture whole instead of squashed into a square.
 
+When Instagram accepts the query but gives no posts, the application now asks it
+why, and says whether the profile is private, empty or not being shown to you.
+
 ## Notices
 
 - **A new version**: the app asks GitHub at most once a day and only tells you; it

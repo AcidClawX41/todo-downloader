@@ -11116,6 +11116,46 @@ async fn browse_gallery(
     browse_gallery_hop(program, url, page, per_page, cookies, tx, 0, epoch, cancelar).await
 }
 
+/// `instagram.com/usuario/posts/` → `instagram.com/usuario/info/`. Solo para
+/// perfiles: un post suelto o una historia no tienen ficha.
+fn url_ficha_instagram(url: &str) -> Option<String> {
+    let ruta = url.split(['?', '#']).next()?.split_once("instagram.com/")?.1;
+    let mut p = ruta.split('/').filter(|s| !s.is_empty());
+    let usuario = p.next()?;
+    if ["p", "tv", "reel", "reels", "stories", "explore", "share", "accounts"].contains(&usuario) {
+        return None;
+    }
+    match p.next() {
+        None | Some("posts" | "reels" | "photos") => Some(format!("https://www.instagram.com/{usuario}/info/")),
+        _ => None,
+    }
+}
+
+/// La ficha de un perfil de Instagram, con la misma sesión y el mismo ritmo.
+async fn preguntar_ficha_instagram(
+    program: &str,
+    url: &str,
+    cookies: &[String],
+    cancelar: &Arc<AtomicBool>,
+) -> Option<gallery::FichaInstagram> {
+    let mut args = gallery::list_args_flujo(url);
+    let sep = args.iter().position(|a| a == "--").unwrap_or(0);
+    let mut antes = cookies.to_vec();
+    antes.extend(["--sleep-request".to_string(), galdl_pacing(url).to_string()]);
+    args.splice(sep..sep, antes);
+    let mut cmd = tokio::process::Command::new(program);
+    utf8_env(&mut cmd);
+    cmd.args(&args);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut lineas = Vec::new();
+    let plazo = Duration::from_secs(90);
+    let _ = run_lineas_timeout(cmd, plazo, plazo, Some(cancelar.clone()), |l| lineas.push(l.to_string()), |_| {}).await;
+    gallery::ficha_instagram(&lineas)
+}
+
 /// Tope de redirecciones de extractor. Instagram necesita una
 /// (`/usuario/` → `/usuario/posts/`); más de tres es una cadena rota.
 const MAX_GALLERY_HOPS: u32 = 3;
@@ -11538,6 +11578,22 @@ async fn browse_gallery_hop(
             }
         }
         Accion::Fallo(m) => {
+            // Instagram vacío y sin fallar: se le pregunta por la ficha del
+            // perfil, que dice si es privado o cuántas publicaciones tiene.
+            // Suponerlo mandaba a actualizar motores y a renovar cookies que
+            // estaban bien.
+            if estado.success()
+                && host_of(&url.to_ascii_lowercase()).is_some_and(|h| host_matches(&h, "instagram.com"))
+            {
+                if let Some(info) = url_ficha_instagram(&url) {
+                    let _ = tx.send(Ev::GalleryNotice(msg_lang("Preguntando a Instagram por qué…", "Asking Instagram why…").to_string(), epoch));
+                    let ficha = preguntar_ficha_instagram(&program, &info, &cookies_next, &cancelar).await;
+                    if cancelar.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let _ = tx.send(Ev::GalleryNotice(i18n::instagram_porque(i18n::lang(), ficha.as_ref()), epoch));
+                }
+            }
             let _ = tx.send(Ev::GalleryError(m, epoch));
             let _ = tx.send(Ev::GalleryDone(epoch));
         }
@@ -15511,6 +15567,7 @@ impl App {
             });
         }
 
+        let mut aviso_dicho = false;
         if !self.gallery_loading && self.gallery_items.is_empty() && !self.gallery_url.is_empty() {
             ui.add_space(12.0);
             card_frame().show(ui, |ui| {
@@ -15559,8 +15616,12 @@ impl App {
                         self.galdl_desfasado(),
                     );
                     ui.label(RichText::new(texto).size(12.0).color(AMBER()));
+                } else if es_ig && !self.gallery_aviso.is_empty() {
+                    // Lo que ha contestado el propio Instagram.
+                    ui.label(RichText::new(&self.gallery_aviso).size(12.5).color(AMBER()));
+                    aviso_dicho = true;
                 } else if es_ig {
-                    // Instagram vacío con código 0 es, casi siempre, versión.
+                    // Instagram vacío con código 0 era, casi siempre, versión.
                     // Se pide la última aquí, que es cuando hace falta saberla.
                     if self.galdl_cmd.is_some() {
                         self.pedir_ultima_galdl();
@@ -15651,7 +15712,7 @@ impl App {
 
         // Un aviso NO es un error: la lista está bien y hay algo que mirar.
         // Se pinta pegado a la rejilla, que es donde se toma la decisión.
-        if !self.gallery_aviso.is_empty() {
+        if !self.gallery_aviso.is_empty() && !aviso_dicho {
             ui.add_space(12.0);
             card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width().min(880.0));
@@ -19442,6 +19503,30 @@ mod tests {
     /// La comparación de versiones decide si se le dice a alguien «actualiza»
     /// cuando Instagram falla. Un falso positivo manda a hacer algo inútil; un
     /// falso negativo esconde la causa más probable.
+    #[test]
+    fn la_ficha_de_instagram_solo_se_pide_de_perfiles() {
+        let f = |u: &str| url_ficha_instagram(u);
+        let info = Some("https://www.instagram.com/fulano/info/".to_string());
+        assert_eq!(f("https://www.instagram.com/fulano/posts/"), info);
+        assert_eq!(f("https://www.instagram.com/fulano/?hl=es"), info);
+        for u in ["https://www.instagram.com/p/AbC/", "https://www.instagram.com/fulano/tagged/", "https://www.instagram.com/stories/x/1/", "https://www.instagram.com/"] {
+            assert_eq!(f(u), None, "{u}");
+        }
+    }
+
+    #[test]
+    fn instagram_vacio_no_culpa_a_la_version_ni_a_las_cookies() {
+        // El caso real: gallery-dl 1.32.22-dev, un perfil carga y otro da `[]`.
+        let nuevo = i18n::instagram_vacio(Lang::Es, Some("1.32.22-dev:2026.11.23"), Some("1.32.23"), true);
+        assert!(nuevo.contains("aceptado") && !nuevo.contains("Actualizar"), "{nuevo}");
+        assert!(i18n::instagram_vacio(Lang::Es, Some("1.32.10"), Some("1.32.23"), true).contains("Actualizar"));
+        let f = |p, privado, s| i18n::instagram_porque(Lang::Es, Some(&gallery::FichaInstagram { publicaciones: p, privado, lo_sigues: s }));
+        assert!(f(Some(312), false, Some(false)).contains("312 publicaciones"));
+        assert!(f(Some(5), true, Some(false)).contains("PRIVADO"));
+        assert!(f(Some(0), false, None).contains("0 publicaciones"));
+        assert!(!f(None, false, None).contains(" 0 "));
+    }
+
     #[test]
     fn las_versiones_de_gallery_dl_se_comparan_bien() {
         assert_eq!(version_numeros("1.32.17"), Some((1, 32, 17)));
