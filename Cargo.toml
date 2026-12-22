@@ -28,11 +28,12 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 # Native BitTorrent client (magnet + .torrent): DHT, uTP, trackers, UPnP. Pure Rust, Apache-2.0.
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
-# Los cuatro ya venían con librqbit: aquí solo se nombran para usarlos.
+# Los cinco ya venían con otros: aquí solo se nombran para usarlos.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 network-interface = "2"
 tokio-socks = "0.5"
 flate2 = "1"
+ring = "0.17"
 # Pure-Rust AES-128: the only primitive the MEGA engine needs. CTR mode, the
 # attribute CBC and the chunked CBC-MAC are all built on top of the block
 # cipher in src/mega/crypto.rs, to avoid pulling in crates used only in part.

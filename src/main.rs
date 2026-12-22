@@ -30,6 +30,7 @@ mod i18n;
 mod kemono;
 mod mega;
 mod motor_js;
+mod motores;
 mod novedades;
 mod nube;
 #[cfg(test)]
@@ -250,7 +251,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "todo-downloader-evg",
+        ID_AJUSTES,
         options,
         Box::new(move |cc| Ok(Box::new(App::new(cc, cli_link)))),
     )
@@ -1607,6 +1608,9 @@ enum RowAction {
     OpenDir,
     Remove,
 }
+
+/// Con este nombre guarda eframe los ajustes. No se cambia: se perderían.
+const ID_AJUSTES: &str = "todo-downloader-evg";
 
 #[derive(Clone, Copy, PartialEq)]
 enum View {
@@ -3149,6 +3153,14 @@ impl App {
         let (tx, rx) = unbounded_channel::<Ev>();
 
         settings.proxy_on &= red::normalizar(&settings.proxy_url).is_ok();
+        // Los ajustes llevan claves (Hugging Face, boorus, sesión de V2PH, proxy)
+        // y se escriben legibles para cualquiera del equipo. En Windows la
+        // carpeta ya es solo del usuario.
+        #[cfg(unix)]
+        if let Some(d) = eframe::storage_dir(ID_AJUSTES) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+        }
         red::poner(if settings.proxy_on { red::normalizar(&settings.proxy_url).ok() } else { None });
         let client = construir_cliente(settings.forzar_ipv4);
         red::guardar_general(&client);
@@ -13254,44 +13266,6 @@ async fn verify_tool(path: &PathBuf) -> bool {
     matches!(cmd.output().await, Ok(o) if o.status.success())
 }
 
-/// Descarga genérica de un binario de GitHub Releases con progreso
-async fn download_binary(
-    client: &reqwest::Client,
-    url: &str,
-    dest: &PathBuf,
-    mut on_progress: impl FnMut(f32),
-) -> anyhow::Result<()> {
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let mut resp = client.get(url).send().await?;
-    if !resp.status().is_success() {
-        anyhow::bail!("HTTP {}", resp.status().as_u16());
-    }
-    let total = resp.content_length().unwrap_or(0);
-    let tmp = PathBuf::from(format!("{}.part", dest.display()));
-    let mut file = tokio::fs::File::create(&tmp).await?;
-    let mut done: u64 = 0;
-    while let Some(chunk) = resp.chunk().await? {
-        file.write_all(&chunk).await?;
-        done += chunk.len() as u64;
-        if total > 0 {
-            on_progress(done as f32 / total as f32);
-        }
-    }
-    file.flush().await?;
-    drop(file);
-    tokio::fs::rename(&tmp, dest).await?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(dest)?.permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(dest, perm)?;
-    }
-    Ok(())
-}
-
 // ---------------- ffmpeg integrado ----------------
 
 fn ffmpeg_bundled_path() -> PathBuf {
@@ -13401,7 +13375,7 @@ async fn install_deno(client: reqwest::Client, tx: UnboundedSender<Ev>) {
         let bin = ytdlp_dir();
         let zip = bin.join("deno.zip");
         let tx2 = tx.clone();
-        download_binary(&client, &url, &zip, move |p| {
+        motores::bajar(&client, &url, &zip, move |p| {
             let _ = tx2.send(Ev::JsProgress(p * 0.95));
         })
         .await?;
@@ -13576,7 +13550,7 @@ async fn install_ffmpeg(client: reqwest::Client, tx: UnboundedSender<Ev>) {
     let zip_path = dir.join("ffmpeg_tmp.zip");
 
     let tx2 = tx.clone();
-    if let Err(e) = download_binary(&client, ffmpeg_release_url(), &zip_path, move |p| {
+    if let Err(e) = motores::bajar(&client, ffmpeg_release_url(), &zip_path, move |p| {
         // El zip es grande: el 90% del progreso es la descarga
         let _ = tx2.send(Ev::FfmpegProgress(p * 0.9));
     })
@@ -13666,7 +13640,7 @@ async fn install_gallerydl(client: reqwest::Client, tx: UnboundedSender<Ev>) {
     let mut result = Err(anyhow::anyhow!("sin URLs candidatas"));
     for url in galdl_release_urls() {
         let tx2 = tx.clone();
-        result = download_binary(&client, url, &dest, move |p| {
+        result = motores::instalar(&client, url, &dest, move |p| {
             let _ = tx2.send(Ev::GalDlProgress(p));
         })
         .await;
@@ -13674,22 +13648,10 @@ async fn install_gallerydl(client: reqwest::Client, tx: UnboundedSender<Ev>) {
             break;
         }
     }
-    match result
-    {
-        Ok(()) => {
-            if verify_tool(&dest).await {
-                let _ = tx.send(Ev::GalDl(Some(dest.to_string_lossy().into_owned())));
-            } else {
-                let _ = tokio::fs::remove_file(&dest).await;
-                let _ = tx.send(Ev::GalDlError(
-                    msg_lang("el binario descargado no superó la verificación y fue eliminado", "the downloaded binary failed verification and was removed").into(),
-                ));
-            }
-        }
-        Err(e) => {
-            let _ = tx.send(Ev::GalDlError(e.to_string()));
-        }
-    }
+    let _ = tx.send(match result {
+        Ok(_) => Ev::GalDl(Some(dest.to_string_lossy().into_owned())),
+        Err(e) => Ev::GalDlError(e.to_string()),
+    });
 }
 
 /// Detecta yt-dlp: primero la copia integrada, luego el PATH del sistema
@@ -13708,54 +13670,15 @@ fn spawn_ytdlp_check(tx: UnboundedSender<Ev>) {
 /// Descarga el binario oficial de yt-dlp desde GitHub Releases (integración nativa)
 async fn install_ytdlp(client: reqwest::Client, tx: UnboundedSender<Ev>) {
     let dest = ytdlp_bundled_path();
-    let result: anyhow::Result<()> = async {
-        if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let mut resp = client.get(ytdlp_release_url()).send().await?;
-        if !resp.status().is_success() {
-            anyhow::bail!("HTTP {}", resp.status().as_u16());
-        }
-        let total = resp.content_length().unwrap_or(0);
-        let tmp = PathBuf::from(format!("{}.part", dest.display()));
-        let mut file = tokio::fs::File::create(&tmp).await?;
-        let mut done: u64 = 0;
-        while let Some(chunk) = resp.chunk().await? {
-            file.write_all(&chunk).await?;
-            done += chunk.len() as u64;
-            if total > 0 {
-                let _ = tx.send(Ev::YtDlpProgress(done as f32 / total as f32));
-            }
-        }
-        file.flush().await?;
-        drop(file);
-        tokio::fs::rename(&tmp, &dest).await?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perm = std::fs::metadata(&dest)?.permissions();
-            perm.set_mode(0o755);
-            std::fs::set_permissions(&dest, perm)?;
-        }
-        Ok(())
-    }
+    let tx2 = tx.clone();
+    let r = motores::instalar(&client, ytdlp_release_url(), &dest, move |p| {
+        let _ = tx2.send(Ev::YtDlpProgress(p));
+    })
     .await;
-
-    match result {
-        Ok(()) => {
-            if verify_tool(&dest).await {
-                let _ = tx.send(Ev::YtDlp(Some(dest.to_string_lossy().into_owned())));
-            } else {
-                let _ = tokio::fs::remove_file(&dest).await;
-                let _ = tx.send(Ev::YtDlpError(
-                    msg_lang("el binario descargado no superó la verificación y fue eliminado", "the downloaded binary failed verification and was removed").into(),
-                ));
-            }
-        }
-        Err(e) => {
-            let _ = tx.send(Ev::YtDlpError(e.to_string()));
-        }
-    }
+    let _ = tx.send(match r {
+        Ok(_) => Ev::YtDlp(Some(dest.to_string_lossy().into_owned())),
+        Err(e) => Ev::YtDlpError(e.to_string()),
+    });
 }
 
 // ============================= Tema =============================

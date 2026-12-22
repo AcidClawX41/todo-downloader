@@ -116,7 +116,9 @@ fn limpiar(s: &str) -> String {
 pub struct Salida {
     /// `socks5h://…` ya comprobado.
     pub proxy: Option<String>,
-    /// Solo por este adaptador. Vacío, por el que sea.
+    /// Solo por este adaptador. Vacío, por el que sea. Fuera de Linux no se
+    /// puede exigir: ahí basta con haber comprobado que está.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub adaptador: String,
 }
 
