@@ -308,6 +308,17 @@ pub async fn esperar_vpn(adaptador: &str, que_este: bool) {
     }
 }
 
+/// Lo que ven los demás y los trackers. Es el programa, nunca quién lo usa.
+const PROGRAMA: &str = concat!("Todo Downloader ", env!("CARGO_PKG_VERSION"));
+
+/// El mismo nombre en corto, como lo llevan los clientes BitTorrent delante de
+/// su número al azar: «-TD2000-». `TD` no era de ninguno en las listas públicas.
+fn identidad() -> librqbit::dht::Id20 {
+    let n = |v: &str| v.parse().unwrap_or(0);
+    let v = (n(env!("CARGO_PKG_VERSION_MAJOR")), n(env!("CARGO_PKG_VERSION_MINOR")), n(env!("CARGO_PKG_VERSION_PATCH")), 0);
+    librqbit::generate_azereus_style(*b"TD", v)
+}
+
 fn opciones_de_sesion(o: &Opciones, limits: Limits, proxy: Option<String>, solo_v4: bool) -> SessionOptions {
     let comodin: IpAddr = if solo_v4 { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
     let con_proxy = proxy.is_some();
@@ -331,6 +342,8 @@ fn opciones_de_sesion(o: &Opciones, limits: Limits, proxy: Option<String>, solo_
         blocklist_url: (!o.bloqueo.trim().is_empty()).then(|| url_de_lista(o.bloqueo.trim())),
         ratelimits: limits.to_config(),
         ipv4_only: solo_v4,
+        peer_id: Some(identidad()),
+        client_name_and_version: Some(PROGRAMA.into()),
         ..Default::default()
     }
 }
@@ -669,7 +682,7 @@ mod tests {
         let de = |a: SocketAddr| v.iter().find(|p| p.direccion.ends_with(&format!(":{}", a.port()))).unwrap();
         assert_eq!(de(local(&semilla)).tiene, 1.0);
         assert!((0.3..0.5).contains(&de(local(&medio)).tiene), "{}", de(local(&medio)).tiene);
-        assert!(!v[0].via.is_empty() && !v[0].programa.is_empty());
+        assert!(!v[0].via.is_empty() && v.iter().all(|p| p.programa == PROGRAMA), "{} {}", v[0].programa, v[1].programa);
         let s = h.snapshot();
         assert_eq!((s.semillas, s.clientes), (1, 1));
 
@@ -715,6 +728,27 @@ mod tests {
 
     /// Con proxy, NADA sale por su cuenta: ni a los trackers UDP, que es por
     /// donde se escapan muchos clientes.
+    /// Los trackers saben qué programa es por el nombre y por el número.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn el_tracker_ve_el_nombre_del_programa() {
+        use tokio::io::AsyncReadExt;
+        let dir = carpeta("nombre");
+        std::fs::write(dir.join("x.bin"), vec![3u8; 100_000]).unwrap();
+        let web = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let t = torrent_de(&dir.join("x.bin"), vec![format!("http://{}/announce", web.local_addr().unwrap())]).await;
+        let c = cliente(&dir, Limits::default(), cerrado(), None).await;
+        c.add(c.mirar(&t).await.unwrap(), texto(&dir)).await.unwrap();
+        let (mut s, _) = tokio::time::timeout(Duration::from_secs(10), web.accept()).await.expect("no pregunta").unwrap();
+        let mut b = vec![0u8; 4096];
+        let n = s.read(&mut b).await.unwrap();
+        let p = String::from_utf8_lossy(&b[..n]).into_owned();
+        let corto = String::from_utf8(identidad().0[..8].to_vec()).unwrap();
+        assert!(p.replace("%2D", "-").contains(&format!("peer_id={corto}")) && corto.starts_with("-TD"), "{p}");
+        assert!(p.contains(&format!("user-agent: {PROGRAMA}\r\n")), "{p}");
+        c.parar().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn con_proxy_todo_va_por_el_proxy() {
         let dir = carpeta("proxy");
