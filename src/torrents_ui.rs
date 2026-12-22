@@ -15,6 +15,7 @@ pub struct Estado {
     /// El que tiene los detalles abiertos (su hash) y en qué apartado.
     abierto: Option<(String, Detalle)>,
     pares: Pares,
+    banderas: paises::Banderas,
     /// Se ha pedido borrar también los archivos y falta confirmarlo.
     borrar: Option<u64>,
     velocidad: std::collections::HashMap<u64, (u64, Instant, f64)>,
@@ -590,7 +591,7 @@ impl App {
                 match abierto {
                     Some(Detalle::Pares) => {
                         self.torrent_ui.pares.mirar(h);
-                        tabla_pares(ui, &self.torrent_ui.pares.lista);
+                        tabla_pares(ui, &self.torrent_ui.pares.lista, &mut self.torrent_ui.banderas);
                     }
                     Some(Detalle::Archivos) => {
                         let mut v = h.archivos();
@@ -743,12 +744,52 @@ pub fn chip(ui: &mut egui::Ui, text: String, color: Color32) {
         });
 }
 
-fn tabla_pares(ui: &mut egui::Ui, pares: &[(Par, f64, f64)]) {
+/// El país de cada conectado. `None` si es de la red de casa o no se sabe.
+fn pais_de(p: &Par) -> Option<paises::Pais> {
+    let a: std::net::SocketAddr = p.direccion.parse().ok()?;
+    paises::de(a.ip())
+}
+
+/// Cuánta gente hay de cada país y cuánto va y viene, con los que más mueven
+/// delante.
+fn por_paises(ui: &mut egui::Ui, pares: &[(Par, f64, f64)], banderas: &mut paises::Banderas) {
+    let mut v: Vec<(paises::Pais, usize, f64, f64)> = Vec::new();
+    for (p, baja, sube) in pares {
+        let Some(pais) = pais_de(p) else { continue };
+        match v.iter_mut().find(|x| x.0 == pais) {
+            Some(x) => *x = (pais, x.1 + 1, x.2 + baja, x.3 + sube),
+            None => v.push((pais, 1, *baja, *sube)),
+        }
+    }
+    if v.is_empty() {
+        return;
+    }
+    v.sort_by(|a, b| (b.2 + b.3).total_cmp(&(a.2 + a.3)).then(b.1.cmp(&a.1)).then(a.0.nombre().cmp(b.0.nombre())));
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        for (pais, n, baja, sube) in v {
+            banderas.pintar(ui, pais);
+            let mut t = format!("{} {n}", pais.nombre());
+            if baja > 0.0 {
+                t += &format!("  ↓ {}/s", fmt_size(baja));
+            }
+            if sube > 0.0 {
+                t += &format!("  ↑ {}/s", fmt_size(sube));
+            }
+            ui.label(RichText::new(t).size(11.5).color(TEXT()));
+            ui.add_space(10.0);
+        }
+    });
+    ui.add_space(6.0);
+}
+
+fn tabla_pares(ui: &mut egui::Ui, pares: &[(Par, f64, f64)], banderas: &mut paises::Banderas) {
     ui.add_space(4.0);
     if pares.is_empty() {
         ui.label(RichText::new(msg_lang("Nadie conectado todavía.", "Nobody connected yet.")).size(12.0).color(MUTED()));
         return;
     }
+    por_paises(ui, pares, banderas);
     let semillas: Vec<_> = pares.iter().filter(|(p, _, _)| p.tiene >= 1.0).collect();
     let clientes: Vec<_> = pares.iter().filter(|(p, _, _)| p.tiene < 1.0).collect();
     egui::ScrollArea::vertical().id_source("pares").max_height(320.0).show(ui, |ui| {
@@ -760,10 +801,11 @@ fn tabla_pares(ui: &mut egui::Ui, pares: &[(Par, f64, f64)]) {
                 continue;
             }
             ui.label(RichText::new(&titulo).size(11.5).strong().color(color));
-            egui::Grid::new(("pares", color)).num_columns(6).spacing([18.0, 4.0]).striped(true).show(ui, |ui| {
+            egui::Grid::new(("pares", color)).num_columns(7).spacing([18.0, 4.0]).striped(true).show(ui, |ui| {
                 let cab = |ui: &mut egui::Ui, s: &str| {
                     ui.label(RichText::new(s).size(10.5).color(MUTED()));
                 };
+                cab(ui, msg_lang("PAÍS", "COUNTRY"));
                 cab(ui, msg_lang("DIRECCIÓN", "ADDRESS"));
                 cab(ui, msg_lang("PROGRAMA", "PROGRAM"));
                 cab(ui, msg_lang("TIENE", "HAS"));
@@ -774,6 +816,15 @@ fn tabla_pares(ui: &mut egui::Ui, pares: &[(Par, f64, f64)]) {
                 for (p, baja, sube) in lista {
                     let v = |b: f64| if b > 0.0 { format!("{}/s", fmt_size(b)) } else { "—".into() };
                     let t = |s: String| RichText::new(s).size(12.0);
+                    ui.horizontal(|ui| match pais_de(p) {
+                        Some(pais) => {
+                            banderas.pintar(ui, pais);
+                            ui.label(t(pais.nombre().into()));
+                        }
+                        None => {
+                            ui.label(t("—".into()).color(MUTED()));
+                        }
+                    });
                     ui.label(t(p.direccion.clone()));
                     ui.label(t(if p.programa.is_empty() { "?".into() } else { p.programa.chars().take(28).collect() }));
                     ui.label(t(format!("{:.0}%", (p.tiene * 100.0).floor())));
@@ -785,6 +836,14 @@ fn tabla_pares(ui: &mut egui::Ui, pares: &[(Par, f64, f64)]) {
             });
             ui.add_space(6.0);
         }
+        ui.label(
+            RichText::new(msg_lang(
+                "El país se mira aquí, sin preguntar a nadie; con una VPN sale el de la VPN. Datos: NRO (nro.net), CC BY 4.0.",
+                "The country is looked up here, without asking anyone; behind a VPN it is the VPN's. Data: NRO (nro.net), CC BY 4.0.",
+            ))
+            .size(10.5)
+            .color(MUTED()),
+        );
     });
 }
 
