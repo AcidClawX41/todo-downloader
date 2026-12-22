@@ -23,6 +23,34 @@ A Windows installer is published alongside it for anyone who prefers one.
 
 ## See it in action
 
+**Search and download from the eMule network**, with nothing else installed: each
+result with its seeders and leechers, and each download with who sends it and
+from which country.
+
+![Search the eMule network, with seeders and leechers, and tick the files to download](docs/media/demo-emule-search.gif)
+
+![Two eMule downloads with the country, program and speed of who sends them](docs/media/demo-emule-download.gif)
+
+**Quality, or only the sound.** Paste a video, choose the maximum resolution or
+MP3, M4A or Opus, and the folder.
+
+![Paste a video link and choose its quality or only the sound](docs/media/demo-quality.gif)
+
+**A queue that survives anything.** *This one first*, a speed limit for all of it,
+and then the app is killed in the middle: on opening it again, everything carries
+on where it was (by itself if you switch that on in *Settings → Downloads*, as
+here; otherwise it waits paused).
+
+![Reorder the queue, kill the app mid-download and see it resume](docs/media/demo-queue.gif)
+
+**The Night theme**, with its own icon.
+
+![Switch to the Night theme and back; the icon changes with it](docs/media/demo-night.gif)
+
+<sub>Recorded with the real application on a local test network: the files,
+servers and speeds are test ones, addresses are blurred, and the eMule download
+runs at double speed.</sub>
+
 **A Threads profile, analysed without signing in.** Every photo at its original
 resolution, carousels marked `1/4…4/4`, pick what you want and it lands in a
 folder named after the account.
