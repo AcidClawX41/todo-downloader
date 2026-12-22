@@ -244,15 +244,17 @@ impl App {
         ui.add_space(14.0);
         self.torrent_alta(ui);
         ui.add_space(12.0);
-        egui::CollapsingHeader::new(RichText::new(t(lang, "torrent.options")).size(12.5).color(MUTED()))
-            .id_source("torrent_opts")
-            .show(ui, |ui| self.torrent_carpeta(ui));
-        egui::CollapsingHeader::new(RichText::new(msg_lang("🔒  Privacidad y conexión", "🔒  Privacy & connection")).size(12.5).color(MUTED()))
-            .id_source("torrent_priv")
-            .show(ui, |ui| self.torrent_privacidad(ui));
+        self.plegable(ui, "torrent_opts", t(lang, "torrent.options"), Self::torrent_carpeta);
+        if self.hay_fondo() {
+            ui.add_space(8.0);
+        }
+        self.plegable(ui, "torrent_priv", msg_lang("🔒  Privacidad y conexión", "🔒  Privacy & connection"), Self::torrent_privacidad);
         ui.add_space(10.0);
         if self.torrent_ui.sin_vpn {
-            ui.label(RichText::new(i18n::vpn_esperando(&self.settings.torrent.adaptador)).color(AMBER()));
+            let v = i18n::vpn_esperando(&self.settings.torrent.adaptador);
+            self.aviso_suelto(ui, |_, ui| {
+                ui.label(RichText::new(v).color(AMBER()));
+            });
             ui.add_space(8.0);
         }
 

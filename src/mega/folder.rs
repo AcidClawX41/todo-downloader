@@ -31,9 +31,6 @@ pub struct MegaFolderEntry {
     pub parent: Option<String>,
     /// Nombre saneado del propio nodo
     pub name: String,
-    /// Ruta relativa completa dentro de la carpeta, ya saneada componente a
-    /// componente. Nunca sale del directorio raíz.
-    pub relative_path: PathBuf,
     pub size: u64,
     pub is_folder: bool,
     /// Clave del nodo. Para archivos son 32 bytes: los que necesita `FileKey`.
@@ -117,7 +114,7 @@ pub async fn list_cached(
 
 /// Lista el contenido de una carpeta pública.
 ///
-/// Devuelve los nodos con su ruta relativa ya construida y saneada.
+/// Devuelve los nodos con su nombre ya saneado; el primero es la raíz.
 pub async fn list(
     client: &reqwest::Client,
     link: &MegaFolderLink,
@@ -152,7 +149,6 @@ pub async fn list(
     }
 
     let mut out: Vec<MegaFolderEntry> = Vec::new();
-    let mut root_handle: Option<String> = None;
 
     for (idx, n) in nodes.iter().enumerate() {
         let Some(handle) = n.get("h").and_then(|v| v.as_str()) else { continue };
@@ -162,9 +158,6 @@ pub async fn list(
             continue;
         }
         let is_root = idx == 0;
-        if is_root {
-            root_handle = Some(handle.to_string());
-        }
 
         let node_key: Vec<u8> = if is_root {
             folder_key.to_vec()
@@ -197,14 +190,12 @@ pub async fn list(
             handle: handle.to_string(),
             parent: n.get("p").and_then(|v| v.as_str()).map(|s| s.to_string()),
             name: safe,
-            relative_path: PathBuf::new(),
             size: n.get("s").and_then(|v| v.as_u64()).unwrap_or(0),
             is_folder: t != 0,
             key: node_key,
         });
     }
 
-    build_paths(&mut out, root_handle.as_deref());
     Ok(out)
 }
 
@@ -227,43 +218,45 @@ fn decrypt_node_key(
     None
 }
 
-/// Reconstruye la ruta relativa de cada nodo siguiendo la cadena de padres.
+/// Los archivos que hay dentro de la carpeta `desde` (o en toda la compartida),
+/// cada uno con la carpeta en la que va: la enlazada, con su nombre, y dentro
+/// las suyas.
 ///
-/// La profundidad está acotada: una respuesta con un ciclo de padres colgaría
-/// el bucle si no lo estuviera.
-fn build_paths(entries: &mut [MegaFolderEntry], root: Option<&str>) {
+/// MEGA admite dos cosas con el mismo nombre en el mismo sitio, y un disco no:
+/// la segunda va a «carpeta (2)» en vez de pisar a la primera.
+pub fn repartir<'a>(entries: &'a [MegaFolderEntry], desde: Option<&str>) -> Vec<(PathBuf, &'a MegaFolderEntry)> {
+    // Una respuesta con un ciclo de padres colgaría el bucle sin este tope.
     const MAX_DEPTH: usize = 32;
-
-    let by_handle: HashMap<String, (Option<String>, String)> = entries
-        .iter()
-        .map(|e| (e.handle.clone(), (e.parent.clone(), e.name.clone())))
-        .collect();
-
-    for e in entries.iter_mut() {
-        let mut parts: Vec<String> = Vec::new();
-        let mut cur = e.parent.clone();
-        let mut depth = 0;
-        while let Some(h) = cur {
-            if Some(h.as_str()) == root || depth >= MAX_DEPTH {
-                break;
+    // El primero es la raíz.
+    let Some(raiz) = desde.or_else(|| entries.first().map(|e| e.handle.as_str())) else { return Vec::new() };
+    let de: HashMap<&str, &MegaFolderEntry> = entries.iter().map(|e| (e.handle.as_str(), e)).collect();
+    let mut usadas = std::collections::HashSet::new();
+    let mut v = Vec::new();
+    for e in entries.iter().filter(|e| !e.is_folder && e.size > 0) {
+        let mut partes = Vec::new();
+        let mut cur = e.parent.as_deref();
+        let dentro = loop {
+            let Some(p) = cur.and_then(|h| de.get(h)).filter(|_| partes.len() < MAX_DEPTH) else { break false };
+            partes.push(p.name.as_str());
+            if p.handle == raiz {
+                break true;
             }
-            match by_handle.get(&h) {
-                Some((p, name)) => {
-                    parts.push(name.clone());
-                    cur = p.clone();
-                }
-                None => break,
-            }
-            depth += 1;
+            cur = p.parent.as_deref();
+        };
+        // De toda la compartida no se deja nada fuera, aunque venga descolgado.
+        if !dentro && desde.is_some() {
+            continue;
         }
-        parts.reverse();
-        let mut path = PathBuf::new();
-        for p in parts {
-            path.push(p);
-        }
-        path.push(&e.name);
-        e.relative_path = path;
+        let ultima = if partes.is_empty() { "MEGA".to_string() } else { partes.remove(0).to_string() };
+        let encima: PathBuf = partes.iter().rev().collect();
+        let carpeta = (1..)
+            .map(|n| encima.join(if n == 1 { ultima.clone() } else { format!("{ultima} ({n})") }))
+            // Sin mayúsculas: para Windows y macOS son el mismo.
+            .find(|c| usadas.insert(c.join(&e.name).to_string_lossy().to_lowercase()))
+            .unwrap_or_default();
+        v.push((carpeta, e));
     }
+    v
 }
 
 #[cfg(test)]
@@ -298,33 +291,43 @@ mod tests {
             handle: h.into(),
             parent: p.map(|s| s.into()),
             name: name.into(),
-            relative_path: PathBuf::new(),
-            size: 0,
+            size: 1,
             is_folder: folder,
             key: vec![0u8; 32],
         }
     }
 
+    fn sale(v: &[MegaFolderEntry], desde: Option<&str>) -> Vec<String> {
+        repartir(v, desde).iter().map(|(c, e)| c.join(&e.name).to_string_lossy().replace('\\', "/")).collect()
+    }
+
     #[test]
-    fn reconstruye_rutas_anidadas() {
-        let mut v = vec![
-            entry("ROOT", None, "raiz", true),
-            entry("SUB", Some("ROOT"), "sub", true),
-            entry("FILE", Some("SUB"), "a.mp4", false),
+    fn cada_archivo_va_a_su_carpeta_y_ninguno_pisa_a_otro() {
+        let v = [
+            entry("ROOT", Some("FUERA"), "raiz", true),
+            entry("NOV", Some("ROOT"), "Noviembre", true),
+            entry("ANA", Some("NOV"), "Ana", true),
+            entry("EVA", Some("NOV"), "Eva", true),
+            entry("1", Some("ANA"), "001.jpg", false),
+            entry("2", Some("EVA"), "001.jpg", false),
+            entry("3", Some("EVA"), "001.JPG", false),
+            entry("4", Some("ROOT"), "leeme.txt", false),
         ];
-        build_paths(&mut v, Some("ROOT"));
-        assert_eq!(v[2].relative_path, PathBuf::from("sub").join("a.mp4"));
-        assert_eq!(v[1].relative_path, PathBuf::from("sub"));
+        assert_eq!(
+            sale(&v, None),
+            ["raiz/Noviembre/Ana/001.jpg", "raiz/Noviembre/Eva/001.jpg", "raiz/Noviembre/Eva (2)/001.JPG", "raiz/leeme.txt"]
+        );
+        // El enlace a una de dentro: solo lo suyo.
+        assert_eq!(sale(&v, Some("ANA")), ["Ana/001.jpg"]);
+        assert_eq!(sale(&v, Some("NOV")).len(), 3);
+        assert!(sale(&v, Some("OTRA")).is_empty());
     }
 
     #[test]
     fn un_ciclo_de_padres_no_cuelga() {
         // Respuesta hostil: A es padre de B y B de A
-        let mut v = vec![
-            entry("A", Some("B"), "a", true),
-            entry("B", Some("A"), "b", true),
-        ];
-        build_paths(&mut v, None);
-        assert!(v[0].relative_path.components().count() <= 33);
+        let v = [entry("A", Some("B"), "a", true), entry("B", Some("A"), "b", true), entry("F", Some("A"), "f", false)];
+        assert!(sale(&v, Some("C")).is_empty());
+        assert_eq!(sale(&v, None).len(), 1);
     }
 }

@@ -265,9 +265,7 @@ impl App {
                 self.emule_conexion(ui);
             });
             ui.add_space(4.0);
-            egui::CollapsingHeader::new(RichText::new(msg_lang("Carpeta, límites y puerto", "Folder, limits & port")).size(12.5).color(MUTED()))
-                .id_source("emule_opts")
-                .show(ui, |ui| self.emule_opciones(ui));
+            self.plegable(ui, "emule_opts", msg_lang("Carpeta, límites y puerto", "Folder, limits & port"), Self::emule_opciones);
             ui.add_space(8.0);
             if self.emule.vistas.is_empty() {
                 ui.add_space(40.0);
