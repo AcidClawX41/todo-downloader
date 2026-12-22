@@ -100,9 +100,9 @@ jobs:
 
           # No Apple Silicon build: GitHub often has no free arm64 Mac, cancels
           # the job after 15 minutes, and `release` below needs every build, so
-          # one missing Mac left the release without any binary. It cannot be
-          # cross-built from the Intel runner either: librqbit pulls in OpenSSL,
-          # and Homebrew's is for the runner's own architecture only.
+          # one missing Mac left the release without any binary. Building it
+          # on the Intel runner (`--target aarch64-apple-darwin`) may be the way
+          # back: nothing needs OpenSSL any more. Not tried yet.
           # macos-13 was retired in December 2025; macos-15-intel is the
           # current Intel label. GitHub drops x86_64 macOS after macOS 15 is
           # retired (Fall 2027), so this job has a known end of life.
@@ -133,18 +133,10 @@ jobs:
             libwayland-dev libgl1-mesa-dev libegl1-mesa-dev \
             libssl-dev pkg-config
 
-      # macOS: point openssl-sys at the Homebrew OpenSSL that librqbit needs.
-      # `brew --prefix` prints a path whether or not the formula is installed,
-      # so the install has to be explicit: otherwise openssl-sys is handed a
-      # directory that does not exist and the build fails at link time.
-      - name: OpenSSL (macOS only)
-        if: runner.os == 'macOS'
-        run: |
-          brew install openssl@3 || brew upgrade openssl@3 || true
-          PREFIX="$(brew --prefix openssl@3)"
-          test -d "$PREFIX/lib" || { echo "OpenSSL not found at $PREFIX"; exit 1; }
-          echo "OPENSSL_DIR=$PREFIX" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig" >> "$GITHUB_ENV"
+      # macOS needs nothing installed: TLS there is the system's Security
+      # framework, and no dependency pulls in OpenSSL for Apple targets. This
+      # used to `brew install openssl@3`, which on Intel, where Homebrew no
+      # longer ships it built, meant compiling it for 10-13 minutes per run.
 
       - uses: Swatinem/rust-cache@v2
         with:
