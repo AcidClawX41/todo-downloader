@@ -610,6 +610,7 @@ src/
 ├── torrents.rs   BitTorrent engine facade over librqbit (magnet + .torrent)
 ├── i18n.rs       EN/ES translations — adding languages is trivial
 ├── receiver.rs   Local HTTP receiver (Click'n'Load), 127.0.0.1 only
+├── cola.rs       The queue on disk (SQLite): survives closing, a crash or a kill
 ├── threads.rs    Threads posts and whole profiles, read natively: the page, then its own query page by page
 ├── ehentai.rs    E-Hentai galleries: what its API and pages say (ehentai_red.rs does the network side)
 ├── ytdlp_plugins.rs  yt-dlp plugin written and loaded for Bilibili's new page paths

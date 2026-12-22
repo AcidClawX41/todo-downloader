@@ -17,6 +17,7 @@
 mod artistas;
 mod booru;
 mod buscar_x;
+mod cola;
 mod cookies;
 mod ehentai;
 mod ehentai_red;
@@ -26,6 +27,8 @@ mod hosters;
 mod i18n;
 mod kemono;
 mod mega;
+#[cfg(test)]
+mod pruebas_reanudar;
 mod receiver;
 mod scripts;
 mod threads;
@@ -585,6 +588,100 @@ struct Row {
     /// Pista de audio aparte (vídeo de Threads a máxima calidad): se baja
     /// después del vídeo y ffmpeg la junta. Ver `anadir_audio`.
     audio_url: String,
+    /// Carpeta en la que se empezó a bajar; `None` = aún no se ha iniciado y
+    /// manda la de Ajustes. Sin esto, cambiar la carpeta con una descarga a
+    /// medias la empezaba de cero en la nueva y abandonaba el `.part`.
+    dir: Option<PathBuf>,
+}
+
+impl Row {
+    /// Lo que se guarda en disco, o `None` si no hay nada que recordar: lo
+    /// terminado. `era_activa` = se está cerrando la app con ella en marcha.
+    fn a_fila(&self, era_activa: bool) -> Option<cola::Fila> {
+        let (estado, error) = match &self.status {
+            Status::Done => return None,
+            Status::Error(e) => (cola::Estado::Fallida, e.clone()),
+            Status::Queued => (cola::Estado::EnCola, String::new()),
+            Status::Paused if !era_activa => (cola::Estado::Pausada, String::new()),
+            _ => (cola::Estado::EnMarcha, String::new()),
+        };
+        Some(cola::Fila {
+            id: self.id,
+            nombre: self.filename.clone(),
+            url: self.url.clone(),
+            pagina: self.page_url.clone(),
+            autor: self.author.clone(),
+            motor: self.engine.clave().into(),
+            bytes: self.size,
+            bajado: self.downloaded,
+            estado,
+            error,
+            error_completo: self.error_full.clone(),
+            portada: self.thumb_url.clone(),
+            cookie: self.dl_cookie.clone(),
+            num_en_post: self.num_en_post,
+            audio: self.audio_url.clone(),
+            carpeta: self.dir.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
+        })
+    }
+
+    /// La fila guardada, de vuelta. Lo que estaba en marcha vuelve en PAUSA:
+    /// abrir la aplicación no es pedirle que descargue.
+    fn de_fila(f: cola::Fila) -> Option<Self> {
+        let engine = Engine::de_clave(&f.motor)?;
+        let dir = (!f.carpeta.is_empty()).then(|| PathBuf::from(&f.carpeta));
+        // Se cerró justo entre acabar de bajar y apuntarlo: ya está hecha.
+        // Solo con un archivo suelto de tamaño conocido; los demás motores
+        // comprueban ellos mismos lo que ya tienen.
+        let completa = f.estado == cola::Estado::EnMarcha
+            && engine == Engine::Http
+            && f.bytes > 0
+            && f.audio.is_empty()
+            && dir.as_ref().is_some_and(|d| {
+                let ruta = d.join(&f.nombre);
+                std::fs::metadata(&ruta).is_ok_and(|m| m.is_file() && m.len() == f.bytes)
+                    && !PathBuf::from(format!("{}.part", ruta.display())).exists()
+            });
+        Some(Row {
+            id: f.id,
+            filename: f.nombre,
+            url: f.url,
+            page_url: f.pagina,
+            author: f.autor,
+            engine,
+            size: f.bytes,
+            downloaded: if completa { f.bytes } else { f.bajado },
+            speed: 0.0,
+            status: match f.estado {
+                _ if completa => Status::Done,
+                cola::Estado::EnCola => Status::Queued,
+                cola::Estado::EnMarcha | cola::Estado::Pausada => Status::Paused,
+                cola::Estado::Fallida => Status::Error(f.error),
+            },
+            gal_files: 0,
+            gal_current: String::new(),
+            error_full: f.error_completo,
+            cancel: Arc::new(AtomicBool::new(false)),
+            thumb_url: f.portada,
+            dl_cookie: f.cookie,
+            num_en_post: f.num_en_post,
+            audio_url: f.audio,
+            dir,
+        })
+    }
+}
+
+/// ¿El fallo es de la CARPETA (disco lleno, unidad que no está, sin permiso) y
+/// no de la descarga? Entonces reintentar tiene que ir a la carpeta que haya
+/// ahora en Ajustes, que es lo que se cambia para arreglarlo.
+fn fallo_de_carpeta(error: &str) -> bool {
+    // Códigos del sistema tal y como los escribe Rust: «(os error 28)». No
+    // cambian con el idioma, y los de red son otros.
+    #[cfg(windows)]
+    const CODIGOS: &[u32] = &[2, 3, 5, 19, 21, 39, 112]; // no existe, sin permiso, protegido, sin unidad, lleno
+    #[cfg(not(windows))]
+    const CODIGOS: &[u32] = &[2, 13, 20, 28, 30, 122]; // no existe, sin permiso, no es carpeta, lleno, solo lectura, cuota
+    CODIGOS.iter().any(|c| error.contains(&format!("(os error {c})")))
 }
 
 /// Un archivo resuelto por un hoster, para expandir la fila origen en varias
@@ -720,6 +817,26 @@ enum Engine {
     FileHost,  // hoster con API abierta resuelto en Rust (Pixeldrain, GoFile, MediaFire)
     Cyberdrop, // motor opcional para hosters difíciles (Bunkr, Cyberdrop…): necesita Python
     Mega,      // enlaces públicos de MEGA: descifrado nativo en Rust (src/mega)
+}
+
+impl Engine {
+    /// Nombre con el que se guarda en la cola. NO se cambian: las bases ya
+    /// escritas los llevan.
+    fn clave(self) -> &'static str {
+        match self {
+            Engine::Http => "http",
+            Engine::YtDlp => "yt-dlp",
+            Engine::GalleryDl => "gallery-dl",
+            Engine::FileHost => "filehost",
+            Engine::Cyberdrop => "cyberdrop",
+            Engine::Mega => "mega",
+        }
+    }
+
+    fn de_clave(clave: &str) -> Option<Self> {
+        use Engine::*;
+        [Http, YtDlp, GalleryDl, FileHost, Cyberdrop, Mega].into_iter().find(|e| e.clave() == clave)
+    }
 }
 
 /// Entrada detectada al analizar un perfil
@@ -1503,6 +1620,9 @@ struct Settings {
     per_author: bool,
     clipboard_watch: bool,
     auto_start_clipboard: bool,
+    /// Al abrir, seguir con lo que estaba bajando al cerrar. Apagado: vuelve en
+    /// pausa.
+    continuar_al_abrir: bool,
     grab_any_url: bool,
     use_browser_cookies: bool,
     cookies_browser: String,
@@ -1653,6 +1773,7 @@ impl Default for Settings {
             per_author: true,
             clipboard_watch: true,
             auto_start_clipboard: false,
+            continuar_al_abrir: false,
             grab_any_url: false,
             use_browser_cookies: false,
             cookies_browser: "firefox".into(),
@@ -1924,8 +2045,7 @@ async fn run_kemono_archivo(client: &reqwest::Client, spec: DlSpec, tx: &Unbound
             // Lo que el original dejara a medias no sirve para nada ahora y
             // ocupa sitio con un nombre que parece válido.
             let parte = PathBuf::from(format!("{}.part", ruta_original.display()));
-            let _ = tokio::fs::remove_file(ruta_estado(&parte)).await;
-            let _ = tokio::fs::remove_file(&parte).await;
+            descartar_part(&parte).await;
 
             let _ = tx.send(Ev::Renamed(spec.id, nombre_prev.clone()));
             let _ = tx.send(Ev::Status(spec.id, Status::Downloading));
@@ -2645,6 +2765,20 @@ fn fmt_eta(secs: f64) -> String {
 
 struct App {
     rows: Vec<Row>,
+    /// La cola en disco. `None` = no se ha podido abrir; `cola_aviso` dice por qué.
+    cola: Option<cola::Cola>,
+    /// Aviso fijo sobre la tabla de Descargas. Vacío = todo bien.
+    cola_aviso: String,
+    /// Cuándo toca mirar otra vez si hay algo que guardar.
+    cola_siguiente: Instant,
+    /// Cuántas filas había y cuál era la última al guardar: si cambia, se
+    /// guarda ya, sin esperar.
+    cola_forma: (usize, u64),
+    /// Filas que siguen solas al abrir. Ver `seguir_cola`.
+    cola_por_seguir: std::collections::HashSet<u64>,
+    /// Motores cuya comprobación inicial ya ha contestado, un bit cada uno.
+    motores_vistos: u8,
+    arranque: Instant,
     next_id: u64,
     settings: Settings,
     rt: tokio::runtime::Runtime,
@@ -3018,6 +3152,13 @@ impl App {
 
         let mut app = Self {
             rows: Vec::new(),
+            cola: None,
+            cola_aviso: String::new(),
+            cola_siguiente: Instant::now(),
+            cola_forma: (0, 0),
+            cola_por_seguir: std::collections::HashSet::new(),
+            motores_vistos: 0,
+            arranque: Instant::now(),
             next_id: 0,
             sem: Arc::new(Semaphore::new(settings.concurrency)),
             sem_permits: settings.concurrency,
@@ -3147,6 +3288,7 @@ impl App {
             booru_thumbs: std::collections::HashMap::new(),
             booru_pending: std::collections::HashSet::new(),
         };
+        app.abrir_cola();
 
         // Enlace recibido por línea de comandos (clic en un magnet del navegador)
         if let Some(link) = cli_link {
@@ -4226,12 +4368,18 @@ impl App {
         // Identificador del post: el que envía el capturador, el de la URL,
         // o un hash corto y estable de la propia URL (nunca un contador, que
         // producía nombres opacos tipo «100001.mp4»).
+        // Compiladas una vez: con quinientos enlaces de golpe, hacerlo por cada
+        // uno dejaba la ventana parada más de un segundo.
+        static RE_POST: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+        static RE_BV: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+        let re_post = RE_POST.get_or_init(|| Regex::new(r"/(?:video|note|photo)/(\d+)").unwrap());
+        let re_bv = RE_BV.get_or_init(|| Regex::new(r"/(BV[0-9A-Za-z]{8,12})").unwrap());
         let vid = if !vid_id.is_empty() {
             vid_id.to_string()
-        } else if let Some(m) = Regex::new(r"/(?:video|note|photo)/(\d+)").unwrap().captures(url) {
+        } else if let Some(m) = re_post.captures(url) {
             m[1].to_string()
         // Bilibili usa IDs alfanuméricos (BV1xx…): sin esto caía al hash opaco
-        } else if let Some(m) = Regex::new(r"/(BV[0-9A-Za-z]{8,12})").unwrap().captures(url) {
+        } else if let Some(m) = re_bv.captures(url) {
             m[1].to_string()
         } else {
             short_hash(url)
@@ -4353,7 +4501,132 @@ impl App {
             dl_cookie: cookie.to_string(),
             num_en_post: 0,
             audio_url: String::new(),
+            dir: None,
         });
+    }
+
+    /// Recupera la cola de la sesión anterior.
+    fn abrir_cola(&mut self) {
+        let lang = self.settings.lang;
+        let (filas, apartada) = match cola::abrir(&dir_datos().join("cola.db")) {
+            cola::Apertura::Lista { cola, filas, apartada } => {
+                self.cola = Some(cola);
+                (filas, apartada)
+            }
+            cola::Apertura::Ocupada => {
+                self.cola_aviso = t(lang, "cola.ocupada").into();
+                return;
+            }
+            cola::Apertura::MasNueva => {
+                self.cola_aviso = t(lang, "cola.mas_nueva").into();
+                return;
+            }
+            cola::Apertura::Fallo(e) => {
+                self.cola_aviso = i18n::cola_sin_guardar(lang, &e);
+                return;
+            }
+        };
+        if let Some(ruta) = apartada {
+            self.cola_aviso = i18n::cola_danada(lang, &ruta.display().to_string());
+        }
+        let en_marcha: std::collections::HashSet<u64> =
+            filas.iter().filter(|f| f.estado == cola::Estado::EnMarcha).map(|f| f.id).collect();
+        self.next_id = filas.iter().map(|f| f.id).max().unwrap_or(0);
+        self.rows = filas.into_iter().filter_map(Row::de_fila).collect();
+        if self.rows.is_empty() {
+            return;
+        }
+        self.toast(i18n::cola_recuperada(lang, self.rows.len()));
+        if self.settings.continuar_al_abrir {
+            self.cola_por_seguir = en_marcha;
+        }
+    }
+
+    /// Sigue con lo que estaba bajando al cerrar, si el usuario lo ha pedido.
+    ///
+    /// No en el mismo arranque: aún se está comprobando dónde están yt-dlp,
+    /// gallery-dl y ffmpeg, y sus filas acabarían en «no instalado». Se espera
+    /// a los tres, con un tope por si alguno no contesta.
+    fn seguir_cola(&mut self) {
+        const TODOS: u8 = 0b111;
+        if self.cola_por_seguir.is_empty()
+            || (self.motores_vistos != TODOS && self.arranque.elapsed() < Duration::from_secs(20))
+        {
+            return;
+        }
+        let ids = std::mem::take(&mut self.cola_por_seguir);
+        for i in 0..self.rows.len() {
+            if self.rows[i].status == Status::Paused && ids.contains(&self.rows[i].id) {
+                self.start_row(i);
+            }
+        }
+    }
+
+    /// Guarda en disco lo que haya cambiado en la cola: enseguida si hay filas
+    /// de más o de menos, y si no, una vez por segundo.
+    fn guardar_cola(&mut self) {
+        let forma = (self.rows.len(), self.next_id);
+        if self.cola.is_none() || (forma == self.cola_forma && Instant::now() < self.cola_siguiente) {
+            return;
+        }
+        self.cola_forma = forma;
+        self.cola_siguiente = Instant::now() + Duration::from_secs(1);
+        let Some(cola) = &mut self.cola else { return };
+        if let Some(e) = cola.fallo() {
+            // Disco lleno, casi siempre. Se vuelve a intentar, con calma.
+            self.cola_siguiente = Instant::now() + Duration::from_secs(30);
+            self.cola_aviso = i18n::cola_sin_guardar(self.settings.lang, &e);
+        }
+        cola.guardar(self.rows.iter().filter_map(|r| r.a_fila(false)));
+    }
+
+    /// Cierre ordenado: apunta la cola y PARA lo que esté bajando.
+    ///
+    /// Lo segundo importa tanto como lo primero. yt-dlp y gallery-dl son
+    /// programas aparte, y al cerrar la ventana seguían bajando solos; al
+    /// reabrir y continuar, habría dos escribiendo el mismo archivo.
+    fn cerrar_cola(&mut self) {
+        let activas: std::collections::HashSet<u64> =
+            self.rows.iter().filter(|r| r.status.is_active()).map(|r| r.id).collect();
+        if let Some(c) = &mut self.cola {
+            c.guardar(self.rows.iter().filter_map(|r| r.a_fila(true)));
+        }
+        self.pause_all();
+        // Los motores miran la orden cada 150 ms. El tope es para no dejar la
+        // ventana colgada si uno está esperando a un servidor que no contesta.
+        let tope = Instant::now() + Duration::from_secs(2);
+        while self.rows.iter().any(|r| r.status.is_active()) && Instant::now() < tope {
+            while let Ok(ev) = self.rx.try_recv() {
+                match ev {
+                    Ev::Status(id, st) => {
+                        if let Some(i) = self.idx(id) {
+                            self.rows[i].status = st;
+                        }
+                    }
+                    Ev::Progress(id, hecho, _) => {
+                        if let Some(i) = self.idx(id) {
+                            self.rows[i].downloaded = hecho;
+                        }
+                    }
+                    Ev::Size(id, total) => {
+                        if let Some(i) = self.idx(id) {
+                            self.rows[i].size = total;
+                        }
+                    }
+                    Ev::Renamed(id, nombre) => {
+                        if let Some(i) = self.idx(id) {
+                            self.rows[i].filename = nombre;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if let Some(mut c) = self.cola.take() {
+            c.guardar(self.rows.iter().filter_map(|r| r.a_fila(activas.contains(&r.id))));
+            c.cerrar();
+        }
     }
 
     fn add_plain_urls(&mut self, text: &str) -> usize {
@@ -4437,7 +4710,12 @@ impl App {
     fn nombre_en_cola(&self, carpeta: &std::path::Path, nombre: &str) -> bool {
         self.rows
             .iter()
-            .any(|r| r.filename.eq_ignore_ascii_case(nombre) && self.dest_dir(&r.author) == carpeta)
+            .any(|r| r.filename.eq_ignore_ascii_case(nombre) && self.dir_de(r) == carpeta)
+    }
+
+    /// Carpeta de una fila: donde se empezó, o la que toque ahora.
+    fn dir_de(&self, r: &Row) -> PathBuf {
+        r.dir.clone().unwrap_or_else(|| self.dest_dir(&r.author))
     }
 
     fn dest_dir(&self, author: &str) -> PathBuf {
@@ -4453,7 +4731,7 @@ impl App {
             return;
         }
         self.refresh_semaphore();
-        let dir = self.dest_dir(&self.rows[i].author);
+        let dir = self.dir_de(&self.rows[i]);
         // OJO: aquí había un std::fs::create_dir_all, es decir E/S SÍNCRONA en
         // el hilo de la interfaz. Con una fila suelta no se nota; al expandir
         // una carpeta de MEGA se llama 100+ veces seguidas y, con un antivirus
@@ -4464,6 +4742,7 @@ impl App {
         row.cancel = Arc::new(AtomicBool::new(false));
         row.status = Status::Waiting;
         row.speed = 0.0;
+        row.dir = Some(dir.clone());
 
         let spec = DlSpec {
             id: row.id,
@@ -4564,6 +4843,11 @@ impl App {
                 Ev::Status(id, st) => {
                     if let Some(i) = self.idx(id) {
                         self.rows[i].status = st;
+                        if let Status::Error(e) = &self.rows[i].status {
+                            if fallo_de_carpeta(e) || fallo_de_carpeta(&self.rows[i].error_full) {
+                                self.rows[i].dir = None;
+                            }
+                        }
                         if self.rows[i].status == Status::Done {
                             self.rows[i].speed = 0.0;
                             if self.rows[i].size > 0 {
@@ -4661,6 +4945,7 @@ impl App {
                     }
                 }
                 Ev::YtDlp(cmd) => {
+                    self.motores_vistos |= 0b001;
                     if let Ok(mut m) = MOTORES.lock() {
                         m.1 = cmd.clone();
                     }
@@ -4678,6 +4963,7 @@ impl App {
                     self.toast(msg);
                 }
                 Ev::GalDl(cmd) => {
+                    self.motores_vistos |= 0b010;
                     // Cuántos días tiene el binario integrado. Se mide aquí,
                     // una vez, y no en cada fotograma de Ajustes.
                     self.galdl_edad_dias = cmd
@@ -4712,6 +4998,7 @@ impl App {
                     self.toast(msg);
                 }
                 Ev::Ffmpeg(cmd) => {
+                    self.motores_vistos |= 0b100;
                     self.ffmpeg_cmd = cmd;
                     self.ffmpeg_installing = false;
                 }
@@ -8796,7 +9083,7 @@ impl Cabeceras {
 /// Qué se aprende del sondeo de un byte.
 enum Sondeo {
     /// Admite rangos de verdad y se sabe el tamaño: se puede trocear.
-    Trozos { url_final: String, total: u64 },
+    Trozos { url_final: String, total: u64, origen: Origen },
     /// Responde, pero sin rangos verificados o sin tamaño: una sola conexión.
     Simple,
     /// 403/404/410: el enlace ya no vale y hay que probar otra variante.
@@ -8849,15 +9136,10 @@ async fn sondear(client: &reqwest::Client, spec: &DlSpec) -> anyhow::Result<Sond
 
     // `content-range: bytes 0-0/334643276`. Si el total viene como «*», el
     // servidor no lo sabe y no hay nada que repartir.
-    let total = resp
-        .headers()
-        .get(reqwest::header::CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.rsplit_once('/'))
-        .and_then(|(_, t)| t.trim().parse::<u64>().ok());
+    let total = total_de_rango(&resp);
 
     match total {
-        Some(t) if t >= UMBRAL_TROZOS => Ok(Sondeo::Trozos { url_final, total: t }),
+        Some(t) if t >= UMBRAL_TROZOS => Ok(Sondeo::Trozos { url_final, total: t, origen: Origen::de(&resp, t) }),
         _ => Ok(Sondeo::Simple),
     }
 }
@@ -8902,6 +9184,14 @@ fn serializar_estado(total: u64, tramos: &[(u64, u64, u64)]) -> String {
         s.push_str(&format!("{ini},{cur},{fin}\n"));
     }
     s
+}
+
+/// Escribe el estado sin que un cierre a media escritura lo deje a medias.
+async fn guardar_estado(estado: &std::path::Path, texto: String) -> std::io::Result<()> {
+    let mut tmp = estado.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    tokio::fs::write(&tmp, texto).await?;
+    tokio::fs::rename(&tmp, estado).await
 }
 
 /// Lee el estado y lo VALIDA contra el tamaño real del archivo remoto.
@@ -9078,6 +9368,13 @@ async fn descarga_troceada(
         anyhow::bail!("no hay nada que repartir");
     }
 
+    // El estado va ANTES que la reserva de espacio. Entre las dos cosas la app
+    // puede cerrarse, y un `.part` del tamaño final, lleno de ceros y sin
+    // estado al lado, parece un archivo completo.
+    if !reanuda {
+        let _ = tokio::fs::remove_file(part).await;
+        guardar_estado(estado, serializar_estado(total, &tramos)).await?;
+    }
     let arch = {
         let mut op = std::fs::OpenOptions::new();
         op.write(true).read(true);
@@ -9165,7 +9462,13 @@ async fn descarga_troceada(
                 .enumerate()
                 .map(|(i, (ini, _, fin))| (*ini, cursores[i].load(Ordering::Relaxed), *fin))
                 .collect();
-            let _ = tokio::fs::write(estado, serializar_estado(total, &foto)).await;
+            // Primero los datos y después el estado que dice que están. Al
+            // revés, un corte de luz deja un estado que da por escritos trozos
+            // que el sistema aún tenía en memoria: ceros en medio del archivo.
+            let a = arch.clone();
+            if matches!(tokio::task::spawn_blocking(move || a.sync_data()).await, Ok(Ok(()))) {
+                let _ = guardar_estado(estado, serializar_estado(total, &foto)).await;
+            }
             ultimo_guardado = Instant::now();
         }
         if acabado {
@@ -9209,9 +9512,104 @@ async fn descarga_troceada(
 
     tokio::fs::rename(part, &spec.path).await?;
     let _ = tokio::fs::remove_file(estado).await;
+    let _ = tokio::fs::remove_file(Origen::ruta(part)).await;
     let _ = tx.send(Ev::Progress(spec.id, total, 0.0));
     Ok(HttpOutcome::Done)
 }
+
+/// Qué archivo era el que se dejó a medias, según el servidor.
+///
+/// POR QUÉ. El `.part` se reanudaba mirando solo su tamaño. En minutos es
+/// seguro; con una cola que se reabre días después, si el servidor ha cambiado
+/// el archivo saldrían dos mitades de dos archivos distintos, pegadas y sin un
+/// solo error.
+///
+/// Va en un fichero junto al `.part`, y no en la base de la cola, porque es de
+/// ESE archivo: una misma fila puede bajar varios (original y vista previa,
+/// vídeo y audio), y así sigue valiendo aunque la base se pierda.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Origen {
+    /// 0 = el servidor no lo dijo.
+    total: u64,
+    etag: String,
+    modificado: String,
+}
+
+impl Origen {
+    fn de(resp: &reqwest::Response, total: u64) -> Self {
+        let cab = |n: reqwest::header::HeaderName| {
+            resp.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or_default().trim().to_string()
+        };
+        // La marca de «débil» y el sufijo que añade la compresión no cambian de
+        // qué archivo se habla.
+        let etag = cab(reqwest::header::ETAG);
+        let etag = etag.trim_start_matches("W/").trim_matches('"').trim_end_matches("-gzip").to_string();
+        Origen { total, etag, modificado: cab(reqwest::header::LAST_MODIFIED) }
+    }
+
+    /// ¿Pueden ser el mismo archivo? Basta con que UNO de los dos sellos
+    /// coincida: los servidores en grupo suelen dar el mismo archivo con una
+    /// etiqueta distinta en cada máquina, y exigir las dos tiraría descargas
+    /// buenas. Por eso no se usa `If-Range`, que deja decidir al servidor. Si
+    /// no hay nada que comparar se reanuda, como siempre.
+    fn mismo_que(&self, otro: &Origen) -> bool {
+        if self.total > 0 && otro.total > 0 && self.total != otro.total {
+            return false;
+        }
+        let mut comparado = false;
+        for (a, b) in [(&self.etag, &otro.etag), (&self.modificado, &otro.modificado)] {
+            if !a.is_empty() && !b.is_empty() {
+                if a == b {
+                    return true;
+                }
+                comparado = true;
+            }
+        }
+        !comparado
+    }
+
+    fn ruta(part: &std::path::Path) -> PathBuf {
+        let mut s = part.as_os_str().to_os_string();
+        s.push(".tdorigen");
+        PathBuf::from(s)
+    }
+
+    async fn leer(part: &std::path::Path) -> Option<Self> {
+        let texto = tokio::fs::read_to_string(Self::ruta(part)).await.ok()?;
+        let mut l = texto.lines();
+        if l.next()? != "tdorigen1" {
+            return None;
+        }
+        Some(Origen {
+            total: l.next()?.parse().ok()?,
+            etag: l.next()?.to_string(),
+            modificado: l.next()?.to_string(),
+        })
+    }
+
+    async fn guardar(&self, part: &std::path::Path) {
+        let texto = format!("tdorigen1\n{}\n{}\n{}\n", self.total, self.etag, self.modificado);
+        let _ = tokio::fs::write(Self::ruta(part), texto).await;
+    }
+}
+
+/// Descarta lo que haya a medias de un archivo, con sus ficheros de estado.
+async fn descartar_part(part: &std::path::Path) {
+    let _ = tokio::fs::remove_file(part).await;
+    let _ = tokio::fs::remove_file(ruta_estado(part)).await;
+    let _ = tokio::fs::remove_file(Origen::ruta(part)).await;
+}
+
+/// Total de `Content-Range: bytes 5-9/10` o `bytes */10`.
+fn total_de_rango(resp: &reqwest::Response) -> Option<u64> {
+    let v = resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
+    v.rsplit_once('/')?.1.trim().parse().ok()
+}
+
+/// Por debajo de esto no se anota el origen ni se reanuda sin él: volver a
+/// bajar un mega no cuesta nada, y anotar cada foto sería un archivo más que
+/// crear y borrar por cada una.
+const UMBRAL_ORIGEN: u64 = 1024 * 1024;
 
 async fn try_http(
     client: &reqwest::Client,
@@ -9220,6 +9618,12 @@ async fn try_http(
 ) -> anyhow::Result<HttpOutcome> {
     let part = PathBuf::from(format!("{}.part", spec.path.display()));
     let estado = ruta_estado(&part);
+
+    // Un estado sin su `.part` es de otra descarga (alguien borró el `.part` a
+    // mano). Si se quedara, el próximo `.part` se tomaría por troceado.
+    if estado.exists() && !part.exists() {
+        let _ = tokio::fs::remove_file(&estado).await;
+    }
 
     // ¿Hay una descarga troceada a medias? Entonces hay que TERMINARLA como
     // troceada, aunque el ajuste esté ahora en 1: ese `.part` tiene agujeros y
@@ -9232,7 +9636,12 @@ async fn try_http(
         match sondear(client, spec).await {
             Ok(Sondeo::Caducado(code)) => return Ok(HttpOutcome::Expired(code)),
 
-            Ok(Sondeo::Trozos { url_final, total }) if a_medias || !part.exists() => {
+            Ok(Sondeo::Trozos { url_final, total, origen }) if a_medias || !part.exists() => {
+                // El servidor ya tiene otro archivo: lo que hay no sirve.
+                if a_medias && Origen::leer(&part).await.is_some_and(|antes| !antes.mismo_que(&origen)) {
+                    descartar_part(&part).await;
+                }
+                origen.guardar(&part).await;
                 return descarga_troceada(client, spec, &url_final, total, &part, &estado, tx)
                     .await;
             }
@@ -9245,8 +9654,7 @@ async fn try_http(
                 // El servidor ya no admite rangos y el `.part` tiene agujeros:
                 // no hay forma honesta de continuarlo. Se descarta y se empieza
                 // de cero, que es lento pero correcto.
-                let _ = tokio::fs::remove_file(&part).await;
-                let _ = tokio::fs::remove_file(&estado).await;
+                descartar_part(&part).await;
             }
             Ok(Sondeo::Simple) => {}
 
@@ -9263,38 +9671,80 @@ async fn try_http(
         }
     }
 
-    let offset = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
-
-    let mut req = client.get(&spec.url);
-    // Referer correspondiente al CDN de destino (anti-hotlink)
-    let referer = referer_for(&spec.url);
-    if !referer.is_empty() {
-        req = req.header(reqwest::header::REFERER, referer);
-    }
-    // Cookie de descarga que exige el hoster (GoFile: accountToken=…)
-    if !spec.auth.is_empty() {
-        req = req.header(reqwest::header::AUTHORIZATION, &spec.auth);
-    }
-    if !spec.cookie.is_empty() {
-        req = req.header(reqwest::header::COOKIE, &spec.cookie);
-    }
-    if offset > 0 {
-        req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
-    }
-    let mut resp = req.send().await?;
-    let code = resp.status().as_u16();
-
-    if code == 403 || code == 404 || code == 410 {
-        return Ok(HttpOutcome::Expired(code));
-    }
-    if !resp.status().is_success() {
-        anyhow::bail!("HTTP {code}");
+    let mut offset = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
+    let antes = Origen::leer(&part).await;
+    if antes.is_none() && offset < UMBRAL_ORIGEN {
+        offset = 0;
     }
 
-    let resuming = code == 206 && offset > 0;
+    // Dos vueltas como mucho: si lo que hay a medias resulta ser de otro
+    // archivo, se pide entero desde el principio.
+    let mut resp = loop {
+        let mut req = client.get(&spec.url);
+        // Referer correspondiente al CDN de destino (anti-hotlink)
+        let referer = referer_for(&spec.url);
+        if !referer.is_empty() {
+            req = req.header(reqwest::header::REFERER, referer);
+        }
+        // Cookie de descarga que exige el hoster (GoFile: accountToken=…)
+        if !spec.auth.is_empty() {
+            req = req.header(reqwest::header::AUTHORIZATION, &spec.auth);
+        }
+        if !spec.cookie.is_empty() {
+            req = req.header(reqwest::header::COOKIE, &spec.cookie);
+        }
+        if offset > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+        }
+        let resp = req.send().await?;
+        let code = resp.status().as_u16();
+
+        if code == 403 || code == 404 || code == 410 {
+            return Ok(HttpOutcome::Expired(code));
+        }
+        // «No hay nada a partir de ahí»: o el `.part` está entero —la app se cerró
+        // justo antes de ponerle su nombre— o no es de este archivo. Entero, solo
+        // si consta de qué archivo era: un `.part` reservado por la descarga por
+        // trozos también mide lo que el final, y está lleno de ceros.
+        if code == 416 && offset > 0 {
+            let ahora = Origen::de(&resp, total_de_rango(&resp).unwrap_or(0));
+            if ahora.total == offset && antes.as_ref().is_some_and(|a| a.mismo_que(&ahora)) {
+                tokio::fs::rename(&part, &spec.path).await?;
+                let _ = tokio::fs::remove_file(Origen::ruta(&part)).await;
+                let _ = tx.send(Ev::Size(spec.id, offset));
+                let _ = tx.send(Ev::Progress(spec.id, offset, 0.0));
+                return Ok(HttpOutcome::Done);
+            }
+            offset = 0;
+            continue;
+        }
+        if !resp.status().is_success() {
+            anyhow::bail!("HTTP {code}");
+        }
+        if code == 206 && offset > 0 {
+            let ahora = Origen::de(&resp, total_de_rango(&resp).unwrap_or(0));
+            if antes.as_ref().is_some_and(|a| !a.mismo_que(&ahora)) {
+                offset = 0;
+                continue;
+            }
+        }
+        break resp;
+    };
+
+    let resuming = resp.status().as_u16() == 206 && offset > 0;
     let base = if resuming { offset } else { 0 };
-    if let Some(len) = resp.content_length() {
-        let _ = tx.send(Ev::Size(spec.id, base + len));
+    let total = resp.content_length().map(|len| base + len);
+    if let Some(total) = total {
+        let _ = tx.send(Ev::Size(spec.id, total));
+    }
+    if !resuming {
+        // Lo de la vez anterior ya no vale para lo que se va a escribir.
+        let origen = Origen::de(&resp, total.unwrap_or(0));
+        if total.is_none_or(|t| t >= UMBRAL_ORIGEN) {
+            origen.guardar(&part).await;
+        } else if antes.is_some() {
+            let _ = tokio::fs::remove_file(Origen::ruta(&part)).await;
+        }
     }
 
     let mut file = if resuming {
@@ -9326,6 +9776,9 @@ async fn try_http(
     file.flush().await?;
     drop(file);
     tokio::fs::rename(&part, &spec.path).await?;
+    if antes.is_some() || total.is_none_or(|t| t >= UMBRAL_ORIGEN) {
+        let _ = tokio::fs::remove_file(Origen::ruta(&part)).await;
+    }
     let _ = tx.send(Ev::Progress(spec.id, downloaded, 0.0));
     Ok(HttpOutcome::Done)
 }
@@ -12206,8 +12659,8 @@ async fn analyze_profile(program: String, url: String, extra_args: Vec<String>, 
     }
 }
 
-/// Carpeta donde Todo Downloader guarda su copia integrada de yt-dlp
-fn ytdlp_dir() -> PathBuf {
+/// Carpeta de datos de la aplicación: la cola y los motores integrados.
+fn dir_datos() -> PathBuf {
     let base = if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
@@ -12217,7 +12670,12 @@ fn ytdlp_dir() -> PathBuf {
             .map(|h| PathBuf::from(h).join(".local/share"))
             .unwrap_or_else(|| PathBuf::from("."))
     };
-    base.join("TodoDownloader").join("bin")
+    base.join("TodoDownloader")
+}
+
+/// Carpeta donde Todo Downloader guarda su copia integrada de yt-dlp
+fn ytdlp_dir() -> PathBuf {
+    dir_datos().join("bin")
 }
 
 fn ytdlp_bundled_path() -> PathBuf {
@@ -13357,8 +13815,14 @@ impl eframe::App for App {
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
     }
 
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cerrar_cola();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+        self.guardar_cola();
+        self.seguir_cola();
         // Halos difuminados de fondo (solo en los temas que los usan)
         paint_bg_glow(ctx, self.settings.theme);
 
@@ -13842,6 +14306,16 @@ impl App {
         });
         ui.add_space(12.0);
 
+        if !self.cola_aviso.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&self.cola_aviso).size(12.0).color(AMBER()));
+                if self.cola.is_some() && ui.small_button("✖").clicked() {
+                    self.cola_aviso.clear();
+                }
+            });
+            ui.add_space(8.0);
+        }
+
         // Filtrado
         let search = self.search.to_lowercase();
         let view = self.view;
@@ -14089,7 +14563,7 @@ impl App {
                     self.start_row(i);
                 }
                 RowAction::OpenDir => {
-                    let dir = self.dest_dir(&self.rows[i].author);
+                    let dir = self.dir_de(&self.rows[i]);
                     let _ = open::that(dir);
                 }
                 RowAction::Remove => to_remove.push(i),
@@ -16719,6 +17193,9 @@ impl App {
                 ui.add(egui::Slider::new(&mut self.settings.http_conexiones, 1..=8));
             });
             ui.label(RichText::new(t(lang, "set.conexiones_note")).size(11.5).color(MUTED()));
+            ui.add_space(6.0);
+            ui.checkbox(&mut self.settings.continuar_al_abrir, t(lang, "set.continuar"));
+            ui.label(RichText::new(t(lang, "set.continuar_note")).size(11.5).color(MUTED()));
             ui.add_space(6.0);
             ui.checkbox(&mut self.settings.prefer_bitrate, t(lang, "set.prefer_br"));
             ui.label(RichText::new(t(lang, "set.prefer_br_note")).size(11.5).color(MUTED()));

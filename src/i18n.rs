@@ -399,6 +399,19 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
             "Trocea UN archivo grande entre varias conexiones, que es justo lo que no hace un navegador. Solo se aplica a archivos pesados (modelos, comprimidos, vídeo) y a servidores que demuestren admitir descarga por rangos; en cualquier otro caso se usa una sola conexión, como siempre. Pon 1 si un servidor te limita por abrir varias.",
             "Splits ONE large file across several connections \u{2014} precisely what a browser will not do. It only applies to heavy files (models, archives, video) and to servers that prove they support ranged downloads; anything else uses a single connection, as before. Set it to 1 if a server rate-limits you for opening several."
         ),
+        "set.continuar" => entry!("Al abrir, seguir con lo que estaba bajando", "On opening, carry on with what was downloading"),
+        "set.continuar_note" => entry!(
+            "La cola se guarda siempre. Sin marcar, lo que estaba bajando al cerrar vuelve en pausa y continúa cuando pulses Iniciar.",
+            "The queue is always saved. When off, whatever was downloading on closing comes back paused and carries on when you press Start."
+        ),
+        "cola.ocupada" => entry!(
+            "⚠ Todo Downloader ya está abierto en otra ventana, que es la que guarda la cola. Lo que añadas en esta se perderá al cerrarla.",
+            "⚠ Todo Downloader is already open in another window, which is the one saving the queue. Whatever you add in this one is lost on closing it."
+        ),
+        "cola.mas_nueva" => entry!(
+            "⚠ La cola guardada es de una versión más nueva de Todo Downloader. Esta no la toca, y tampoco guarda la suya.",
+            "⚠ The saved queue comes from a newer version of Todo Downloader. This one leaves it alone and does not save its own."
+        ),
         "set.concurrency" => entry!("Descargas simultáneas:", "Simultaneous downloads:"),
         "set.prefer_br" => entry!("Priorizar bitrate sobre eficiencia de códec",
                                   "Prefer bitrate over codec efficiency"),
@@ -1092,6 +1105,30 @@ pub fn added_links(lang: Lang, n: usize) -> String {
         Lang::Es => format!("Añadidos {n} enlaces"),
         Lang::En if n == 1 => "Added 1 link".into(),
         Lang::En => format!("Added {n} links"),
+    }
+}
+
+/// La cola de la sesión anterior ha vuelto.
+pub fn cola_recuperada(lang: Lang, n: usize) -> String {
+    match lang {
+        Lang::Es => format!("Cola recuperada: {n} {}", segun(n, "descarga", "descargas")),
+        Lang::En => format!("Queue restored: {n} {}", segun(n, "download", "downloads")),
+    }
+}
+
+/// No se puede escribir la cola en disco.
+pub fn cola_sin_guardar(lang: Lang, e: &str) -> String {
+    match lang {
+        Lang::Es => format!("⚠ No se puede guardar la cola en disco, así que se perdería al cerrar: {e}"),
+        Lang::En => format!("⚠ The queue cannot be saved to disk, so it would be lost on closing: {e}"),
+    }
+}
+
+/// La base estaba dañada y se ha apartado.
+pub fn cola_danada(lang: Lang, ruta: &str) -> String {
+    match lang {
+        Lang::Es => format!("⚠ La cola guardada estaba dañada y se ha empezado otra. La anterior está en {ruta}"),
+        Lang::En => format!("⚠ The saved queue was damaged, so a new one was started. The old one is at {ruta}"),
     }
 }
 
