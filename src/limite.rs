@@ -6,6 +6,9 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+/// El de la cola de descargas.
+pub static COLA: Limite = Limite::nuevo();
+
 pub struct Limite {
     /// KiB/s. 0 = sin tope.
     kbps: AtomicU32,
@@ -18,8 +21,21 @@ impl Limite {
         Self { kbps: AtomicU32::new(0), hasta: Mutex::new(None) }
     }
 
+    /// Lo que le toca a un programa aparte, que se limita él solo y no se entera
+    /// de los demás: un reparto a partes iguales. `None` = sin tope.
+    pub fn parte(&self, entre: usize) -> Option<u32> {
+        let tope = self.kbps.load(Ordering::Relaxed);
+        (tope > 0).then(|| (tope / entre.max(1) as u32).max(1))
+    }
+
     pub fn poner(&self, kbps: u32) {
-        self.kbps.store(kbps, Ordering::Relaxed);
+        // Lo que se deba del tope anterior no cuenta: con uno muy bajo serían
+        // muchos segundos parado.
+        if self.kbps.swap(kbps, Ordering::Relaxed) != kbps {
+            if let Ok(mut h) = self.hasta.lock() {
+                *h = None;
+            }
+        }
     }
 
     /// Apunta que han pasado `n` bytes y dice cuándo se puede seguir.
@@ -31,9 +47,8 @@ impl Limite {
         }
         let Ok(mut h) = self.hasta.lock() else { return ahora };
         // Lo no gastado se pierde: guardarlo daría un golpe al volver de un
-        // rato parado. Y lo que se deba de un tope anterior más bajo, a los
-        // dos segundos prescribe.
-        let desde = h.unwrap_or(ahora).clamp(ahora, ahora + Duration::from_secs(2));
+        // rato parado.
+        let desde = h.unwrap_or(ahora).max(ahora);
         let fin = desde + Duration::from_secs_f64(n as f64 / (f64::from(tope) * 1024.0));
         *h = Some(fin);
         fin
@@ -63,6 +78,15 @@ mod tests {
         // 512 KiB a 1000 KiB/s.
         let s = t.elapsed().as_secs_f64();
         assert!((0.45..0.9).contains(&s), "{s}");
+        // Muchas a la vez con un tope bajo: la cuenta no se perdona...
+        l.poner(100);
+        let t = Instant::now();
+        let fin = (0..40).map(|_| l.cobrar(64 << 10)).max().unwrap();
+        assert!((25.0..26.0).contains(&(fin - t).as_secs_f64()));
+        // ...salvo que se cambie el tope.
+        l.poner(200);
+        assert!(l.cobrar(20 << 10) - t < Duration::from_secs(1));
+        assert_eq!((l.parte(3), l.parte(0)), (Some(66), Some(200)));
         l.poner(0);
         assert!(l.cobrar(1 << 30) <= Instant::now());
     }

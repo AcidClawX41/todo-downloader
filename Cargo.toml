@@ -37,6 +37,8 @@ ring = "0.17"
 librqbit-upnp = "9.1"
 # La huella de la red eD2k es MD4. No protege de nadie: solo dice si algo llegó roto.
 md4 = "0.10"
+# Solo la hora local, para el horario de descarga. Ya venía con librqbit.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Pure-Rust AES-128: the only primitive the MEGA engine needs. CTR mode, the
 # attribute CBC and the chunked CBC-MAC are all built on top of the block
 # cipher in src/mega/crypto.rs, to avoid pulling in crates used only in part.
@@ -51,6 +53,10 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # venía en el árbol a través de tokio y winit: no añade nada que compilar.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# El aviso al acabar la cola. Ya venía con tokio.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 # Solo para las pruebas: lee las fuentes que trae egui para comprobar que todo
 # símbolo de la interfaz tiene glifo. Ya venía en el árbol a través de epaint.

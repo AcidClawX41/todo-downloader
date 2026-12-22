@@ -626,6 +626,8 @@ mod tests {
             llega(&mut a, b, &v, uno(1));
         }
         assert!(a.todo_bueno());
+        // Windows no quita una carpeta con un archivo abierto.
+        drop(a);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

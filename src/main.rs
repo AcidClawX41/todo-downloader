@@ -16,10 +16,13 @@
 
 mod anadir;
 mod artistas;
+mod avisos;
 mod booru;
 mod buscar_x;
 mod calidad;
 mod cola;
+mod control;
+mod control_ui;
 mod cookies;
 mod ehentai;
 mod ehentai_red;
@@ -53,7 +56,7 @@ use calidad::Calidad;
 use i18n::{t, Lang};
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -630,9 +633,26 @@ struct Row {
     /// Título del vídeo, para enseñarlo mientras se baja con otro nombre.
     /// Vacío = se enseña `filename`. Ver `entregar_video`.
     titulo: String,
+    /// Quién baja antes: el más bajo. Compartido con la descarga, que puede
+    /// estar esperando turno cuando se cambia.
+    orden: Arc<AtomicI64>,
+    /// Ese enlace ya se bajó, hace estos días. No empieza sola hasta que el
+    /// usuario diga que la quiere otra vez.
+    repetida: Option<u32>,
 }
 
 impl Row {
+    /// Las galerías no: volver a un perfil a por lo nuevo es lo normal, y lo
+    /// que ya se tiene lo sabe gallery-dl.
+    fn se_recuerda(&self) -> bool {
+        self.engine != Engine::GalleryDl
+    }
+
+    fn clave_historial(&self) -> String {
+        let calidad = if self.engine == Engine::YtDlp { self.calidad.clave() } else { String::new() };
+        control::clave(&self.url, &calidad)
+    }
+
     /// Lo que se lee en la tabla.
     fn rotulo(&self) -> &str {
         if self.titulo.is_empty() { &self.filename } else { &self.titulo }
@@ -667,6 +687,7 @@ impl Row {
             carpeta: self.dir.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
             calidad: self.calidad.clave(),
             titulo: self.titulo.clone(),
+            orden: self.orden.load(Ordering::Relaxed),
         })
     }
 
@@ -714,6 +735,8 @@ impl Row {
             dir,
             calidad: Calidad::de_clave(&f.calidad),
             titulo: f.titulo,
+            orden: Arc::new(AtomicI64::new(f.orden)),
+            repetida: None,
         })
     }
 }
@@ -1618,6 +1641,7 @@ enum RowAction {
     Resume,
     OpenDir,
     Remove,
+    Mover(control_ui::Mover),
 }
 
 /// Con este nombre guarda eframe los ajustes. No se cambia: se perderían.
@@ -1682,6 +1706,13 @@ struct Settings {
     /// Al abrir, seguir con lo que estaba bajando al cerrar. Apagado: vuelve en
     /// pausa.
     continuar_al_abrir: bool,
+    /// Tope de toda la cola, en KiB/s. 0 = sin límite.
+    limite_kbps: u32,
+    horario: control::Horario,
+    /// Recordar lo bajado: el aviso de repetidos y el archivo de gallery-dl.
+    historial: bool,
+    avisar_fin: bool,
+    descomprimir: bool,
     grab_any_url: bool,
     use_browser_cookies: bool,
     cookies_browser: String,
@@ -1848,6 +1879,11 @@ impl Default for Settings {
             clipboard_watch: true,
             auto_start_clipboard: false,
             continuar_al_abrir: false,
+            limite_kbps: 0,
+            horario: control::Horario::default(),
+            historial: true,
+            avisar_fin: true,
+            descomprimir: false,
             grab_any_url: false,
             use_browser_cookies: false,
             cookies_browser: "firefox".into(),
@@ -2849,8 +2885,8 @@ struct App {
     rt: tokio::runtime::Runtime,
     tx: UnboundedSender<Ev>,
     rx: UnboundedReceiver<Ev>,
-    sem: Arc<Semaphore>,
-    sem_permits: usize,
+    control: control_ui::Control,
+    historial: control::Historial,
     client: reqwest::Client,
     clip_enabled: Arc<AtomicBool>,
     grab_any_flag: Arc<AtomicBool>,
@@ -3226,8 +3262,8 @@ impl App {
             motores_vistos: 0,
             arranque: Instant::now(),
             next_id: 0,
-            sem: Arc::new(Semaphore::new(settings.concurrency)),
-            sem_permits: settings.concurrency,
+            control: control_ui::Control::default(),
+            historial: control::Historial::abrir(dir_datos().join("historial.bin")),
             settings,
             rt,
             tx,
@@ -4302,8 +4338,7 @@ impl App {
     ) {
         let trimmed = url.trim();
         if let Some(e) = emule::Enlace::leer(trimmed) {
-            self.view = View::Emule;
-            return self.emule_bajar(vec![e]);
+            return self.emule_pegados(vec![e]);
         }
         // Canal seguro: forzar HTTPS en cualquier enlace http:// (TLS obligatorio)
         let upgraded;
@@ -4535,7 +4570,7 @@ impl App {
         cookie: &str,
     ) {
         self.next_id += 1;
-        self.rows.push(Row {
+        let mut fila = Row {
             id: self.next_id,
             filename,
             url: url.to_string(),
@@ -4557,7 +4592,11 @@ impl App {
             dir: self.alta.as_ref().and_then(|a| a.carpeta.clone()),
             calidad: if engine == Engine::YtDlp { self.calidad_de_alta() } else { Calidad::default() },
             titulo: String::new(),
-        });
+            orden: Arc::new(AtomicI64::new(self.next_id as i64)),
+            repetida: None,
+        };
+        self.mirar_historial(&mut fila);
+        self.rows.push(fila);
     }
 
     /// Calidad de lo que se está añadiendo: la elegida en la ventana, o la de
@@ -4620,7 +4659,10 @@ impl App {
         let en_marcha: std::collections::HashSet<u64> =
             filas.iter().filter(|f| f.estado == cola::Estado::EnMarcha).map(|f| f.id).collect();
         self.next_id = filas.iter().map(|f| f.id).max().unwrap_or(0);
-        self.rows = filas.into_iter().filter_map(Row::de_fila).collect();
+        let mut rows: Vec<Row> = filas.into_iter().filter_map(Row::de_fila).collect();
+        // Lo que no se llegó a empezar sigue pendiente de que se diga si se quiere.
+        rows.iter_mut().filter(|r| r.status == Status::Queued).for_each(|r| self.mirar_historial(r));
+        self.rows = rows;
         if self.rows.is_empty() {
             return;
         }
@@ -4720,12 +4762,23 @@ impl App {
 
     fn add_plain_urls(&mut self, text: &str) -> usize {
         let mut n = 0;
-        for line in text.lines() {
-            let line = line.trim();
-            if line.starts_with("http") {
+        let mut ed2k = Vec::new();
+        for line in text.lines().map(str::trim).filter(|l| anadir::es_enlace(l)) {
+            n += 1;
+            if let Some(e) = emule::Enlace::leer(line) {
+                ed2k.push(e);
+            } else if line.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("ed2k:")) {
+                // De un servidor o una lista, o cortado al copiarlo.
+                n -= 1;
+            } else if line.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("magnet:")) {
+                self.view = View::Torrents;
+                self.add_torrent(line.to_string());
+            } else {
                 self.add_url(line, "", "", "", "", "");
-                n += 1;
             }
+        }
+        if !ed2k.is_empty() {
+            self.emule_pegados(ed2k);
         }
         n
     }
@@ -4766,33 +4819,6 @@ impl App {
 
     // -------------------- Motor --------------------
 
-    /// Ajusta el límite de descargas simultáneas.
-    ///
-    /// NUNCA reemplaza el semáforo mientras haya tareas esperando turno. Antes
-    /// se creaba uno nuevo y se soltaba el anterior: las tareas que aguardaban
-    /// en el viejo recibían un error de adquisición al destruirse y morían en
-    /// silencio, dejando sus filas en «Esperando» para siempre.
-    ///
-    /// Subir el límite se hace añadiendo permisos al semáforo existente, que es
-    /// una operación segura y no rompe a nadie. Bajarlo requiere sustituirlo, y
-    /// eso solo se permite con la cola parada.
-    fn refresh_semaphore(&mut self) {
-        let want = self.settings.concurrency;
-        if self.sem_permits == want {
-            return;
-        }
-        if want > self.sem_permits {
-            self.sem.add_permits(want - self.sem_permits);
-            self.sem_permits = want;
-            return;
-        }
-        // Reducir: solo si no hay nada en marcha que pueda quedarse colgado
-        if !self.rows.iter().any(|r| r.status.is_active()) {
-            self.sem = Arc::new(Semaphore::new(want));
-            self.sem_permits = want;
-        }
-    }
-
     /// ¿Va otra fila de la cola a escribir `nombre` en esa carpeta? Se compara
     /// la CARPETA y no el autor: con «una carpeta por autor» apagado, todas
     /// comparten la de destino. Sin distinguir mayúsculas, como Windows.
@@ -4819,7 +4845,7 @@ impl App {
         if self.rows[i].status.is_active() || self.rows[i].status == Status::Done {
             return;
         }
-        self.refresh_semaphore();
+        self.rows[i].repetida = None;
         let dir = self.dir_de(&self.rows[i]);
         // OJO: aquí había un std::fs::create_dir_all, es decir E/S SÍNCRONA en
         // el hilo de la interfaz. Con una fila suelta no se nota; al expandir
@@ -4873,9 +4899,11 @@ impl App {
             kemono_preview: self.settings.kemono_preview,
             num_en_post: row.num_en_post,
             audio_url: row.audio_url.clone(),
+            orden: row.orden.clone(),
+            historial: self.settings.historial,
         };
+        let turno = Some(control::cola().pedir(spec.orden.clone()));
         let client = self.client.clone();
-        let sem = self.sem.clone();
         let tx = self.tx.clone();
         let ytdlp = self.ytdlp_cmd.clone();
         let galdl = self.galdl_cmd.clone();
@@ -4883,7 +4911,7 @@ impl App {
         self.rt.spawn(async move {
             let Some(aparte) = aparte else {
                 let _ = tokio::fs::create_dir_all(&dir).await;
-                download_task(client, spec, sem, tx, ytdlp, galdl, cyberdrop).await;
+                download_task(client, spec, turno, tx, ytdlp, galdl, cyberdrop).await;
                 return;
             };
             let _ = tokio::fs::create_dir_all(&aparte).await;
@@ -4891,7 +4919,7 @@ impl App {
             // «Hecho» no se dice hasta que está en su sitio. El motor no sabe
             // nada de esto: sus avisos pasan por aquí, y ese se retiene.
             let (tx2, mut rx2) = unbounded_channel::<Ev>();
-            let tarea = tokio::spawn(download_task(client, spec, sem, tx2, ytdlp, galdl, cyberdrop));
+            let tarea = tokio::spawn(download_task(client, spec, turno, tx2, ytdlp, galdl, cyberdrop));
             let mut hecho = false;
             while let Some(ev) = rx2.recv().await {
                 match ev {
@@ -4926,7 +4954,8 @@ impl App {
             .rows
             .iter()
             .enumerate()
-            .filter(|(_, r)| matches!(r.status, Status::Queued | Status::Paused))
+            // Lo que ya se bajó espera a que se diga: ver `avisos_de_cola`.
+            .filter(|(_, r)| matches!(r.status, Status::Queued | Status::Paused) && r.repetida.is_none())
             .map(|(i, _)| i)
             .collect();
         let n = idxs.len();
@@ -4989,6 +5018,9 @@ impl App {
                             if self.rows[i].size > 0 {
                                 self.rows[i].downloaded = self.rows[i].size;
                             }
+                        }
+                        if matches!(self.rows[i].status, Status::Done | Status::Error(_)) {
+                            self.fila_acabada(i);
                         }
                     }
                 }
@@ -5629,31 +5661,27 @@ struct DlSpec {
     num_en_post: u32,
     /// Ver `Row::audio_url`.
     audio_url: String,
+    /// Ver `Row::orden`.
+    orden: Arc<AtomicI64>,
+    /// Ver `Settings::historial`.
+    historial: bool,
 }
 
 /// Espera turno para bajar. `None` = no hay que seguir, y ya se ha dicho por qué.
-async fn reservar_hueco(
-    sem: &Arc<Semaphore>,
-    spec: &DlSpec,
-    tx: &UnboundedSender<Ev>,
-) -> Option<tokio::sync::OwnedSemaphorePermit> {
-    // Aquí había un `else { return }` mudo. Si el semáforo se cierra o se
-    // reemplaza mientras hay tareas esperando turno, `acquire_owned` devuelve
-    // Err y la tarea se moría sin decir nada: la fila se quedaba en «Esperando»
-    // eternamente, sin error, sin progreso y sin forma de saber por qué.
-    // Un fallo invisible es peor que uno ruidoso.
-    let hueco = match sem.clone().acquire_owned().await {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = tx.send(Ev::ErrorDetail(
-                spec.id,
-                format!("{}: {e}", msg_lang("no se pudo reservar hueco de descarga", "could not reserve a download slot")),
-            ));
-            let _ = tx.send(Ev::Status(
-                spec.id,
-                Status::Error(msg_lang("cola interrumpida; pulsa Reintentar", "queue interrupted; press Retry").into()),
-            ));
-            return None;
+async fn reservar_hueco(turno: Option<control::Turno>, spec: &DlSpec, tx: &UnboundedSender<Ev>) -> Option<control::Hueco> {
+    let mut turno = turno.unwrap_or_else(|| control::cola().pedir(spec.orden.clone()));
+    let hueco = loop {
+        // Se puede esperar horas, si es por el horario: la pausa tiene que
+        // notarse también aquí.
+        match tokio::time::timeout(Duration::from_millis(200), &mut turno).await {
+            Ok(Ok(h)) => break h,
+            // Los huecos son del programa entero y no se cierran nunca.
+            Ok(Err(_)) => return None,
+            Err(_) if spec.cancel.load(Ordering::Relaxed) => {
+                let _ = tx.send(Ev::Status(spec.id, Status::Paused));
+                return None;
+            }
+            Err(_) => {}
         }
     };
     if spec.cancel.load(Ordering::Relaxed) {
@@ -5690,7 +5718,9 @@ async fn esperar_cupo(spec: &DlSpec, tx: &UnboundedSender<Ev>) -> bool {
 async fn download_task(
     client: reqwest::Client,
     spec: DlSpec,
-    sem: Arc<Semaphore>,
+    // Pedido al iniciarla. Pedirlo aquí daría el primer hueco a la que antes
+    // arranque, no a la primera de la lista. `None` = se pide ahora.
+    mut turno: Option<control::Turno>,
     tx: UnboundedSender<Ev>,
     ytdlp: Option<String>,
     galdl: Option<String>,
@@ -5699,8 +5729,11 @@ async fn download_task(
     // MEGA va aparte: cuando se agota el cupo hay que esperar horas, y
     // esperar sin soltar el hueco pararía todas las demás descargas.
     if spec.engine == Engine::Mega {
+        if mega::cupo_hasta().is_some() {
+            turno = None;
+        }
         while esperar_cupo(&spec, &tx).await {
-            let Some(_hueco) = reservar_hueco(&sem, &spec, &tx).await else { return };
+            let Some(_hueco) = reservar_hueco(turno.take(), &spec, &tx).await else { return };
             // Puede haberse agotado mientras se esperaba el hueco.
             if mega::cupo_hasta().is_none() && !run_mega(&red::vigente(&client), &spec, &tx).await {
                 return;
@@ -5708,7 +5741,7 @@ async fn download_task(
         }
         return;
     }
-    let Some(_permit) = reservar_hueco(&sem, &spec, &tx).await else { return };
+    let Some(_permit) = reservar_hueco(turno, &spec, &tx).await else { return };
 
     match spec.engine {
         Engine::YtDlp => {
@@ -5810,7 +5843,7 @@ async fn download_task(
             if let Some(nueva) = patreon_url_fresca(&spec).await {
                 let spec2 = DlSpec { url: nueva, page_url: String::new(), ..spec.clone() };
                 drop(_permit);
-                Box::pin(download_task(client, spec2, sem, tx, ytdlp, galdl, cyberdrop)).await;
+                Box::pin(download_task(client, spec2, None, tx, ytdlp, galdl, cyberdrop)).await;
                 return;
             }
         }
@@ -5820,7 +5853,7 @@ async fn download_task(
             if let Some((nueva, audio)) = threads_url_fresca(&client, &spec).await {
                 let spec2 = DlSpec { url: nueva, audio_url: audio, page_url: String::new(), ..spec.clone() };
                 drop(_permit);
-                Box::pin(download_task(client, spec2, sem, tx, ytdlp, galdl, cyberdrop)).await;
+                Box::pin(download_task(client, spec2, None, tx, ytdlp, galdl, cyberdrop)).await;
                 return;
             }
         }
@@ -9603,6 +9636,7 @@ async fn bajar_tramo(
             return Ok(true);
         }
         buf.extend_from_slice(&trozo);
+        tokio::time::sleep_until(limite::COLA.cobrar(trozo.len())).await;
         if buf.len() >= BUFER_ESCRITURA {
             volcar(arch, &mut pos, &mut buf, cursor, bajados).await?;
         }
@@ -10038,6 +10072,7 @@ async fn try_http(
         file.write_all(&chunk).await?;
         downloaded += chunk.len() as u64;
         session_bytes += chunk.len() as u64;
+        tokio::time::sleep_until(limite::COLA.cobrar(chunk.len())).await;
 
         if last_emit.elapsed() >= Duration::from_millis(150) {
             let speed = session_bytes as f64 / t0.elapsed().as_secs_f64().max(0.001);
@@ -10491,6 +10526,9 @@ async fn run_ytdlp(spec: &DlSpec, url: &str, tx: &UnboundedSender<Ev>, program: 
     // delante del bitrate y acaba prefiriendo AV1, que es el encode más
     // pequeño.
     base.extend(spec.calidad.args(spec.ffmpeg.is_some(), is_bilibili(url) || spec.prefer_bitrate, is_youtube(url)));
+    if let Some(k) = limite::COLA.parte(control::cola().a_la_vez()) {
+        base.extend(["--limit-rate".into(), format!("{k}K")]);
+    }
     base.extend(ytdlp_args_de_sitio(url, spec.js.as_ref()));
 
     // Indicar a yt-dlp dónde está nuestro ffmpeg integrado
@@ -12442,15 +12480,20 @@ fn galdl_pacing(url: &str) -> &'static str {
 }
 
 /// Argumentos comunes de gallery-dl para una descarga
-fn galdl_base_args(dir: &std::path::Path, url: &str) -> Vec<String> {
+fn galdl_base_args(dir: &std::path::Path, url: &str, historial: bool) -> Vec<String> {
     let mut v = vec![
         "-D".into(),
         dir.to_string_lossy().into_owned(),
         "--sleep-request".into(),
         galdl_pacing(url).into(),
-        "--download-archive".into(),
-        galdl_archive_path().to_string_lossy().into_owned(),
     ];
+    // Sin él, lo que ya está en la carpeta se salta igual: lo mira en el disco.
+    if historial {
+        v.extend(["--download-archive".into(), galdl_archive_path().to_string_lossy().into_owned()]);
+    }
+    if let Some(k) = limite::COLA.parte(control::cola().a_la_vez()) {
+        v.extend(["--limit-rate".into(), format!("{k}k")]);
+    }
     v.extend(galdl_site_opts(url));
     v
 }
@@ -12812,7 +12855,7 @@ async fn run_gallerydl(
 
     // gallery-dl imprime una ruta por archivo descargado: contamos líneas
     // para dar progreso en vivo.
-    let mut args = galdl_base_args(&dir, url);
+    let mut args = galdl_base_args(&dir, url, spec.historial);
     args.extend(spec.extra_args.iter().cloned());
     if let Some(n) = &rango {
         args.push("--range".into());
@@ -12843,7 +12886,7 @@ async fn run_gallerydl(
             if is_cookie_error(&r.stderr) && !spec.extra_args.is_empty() {
                 let _ = tx.send(Ev::CookieFallback);
                 let _ = tx.send(Ev::DisableCookies);
-                let mut retry = galdl_base_args(&dir, url);
+                let mut retry = galdl_base_args(&dir, url, spec.historial);
                 retry.push("--".into());
                 retry.push(url.to_string());
                 match galdl_exec(program, &retry, spec.id, tx, &spec.cancel).await {
@@ -14261,6 +14304,7 @@ impl eframe::App for App {
         self.seguir_cola();
         self.atender_torrents();
         self.atender_emule();
+        self.atender_control(ctx);
         // Halos difuminados de fondo (solo en los temas que los usan)
         paint_bg_glow(ctx, self.settings.theme);
 
@@ -14723,6 +14767,10 @@ impl App {
             ui.add_space(8.0);
         }
 
+        if self.view == View::Downloads {
+            self.avisos_de_cola(ui);
+        }
+
         if let (Some(h), true) = (mega::cupo_hasta(), self.rows.iter().any(|r| matches!(r.status, Status::Cupo(_)))) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(i18n::cupo_aviso(lang, h.saturating_sub(mega::ahora()))).size(12.0).color(AMBER()));
@@ -14811,7 +14859,7 @@ impl App {
                     .column(Column::exact(150.0))
                     .column(Column::exact(90.0))
                     .column(Column::exact(130.0))
-                    .column(Column::exact(78.0))
+                    .column(Column::exact(if view == View::Downloads { 106.0 } else { 78.0 }))
                     .header(26.0, |mut h| {
                         for key in ["col.file", "col.size", "col.progress", "col.speed", "col.status", ""] {
                             h.col(|ui| {
@@ -14822,7 +14870,8 @@ impl App {
                     })
                     .body(|body| {
                         body.rows(46.0, visible.len(), |mut row| {
-                            let i = visible[row.index()];
+                            let v = row.index();
+                            let i = visible[v];
                             let r = &self.rows[i];
                             row.col(|ui| {
                                 // Miniatura de la portada, si el origen la proporcionó.
@@ -14855,6 +14904,9 @@ impl App {
                                     if let Some(c) = anadir::boton_calidad(ui, r) {
                                         actions.push((i, RowAction::Calidad(c)));
                                     }
+                                }
+                                if let Some(d) = r.repetida {
+                                    ui.label(RichText::new(i18n::ya_bajado(lang, d)).size(11.0).color(AMBER()));
                                 }
                                 ui.label(RichText::new(r.rotulo()).color(TEXT()))
                                     .on_hover_text(&r.url);
@@ -14935,6 +14987,7 @@ impl App {
                             });
                             row.col(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.spacing_mut().button_padding.x = 8.0;
                                 match r.status {
                                     Status::Downloading
                                     | Status::Waiting
@@ -14968,6 +15021,27 @@ impl App {
                                         .clicked()
                                 {
                                     actions.push((i, RowAction::Remove));
+                                }
+                                if view == View::Downloads && visible.len() > 1 {
+                                    ui.style_mut().spacing.button_padding.y = 0.0;
+                                    ui.menu_button("↕", |ui| {
+                                        let mut m = None;
+                                        if ui.button(msg_lang("Esta primero", "This one first")).clicked() {
+                                            m = Some(control_ui::Mover::Primero);
+                                        }
+                                        if v > 0 && ui.button(msg_lang("Subir", "Move up")).clicked() {
+                                            m = Some(control_ui::Mover::Con(visible[v - 1]));
+                                        }
+                                        if v + 1 < visible.len() && ui.button(msg_lang("Bajar", "Move down")).clicked() {
+                                            m = Some(control_ui::Mover::Con(visible[v + 1]));
+                                        }
+                                        if let Some(m) = m {
+                                            actions.push((i, RowAction::Mover(m)));
+                                            ui.close_menu();
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text(msg_lang("Orden en la cola", "Order in the queue"));
                                 }
                             });
                         });
@@ -15003,6 +15077,7 @@ impl App {
                     let _ = open::that(dir);
                 }
                 RowAction::Remove => to_remove.push(i),
+                RowAction::Mover(m) => self.mover(i, m),
             }
         }
         to_remove.sort_unstable_by(|a, b| b.cmp(a));
@@ -15010,6 +15085,9 @@ impl App {
             let id = self.rows[i].id;
             self.thumbs.remove(&id); // liberar la textura de la GPU
             self.rows.remove(i);
+        }
+        if !self.rows.is_sorted_by_key(|r| r.orden.load(Ordering::Relaxed)) {
+            self.rows.sort_by_key(|r| r.orden.load(Ordering::Relaxed));
         }
     }
 
@@ -17368,6 +17446,8 @@ impl App {
             });
             ui.label(RichText::new(t(lang, "set.conexiones_note")).size(11.5).color(MUTED()));
             ui.add_space(6.0);
+            self.ajuste_control(ui);
+            ui.add_space(6.0);
             ui.checkbox(&mut self.settings.continuar_al_abrir, t(lang, "set.continuar"));
             ui.label(RichText::new(t(lang, "set.continuar_note")).size(11.5).color(MUTED()));
             ui.add_space(6.0);
@@ -17532,6 +17612,8 @@ impl App {
             ui.set_width(ui.available_width().min(640.0));
             ui.label(RichText::new(t(lang, "set.history")).size(11.0).color(MUTED()).strong());
             ui.add_space(4.0);
+            self.ajuste_historial(ui);
+            ui.add_space(6.0);
             let archive = galdl_archive_path();
             let size = std::fs::metadata(&archive).map(|m| m.len()).unwrap_or(0);
             ui.label(
@@ -17544,7 +17626,11 @@ impl App {
                 .color(MUTED()),
             );
             if soft_button(ui, t(lang, "btn.clear_history")).clicked() {
-                let msg = if std::fs::remove_file(&archive).is_ok() {
+                let habia = self.historial.cuantos() > 0;
+                if let Err(e) = self.historial.borrar() {
+                    self.cola_aviso = i18n::cola_sin_guardar(lang, &e.to_string());
+                }
+                let msg = if std::fs::remove_file(&archive).is_ok() || habia {
                     t(lang, "toast.history_cleared")
                 } else {
                     t(lang, "toast.history_empty")
@@ -18526,6 +18612,8 @@ mod tests {
                 kemono_preview: false,
                 num_en_post: 0,
                 audio_url: v.audio_url.clone(),
+                orden: Arc::new(AtomicI64::new(0)),
+                historial: false,
             };
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             anadir_audio(&client, &spec, &tx).await;
@@ -18682,6 +18770,8 @@ mod tests {
                 kemono_preview: false,
                 num_en_post: elegida.index_in_post,
                 audio_url: String::new(),
+                orden: Arc::new(AtomicI64::new(0)),
+                historial: false,
             };
             ehentai_red::descargar(&client, spec, &tx).await;
             let mut hecho = false;
@@ -18986,6 +19076,8 @@ mod tests {
                 kemono_preview: true,
                 num_en_post: 0,
                 audio_url: String::new(),
+                orden: Arc::new(AtomicI64::new(0)),
+                historial: false,
             };
             kemono::marcar_originales_vivos(kemono::Sitio::Kemono);
 

@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 
 /// Versión del formato. Una base de una versión MÁS NUEVA no se toca.
-const FORMATO: i64 = 2;
+const FORMATO: i64 = 3;
 
 /// En qué estaba una fila.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,8 +64,9 @@ impl Estado {
 /// Lo que se guarda de una fila de la cola. Ver `Row` para cada campo.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Fila {
-    /// Da también el orden.
     pub id: u64,
+    /// Quién va antes.
+    pub orden: i64,
     pub nombre: String,
     pub url: String,
     pub pagina: String,
@@ -266,17 +267,21 @@ fn abrir_base(ruta: &Path) -> Result<Connection, Problema> {
             estado INTEGER NOT NULL, error TEXT NOT NULL, error_completo TEXT NOT NULL,
             portada TEXT NOT NULL, cookie TEXT NOT NULL, num_en_post INTEGER NOT NULL,
             audio TEXT NOT NULL, carpeta TEXT NOT NULL,
-            calidad TEXT NOT NULL DEFAULT '', titulo TEXT NOT NULL DEFAULT ''
+            calidad TEXT NOT NULL DEFAULT '', titulo TEXT NOT NULL DEFAULT '',
+            orden INTEGER NOT NULL DEFAULT 0
         );",
     )?;
-    // La primera versión no guardaba la calidad ni el título. En una sola
-    // operación: un corte a medias no puede dejar una columna sí y otra no.
-    let cambio = if version == 1 {
-        "ALTER TABLE cola ADD COLUMN calidad TEXT NOT NULL DEFAULT '';
-         ALTER TABLE cola ADD COLUMN titulo TEXT NOT NULL DEFAULT '';"
-    } else {
-        ""
-    };
+    // La primera versión no guardaba la calidad ni el título, y la segunda iba
+    // siempre por orden de llegada. En una sola operación: un corte a medias no
+    // puede dejar una columna sí y otra no.
+    let mut cambio = String::new();
+    if version == 1 {
+        cambio += "ALTER TABLE cola ADD COLUMN calidad TEXT NOT NULL DEFAULT '';
+                   ALTER TABLE cola ADD COLUMN titulo TEXT NOT NULL DEFAULT '';";
+    }
+    if version == 1 || version == 2 {
+        cambio += "ALTER TABLE cola ADD COLUMN orden INTEGER NOT NULL DEFAULT 0; UPDATE cola SET orden = id;";
+    }
     con.execute_batch(&format!("BEGIN; {cambio} PRAGMA user_version = {FORMATO}; COMMIT;"))?;
     Ok(con)
 }
@@ -316,7 +321,7 @@ fn apartar(ruta: &Path) -> std::io::Result<PathBuf> {
 fn leer(con: &Connection) -> rusqlite::Result<Vec<Fila>> {
     let mut st = con.prepare(
         "SELECT id, nombre, url, pagina, autor, motor, bytes, bajado, estado, error, error_completo,
-                portada, cookie, num_en_post, audio, carpeta, calidad, titulo FROM cola ORDER BY id",
+                portada, cookie, num_en_post, audio, carpeta, calidad, titulo, orden FROM cola ORDER BY orden, id",
     )?;
     let filas = st.query_map([], |r| {
         Ok(Fila {
@@ -338,6 +343,7 @@ fn leer(con: &Connection) -> rusqlite::Result<Vec<Fila>> {
             carpeta: r.get(15)?,
             calidad: r.get(16)?,
             titulo: r.get(17)?,
+            orden: r.get(18)?,
         })
     })?;
     filas.collect()
@@ -354,13 +360,13 @@ fn escribir(con: &mut Connection, o: &Orden) -> rusqlite::Result<()> {
             borrar.execute([*id as i64])?;
         }
         let mut poner = tx.prepare_cached(
-            "INSERT OR REPLACE INTO cola VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+            "INSERT OR REPLACE INTO cola VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
         )?;
         for f in &o.poner {
             poner.execute(params![
                 f.id as i64, f.nombre, f.url, f.pagina, f.autor, f.motor, f.bytes as i64, f.bajado as i64,
                 f.estado.num(), f.error, f.error_completo, f.portada, f.cookie, f.num_en_post, f.audio, f.carpeta,
-                f.calidad, f.titulo,
+                f.calidad, f.titulo, f.orden,
             ])?;
         }
     }
@@ -374,6 +380,7 @@ mod tests {
     fn fila(id: u64) -> Fila {
         Fila {
             id,
+            orden: id as i64,
             nombre: format!("vídeo {id}.mp4"),
             url: format!("https://ejemplo.org/{id}"),
             pagina: String::new(),
@@ -426,11 +433,16 @@ mod tests {
         let (mut c, leidas, apartada) = abierta(&r);
         assert_eq!(leidas, filas);
         assert!(apartada.is_none());
+        assert_eq!(leidas[1].id, 2);
         // Lo recién leído no cuenta como cambio.
         let antes = c.guardado.clone();
         c.guardar(leidas.into_iter());
         assert_eq!(antes, c.guardado);
-        drop(c);
+        // «Esta primero».
+        filas[200].orden = -1;
+        c.guardar(filas.iter().cloned());
+        c.cerrar();
+        assert_eq!(abierta(&r).1[0], filas[200]);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -462,7 +474,7 @@ mod tests {
         for _ in 0..2 {
             let (_c, filas, apartada) = abierta(&r);
             assert!(apartada.is_none());
-            assert_eq!((filas[0].id, filas[0].bajado, filas[0].calidad.as_str()), (7, 4, ""));
+            assert_eq!((filas[0].id, filas[0].bajado, filas[0].calidad.as_str(), filas[0].orden), (7, 4, "", 7));
         }
         let (mut c, ..) = abierta(&r);
         c.guardar([fila(8)].into_iter());

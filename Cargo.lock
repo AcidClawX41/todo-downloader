@@ -5534,6 +5534,7 @@ dependencies = [
  "aes",
  "anyhow",
  "arboard",
+ "chrono",
  "eframe",
  "egui_extras",
  "flate2",
@@ -5554,6 +5555,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-socks",
+ "windows-sys 0.61.2",
  "winres",
  "zip",
 ]

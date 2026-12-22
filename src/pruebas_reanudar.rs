@@ -98,6 +98,8 @@ pub fn spec(url: &str, path: PathBuf, conexiones: u8) -> DlSpec {
         kemono_preview: false,
         num_en_post: 0,
         audio_url: String::new(),
+        orden: Arc::new(AtomicI64::new(0)),
+        historial: false,
     }
 }
 
@@ -231,6 +233,7 @@ fn la_fila_vuelve_como_estaba_y_lo_que_bajaba_en_pausa() {
     let c = Caso::nuevo("fila");
     let fila = |motor: &str, estado| cola::Fila {
         id: 9,
+        orden: -3,
         nombre: "foto (2).jpg".into(),
         url: "https://ejemplo.org/a".into(),
         pagina: "https://ejemplo.org/p".into(),

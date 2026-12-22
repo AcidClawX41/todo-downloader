@@ -179,6 +179,7 @@ pub async fn stream_to_part(
 
         file.write_all(&buf).await.map_err(|e| MegaError::Io(e.to_string()))?;
         written += buf.len() as u64;
+        tokio::time::sleep_until(crate::limite::COLA.cobrar(buf.len())).await;
 
         if last_emit.elapsed() >= PROGRESS_INTERVAL {
             let secs = start.elapsed().as_secs_f64().max(0.001);
