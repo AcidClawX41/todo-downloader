@@ -13770,7 +13770,7 @@ fn extract_ffmpeg(zip_path: &std::path::Path, dest_dir: &std::path::Path) -> any
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        let name = entry.name().to_ascii_lowercase();
+        let name = entry.name().map(|n| n.to_ascii_lowercase()).unwrap_or_default();
         let wanted = name.ends_with("/bin/ffmpeg.exe") || name.ends_with("/bin/ffprobe.exe");
         if !wanted {
             continue;
