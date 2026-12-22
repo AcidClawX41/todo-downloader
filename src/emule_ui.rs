@@ -648,16 +648,18 @@ impl App {
             .column(Column::exact(26.0))
             .column(Column::remainder().at_least(200.0).clip(true))
             .column(Column::exact(90.0))
-            .column(Column::exact(90.0))
-            .column(Column::exact(90.0))
+            .column(Column::exact(80.0))
+            .column(Column::exact(80.0))
+            .column(Column::exact(64.0))
             .column(Column::exact(44.0))
             .header(24.0, |mut h| {
                 for c in [
                     "",
                     msg_lang("ARCHIVO", "FILE"),
                     msg_lang("TAMAÑO", "SIZE"),
-                    msg_lang("FUENTES", "SOURCES"),
-                    msg_lang("ENTERAS", "COMPLETE"),
+                    msg_lang("SEMILLAS", "SEEDERS"),
+                    msg_lang("CLIENTES", "LEECHERS"),
+                    "TOTAL",
                     "",
                 ] {
                     h.col(|ui| {
@@ -690,12 +692,19 @@ impl App {
                     fila.col(|ui| {
                         ui.label(RichText::new(fmt_size(h.bytes as f64)).size(12.0).color(MUTED()));
                     });
-                    fila.col(|ui| {
-                        ui.label(RichText::new(h.fuentes.to_string()).size(12.0).color(if h.fuentes > 4 { GREEN() } else { AMBER() }));
-                    });
-                    fila.col(|ui| {
-                        ui.label(RichText::new(h.completas.to_string()).size(12.0).color(if h.completas > 0 { GREEN() } else { MUTED() }));
-                    });
+                    let ayuda = i18n::emule_reparto(h.sin_saber as usize);
+                    let mut cifra = |n: Option<u32>, color| {
+                        fila.col(|ui| {
+                            let r = ui.label(RichText::new(n.map_or("—".into(), |n| n.to_string())).size(12.0).color(if n.unwrap_or(0) > 0 { color } else { MUTED() }));
+                            if h.sin_saber > 0 {
+                                r.on_hover_text(&ayuda);
+                            }
+                        });
+                    };
+                    let r = h.reparto();
+                    cifra(r.map(|r| r.0), GREEN());
+                    cifra(r.map(|r| r.1), CYAN());
+                    cifra(Some(h.fuentes), if h.fuentes > 4 { GREEN() } else { AMBER() });
                     fila.col(|ui| {
                         if vistas.iter().any(|v| v.hash == h.hash) {
                             ui.label("✅").on_hover_text(msg_lang("Está en Descargas", "It is in Downloads"));

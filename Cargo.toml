@@ -61,7 +61,7 @@ libc = "0.2"
 
 # El aviso al acabar la cola. Ya venía con tokio.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 # Solo para las pruebas: lee las fuentes que trae egui para comprobar que todo
 # símbolo de la interfaz tiene glifo. Ya venía en el árbol a través de epaint.

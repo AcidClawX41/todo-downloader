@@ -1,6 +1,11 @@
 <div align="center">
 
-# ⬇️ Todo Downloader
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/iconos/noche.svg">
+  <img src="assets/iconos/rojo.svg" width="160" alt="Todo Downloader: a diamond arrow with a lightning bolt around it">
+</picture>
+
+# Todo Downloader
 
 **A lightweight, bloat-free desktop download manager.**
 Written in Rust. A single portable executable — no runtime, no Java, nothing to install.
@@ -111,6 +116,7 @@ and grew into something that handles 1000+ sites:
   downloaded, a notification at the end, and unzip.
 - **Safer**: keys in the system keyring, and engines checked by SHA-256.
 - **E-Hentai galleries** in the Profile grid.
+- **A new icon and a Night theme.**
 
 Details, limits and what has not been tried in the real world yet:
 [`RELEASE-NOTES-v2.0.0.md`](RELEASE-NOTES-v2.0.0.md).
@@ -505,7 +511,7 @@ Each download is compared with the SHA-256 its project or GitHub publishes, and 
 
 ### Interface
 
-- **Three themes**: *Classic* (dark with pink accent), *Sober* (slate grey, understated — for shared screens) and *Hot Pink* (vivid pink with soft background glows). Switchable instantly, no restart.
+- **Four themes**: *Classic* (dark with pink accent), *Night* (near-black and violet, with its own app icon), *Sober* (slate grey, understated — for shared screens) and *Hot Pink* (vivid pink with soft background glows). Switchable instantly, no restart.
 - **Custom background image** for the main panel, with independent **strength** and **gaussian blur** sliders. The sidebar deliberately stays solid so the menu is always readable.
 - Dark theme, sidebar navigation, stat cards and an animated *gloss* hover effect that picks up the active theme's accent.
 - **Thumbnails in the queue.** Posts captured from TikTok or Douyin show their cover art next to the filename, fetched lazily and only for rows actually on screen.
@@ -646,7 +652,7 @@ Being upfront about these:
 ## Architecture
 
 ```
-assets/           App icon (.ico embedded in the Windows .exe, .png for the window)
+assets/           App icons (.ico embedded in the Windows .exe; iconos/ for the window and menu), country table and flags
 build.rs          Embeds the icon and version metadata into the Windows binary
 src/
 ├── main.rs       UI (egui) + download engine (tokio/reqwest)
@@ -666,6 +672,7 @@ src/
 ├── torrents.rs   BitTorrent engine facade over librqbit (magnet + .torrent); torrents_ui.rs is the tab
 ├── emule.rs      eD2k search; emule/ is the client and emule_ui.rs the tab
 ├── paises.rs     Country and flag of an address, from a table inside the app
+├── icono.rs      The icon that goes with each theme
 ├── i18n.rs       EN/ES translations — adding languages is trivial
 ├── receiver.rs   Local HTTP receiver (Click'n'Load), 127.0.0.1 only
 ├── cola.rs       The queue on disk (SQLite): survives closing, a crash or a kill
