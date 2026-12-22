@@ -2,6 +2,31 @@
 
 Not released. Changes land here as they are finished.
 
+## The queue survives closing the app
+
+Until now the queue lived in memory: closing the app, or a crash, lost it. It is
+now saved as it changes, so it also survives a crash, a kill or a power cut.
+
+- On opening, everything pending is back in order. What was downloading comes
+  back **paused**; *Settings → Downloads* has a switch to carry on by itself.
+  Finished downloads are not kept.
+- Half-done downloads continue where they stopped, single or multi-connection,
+  **in the folder they started in** even if the setting changed meanwhile.
+- **Before continuing, the app checks the server still has the same file**
+  (size, `ETag`, `Last-Modified`). If it changed, it is downloaded whole, instead
+  of joining halves of two different files.
+- Closing the window now stops yt-dlp and gallery-dl. They used to keep running
+  on their own.
+- A second window says the first one owns the queue and leaves it alone. A
+  damaged queue file is set aside, not deleted, and the app says where.
+- The file (`cola.db`, in the app's data folder) can hold download cookies and
+  MEGA links with their key: on Linux and macOS only your user can read it.
+
+Three faults found on the way, all able to leave a broken file that looked fine:
+a multi-connection download closed in its first two seconds left a full-size
+file of zeros; its progress could be recorded before the data reached the disk;
+and leftovers of a deleted partial file could be applied to the next one.
+
 ## E-Hentai galleries in the Profile grid
 
 Paste a gallery (`e-hentai.org/g/<id>/<token>/`) into **Profile**: every page of
