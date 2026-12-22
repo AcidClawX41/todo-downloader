@@ -1,29 +1,82 @@
 //! Motor BitTorrent nativo (magnet + .torrent) sobre librqbit — By Eric V. Gramunt
 //!
 //! librqbit es un cliente BitTorrent en Rust puro (Apache-2.0), embebido como
-//! librería: DHT (para que los magnet funcionen sin tracker), trackers UDP/HTTP,
-//! uTP, PEX y UPnP para abrir el puerto en el router. No hay proceso externo ni
-//! Python — encaja con la filosofía «todo integrado» de la app.
+//! librería: DHT, trackers UDP/HTTP, uTP, PEX y UPnP. No hay proceso externo.
+//! Se usa una copia con cuatro cambios (ver `vendor/CAMBIOS.md`).
 //!
-//! Diseño deliberadamente aislado del resto del motor de descargas: los torrents
-//! tienen su propio ciclo de vida (enjambre, seeding, ratio) que no cabe en el
-//! modelo «una URL → un archivo» de la cola HTTP. Aquí se envuelve librqbit en
-//! una fachada mínima que la UI consulta cada frame.
-//!
-//! `stats()` de librqbit es SÍNCRONO (devuelve una instantánea), así que el
-//! progreso se lee directo en el pintado, sin canal de eventos.
+//! Los torrents tienen su propio ciclo de vida (enjambre, compartir, ratio),
+//! que no cabe en el modelo «una URL → un archivo» de la cola HTTP. Aquí se
+//! envuelve librqbit en una fachada mínima que la interfaz consulta cada frame
+//! (ver `torrents_ui.rs`): `stats()` es síncrono, sin canal de eventos.
 
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use librqbit::limits::LimitsConfig;
-use librqbit::{AddTorrent, AddTorrentOptions, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState};
+use librqbit::{
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, ListenerMode, ListenerOptions, ManagedTorrent,
+    Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState,
+};
+use serde::{Deserialize, Serialize};
 
 /// Texto en el idioma activo. Estos mensajes nacen dentro de tareas async, que
 /// no tienen acceso a los ajustes, de ahí el idioma global de `i18n`.
-fn m(es: &'static str, en: &'static str) -> &'static str {
-    if crate::i18n::lang() == crate::i18n::Lang::Es { es } else { en }
+use crate::msg_lang as m;
+
+/// Qué hacer con un torrent cuando ya está entero.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub enum AlTerminar {
+    Compartir,
+    /// Hasta haber subido tantas centésimas de lo que ocupa (100 = lo mismo).
+    Hasta(u32),
+    Parar,
+}
+
+/// Cómo se conecta el cliente. Cambiarlo exige volver a abrir la sesión.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Opciones {
+    /// Buscar a otros sin tracker. Lo que hace que un magnet suelto funcione,
+    /// y también lo que apunta tu dirección en una red pública.
+    pub dht: bool,
+    pub trackers: bool,
+    /// Anunciarse por la red local.
+    pub lan: bool,
+    /// Aceptar que otros se conecten a este ordenador.
+    pub entrantes: bool,
+    /// Pedir al router que abra el puerto.
+    pub upnp: bool,
+    /// 0 = el que dé el sistema.
+    pub puerto: u16,
+    /// Ir por el proxy de Ajustes, que ha de ser SOCKS5.
+    pub proxy: bool,
+    /// Nombre del adaptador de red de la VPN. Vacío = cualquiera.
+    pub adaptador: String,
+    /// Direcciones que no se quieren ver: archivo o URL, en formato P2P.
+    pub bloqueo: String,
+    pub al_terminar: AlTerminar,
+}
+
+impl Default for Opciones {
+    fn default() -> Self {
+        Self {
+            dht: true,
+            trackers: true,
+            lan: false,
+            entrantes: true,
+            // Abrir puertos del router sin que nadie lo haya pedido, no.
+            upnp: false,
+            puerto: 0,
+            proxy: false,
+            adaptador: String::new(),
+            bloqueo: String::new(),
+            al_terminar: AlTerminar::Compartir,
+        }
+    }
 }
 
 /// Un torrent gestionado, tal como lo necesita la UI.
@@ -32,7 +85,7 @@ pub struct Handle {
     /// Identificador interno asignado por la app (para la lista de la UI)
     pub id: u64,
     /// Handle real de librqbit
-    pub inner: Arc<librqbit::ManagedTorrent>,
+    pub inner: Arc<ManagedTorrent>,
     /// Nombre mostrado (se rellena en cuanto se conocen los metadatos)
     pub name: String,
 }
@@ -44,12 +97,14 @@ pub struct Snapshot {
     pub progress: f32, // 0.0..=1.0
     pub downloaded: u64,
     pub total: u64,
+    /// Subido desde que se puso en marcha. El acumulado, en `Compartido`.
     pub uploaded: u64,
     pub finished: bool,
-    /// Peers conectados en este momento (0 si el torrent no está «vivo»).
-    /// BitTorrent no distingue seeders de leechers a nivel agregado sin
-    /// inspeccionar cada peer, así que se muestra el total conectado.
-    pub peers: usize,
+    /// Conectados ahora: los que lo tienen entero y los que no.
+    pub semillas: usize,
+    pub clientes: usize,
+    /// Bytes por segundo.
+    pub sube: f64,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -60,16 +115,38 @@ pub enum State {
     Error,
 }
 
+/// Otro ordenador del enjambre, conectado.
+pub struct Par {
+    pub direccion: String,
+    pub programa: String,
+    /// 1.0 = lo tiene entero: es una semilla.
+    pub tiene: f32,
+    /// Lo que nos ha mandado y lo que le hemos mandado.
+    pub bajado: u64,
+    pub subido: u64,
+    pub via: String,
+}
+
+/// Un archivo de dentro del torrent.
+pub struct Archivo {
+    /// Su número en el torrent.
+    pub n: usize,
+    pub nombre: String,
+    pub bytes: u64,
+    pub bajado: u64,
+    pub elegido: bool,
+}
+
 impl Handle {
     /// Lee el estado actual (barato y síncrono).
     pub fn snapshot(&self) -> Snapshot {
         let s = self.inner.stats();
         let total = s.total_bytes.max(1);
-        // Peers conectados: solo disponibles cuando el torrent está «vivo».
-        let peers = s.live.as_ref().map(|l| l.snapshot.peer_stats.live).unwrap_or(0);
+        let pares = self.pares();
+        let semillas = pares.iter().filter(|p| p.tiene >= 1.0).count();
         Snapshot {
             state: match s.state {
-                TorrentStatsState::Initializing => State::Initializing,
+                TorrentStatsState::Initializing { .. } => State::Initializing,
                 TorrentStatsState::Live => State::Live,
                 TorrentStatsState::Paused => State::Paused,
                 TorrentStatsState::Error => State::Error,
@@ -80,19 +157,92 @@ impl Handle {
             total: s.total_bytes,
             uploaded: s.uploaded_bytes,
             finished: s.finished,
-            peers,
+            semillas,
+            clientes: pares.len() - semillas,
+            sube: s.live.as_ref().map_or(0.0, |l| l.upload_speed.mbps * 1024.0 * 1024.0),
         }
     }
 
     /// Nombre real del torrent si ya se conocen los metadatos, o el provisional.
     pub fn display_name(&self) -> String {
-        // El nombre definitivo aparece en los metadatos una vez resueltos.
-        let n = self.inner.name();
-        match n {
-            Some(name) if !name.is_empty() => name,
-            _ => self.name.clone(),
-        }
+        self.inner.name().filter(|n| !n.is_empty()).unwrap_or_else(|| self.name.clone())
     }
+
+    pub fn hash(&self) -> String {
+        self.inner.info_hash().as_string()
+    }
+
+    /// Con quién está conectado ahora mismo.
+    pub fn pares(&self) -> Vec<Par> {
+        let Some(vivo) = self.inner.live() else { return Vec::new() };
+        // Si los dos se llaman a la vez quedan dos conexiones con el mismo, y
+        // contarlas aparte diría que hay el doble de gente. Primero la que
+        // hicimos nosotros: en la otra, el puerto no es el suyo.
+        let mut conexiones: Vec<_> = vivo.per_peer_stats_snapshot(Default::default()).peers.into_iter().collect();
+        conexiones.sort_by_key(|(_, p)| p.counters.incoming_connections > 0);
+        let mut v: Vec<Par> = Vec::with_capacity(conexiones.len());
+        let mut visto: HashMap<String, usize> = HashMap::new();
+        for (direccion, p) in conexiones {
+            let quien = p.peer_id.unwrap_or_else(|| direccion.clone());
+            if let Some(ya) = visto.get(&quien).and_then(|i| v.get_mut(*i)) {
+                ya.bajado += p.counters.fetched_bytes;
+                ya.subido += p.counters.uploaded_bytes;
+                ya.tiene = ya.tiene.max(p.have.unwrap_or(0.0));
+                continue;
+            }
+            visto.insert(quien, v.len());
+            v.push(Par {
+                direccion,
+                programa: p.client_name.unwrap_or_default(),
+                tiene: p.have.unwrap_or(0.0),
+                bajado: p.counters.fetched_bytes,
+                subido: p.counters.uploaded_bytes,
+                via: p.conn_kind.map(|k| k.to_string().to_uppercase()).unwrap_or_default(),
+            });
+        }
+        // Por dirección: ordenar por velocidad haría bailar la lista.
+        v.sort_by(|a, b| a.direccion.cmp(&b.direccion));
+        v
+    }
+
+    /// Por nombre, que es como se busca uno; dentro del torrent van en el orden
+    /// en que los puso quien lo hizo.
+    pub fn archivos(&self) -> Vec<Archivo> {
+        let progreso = self.inner.stats().file_progress;
+        let elegidos = self.inner.only_files();
+        let mut v: Vec<Archivo> = self
+            .inner
+            .with_metadata(|m| {
+                m.file_infos
+                    .iter()
+                    .enumerate()
+                    // Los de relleno solo cuadran el tamaño de las piezas.
+                    .filter(|(_, f)| !f.attrs.padding)
+                    .map(|(n, f)| Archivo {
+                        n,
+                        nombre: f.relative_filename.to_string_lossy().into_owned(),
+                        bytes: f.len,
+                        bajado: progreso.get(n).copied().unwrap_or(0),
+                        elegido: elegidos.as_ref().is_none_or(|e| e.contains(&n)),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        por_nombre(&mut v);
+        v
+    }
+}
+
+fn por_nombre(v: &mut [Archivo]) {
+    v.sort_by_cached_key(|a| a.nombre.to_lowercase());
+}
+
+/// Lo que hay dentro de un torrent que todavía no se ha añadido.
+pub struct Contenido {
+    pub nombre: String,
+    pub archivos: Vec<Archivo>,
+    bytes: Vec<u8>,
+    vistos: Vec<SocketAddr>,
 }
 
 /// Fachada del cliente BitTorrent. Se crea de forma perezosa (la primera vez
@@ -102,7 +252,7 @@ pub struct Client {
 }
 
 /// Límites de velocidad en KiB/s (0 = sin límite), como los guarda la app.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Limits {
     pub download_kbps: u32,
     pub upload_kbps: u32,
@@ -111,85 +261,244 @@ pub struct Limits {
 impl Limits {
     fn to_config(self) -> LimitsConfig {
         let bps = |kb: u32| NonZeroU32::new(kb.saturating_mul(1024));
-        LimitsConfig {
-            download_bps: bps(self.download_kbps),
-            upload_bps: bps(self.upload_kbps),
-        }
+        LimitsConfig { download_bps: bps(self.download_kbps), upload_bps: bps(self.upload_kbps) }
     }
 }
 
+/// Adaptadores de red con conexión, para elegir el de la VPN.
+pub fn adaptadores() -> Vec<String> {
+    use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
+    let util = |a: &Addr| match a.ip() {
+        // Las de «no hay red» que se pone el propio sistema.
+        IpAddr::V4(i) => !i.is_link_local() && !i.is_unspecified(),
+        IpAddr::V6(i) => !i.is_unicast_link_local() && !i.is_unspecified(),
+    };
+    let mut v: Vec<String> = NetworkInterface::show()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| !i.internal && i.addr.iter().any(util))
+        .map(|i| i.name)
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// ¿Se puede usar la red? Sin adaptador elegido, siempre.
+pub fn hay_vpn(adaptador: &str) -> bool {
+    adaptador.is_empty() || adaptadores().iter().any(|a| a == adaptador)
+}
+
+/// Espera a que el adaptador esté (o deje de estar).
+pub async fn esperar_vpn(adaptador: &str, que_este: bool) {
+    while hay_vpn(adaptador) != que_este {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+fn opciones_de_sesion(o: &Opciones, limits: Limits, proxy: Option<String>, solo_v4: bool) -> SessionOptions {
+    let comodin: IpAddr = if solo_v4 { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+    let con_proxy = proxy.is_some();
+    SessionOptions {
+        // Un SOCKS5 solo lleva TCP. Lo que va por UDP (DHT, uTP, red local) o
+        // llega de fuera saldría sin él y enseñaría la dirección de verdad.
+        dht: (o.dht && !con_proxy).then(Default::default),
+        disable_local_service_discovery: !o.lan || con_proxy,
+        listen: (o.entrantes && !con_proxy).then(|| ListenerOptions {
+            mode: ListenerMode::TcpAndUtp,
+            listen_addr: (comodin, o.puerto).into(),
+            enable_upnp_port_forwarding: o.upnp,
+            ipv4_only: solo_v4,
+            ..Default::default()
+        }),
+        connect: Some(ConnectionOptions { proxy_url: proxy, ..Default::default() }),
+        disable_trackers: !o.trackers,
+        // En Windows el motor no sabe atarse a un adaptador; ahí queda la
+        // vigilancia, que cierra la sesión si desaparece.
+        bind_device_name: (!cfg!(windows) && !o.adaptador.is_empty()).then(|| o.adaptador.clone()),
+        blocklist_url: (!o.bloqueo.trim().is_empty()).then(|| url_de_lista(o.bloqueo.trim())),
+        ratelimits: limits.to_config(),
+        ipv4_only: solo_v4,
+        ..Default::default()
+    }
+}
+
+/// La lista de bloqueo puede ser una dirección o un archivo del ordenador.
+fn url_de_lista(t: &str) -> String {
+    if t.starts_with("http://") || t.starts_with("https://") {
+        return t.into();
+    }
+    reqwest::Url::from_file_path(t).map_or_else(|_| t.into(), Into::into)
+}
+
 impl Client {
-    /// Crea la sesión (arranca DHT, escucha en el puerto) con la carpeta base y
-    /// los límites de velocidad elegidos por el usuario. Operación async.
+    /// Crea la sesión con la carpeta base y lo que haya elegido el usuario.
     ///
     /// `memoria` es la carpeta donde se recuerdan los torrents entre sesiones;
     /// los que hubiera vuelven solos (ver `recordados`). `None` = no recordar.
-    pub async fn new(download_dir: PathBuf, limits: Limits, memoria: Option<PathBuf>) -> anyhow::Result<Self> {
+    pub async fn new(
+        download_dir: PathBuf,
+        limits: Limits,
+        o: Opciones,
+        proxy: Option<String>,
+        memoria: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
+        // El motor lleva su propio TLS y hay que decirle con qué cifrar. Falla
+        // si ya se le había dicho, y no importa.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         tokio::fs::create_dir_all(&download_dir).await.ok();
-        let opts = SessionOptions {
-            ratelimits: limits.to_config(),
-            fastresume: memoria.is_some(),
-            persistence: memoria.map(|folder| SessionPersistenceConfig::Json { folder: Some(folder) }),
-            ..Default::default()
-        };
+        // Hay equipos con IPv6 apagado del todo, y ahí ni escuchar deja.
+        let solo_v4 = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).is_err();
+        let mut opts = opciones_de_sesion(&o, limits, proxy, solo_v4);
+        opts.fastresume = memoria.is_some();
+        opts.persistence = memoria.map(|folder| SessionPersistenceConfig::Json { folder: Some(folder) });
         let session = Session::new_with_opts(download_dir, opts).await?;
         Ok(Self { session })
     }
 
     /// Los torrents que han vuelto de la sesión anterior, en su orden.
-    pub fn recordados(&self) -> Vec<Arc<librqbit::ManagedTorrent>> {
+    pub fn recordados(&self) -> Vec<Arc<ManagedTorrent>> {
         let mut v: Vec<_> = self.session.with_torrents(|t| t.map(|(id, h)| (id, h.clone())).collect());
         v.sort_by_key(|(id, _)| *id);
         v.into_iter().map(|(_, h)| h).collect()
     }
 
-    /// Añade un magnet, una URL http(s) a un .torrent, o una ruta local .torrent.
-    /// `output_folder` fija la carpeta de destino de ESTE torrent (opcional).
-    /// Devuelve el handle de librqbit; el `id` lo asigna quien llama.
-    pub async fn add(
-        &self,
-        source: &str,
-        output_folder: Option<String>,
-    ) -> anyhow::Result<Arc<librqbit::ManagedTorrent>> {
+    pub fn puerto(&self) -> Option<u16> {
+        self.session.listen_addr().map(|a| a.port())
+    }
+
+    /// Cuántos rangos de direcciones bloquea la lista.
+    pub fn bloqueados(&self) -> usize {
+        self.session.blocklist.len()
+    }
+
+    /// Cambia la velocidad sin tocar lo que está en marcha.
+    pub fn limitar(&self, l: Limits) {
+        let c = l.to_config();
+        self.session.ratelimits.set_download_bps(c.download_bps);
+        self.session.ratelimits.set_upload_bps(c.upload_bps);
+    }
+
+    /// Mira qué hay dentro sin bajar nada. Con un magnet hay que encontrar
+    /// antes a alguien que lo tenga, y eso puede no acabar nunca.
+    ///
+    /// Admite un magnet, una URL http(s) a un .torrent, o una ruta local.
+    pub async fn mirar(&self, source: &str) -> anyhow::Result<Contenido> {
         let src = source.trim();
         let add = if src.starts_with("magnet:") || src.starts_with("http://") || src.starts_with("https://") {
             AddTorrent::from_url(src)
         } else {
-            // Ruta local a un archivo .torrent
-            let bytes = tokio::fs::read(src).await?;
-            AddTorrent::from_bytes(bytes)
+            AddTorrent::from_bytes(tokio::fs::read(src).await?)
         };
-        let resp = self
-            .session
-            .add_torrent(
-                add,
-                Some(AddTorrentOptions {
-                    overwrite: true,
-                    output_folder,
-                    ..Default::default()
-                }),
-            )
-            .await?;
-        resp.into_handle().ok_or_else(|| {
-            anyhow::anyhow!(m(
-                "no se pudo iniciar el torrent (¿lista solo?)",
-                "could not start the torrent (list-only?)",
-            ))
+        let o = AddTorrentOptions { list_only: true, ..Default::default() };
+        let AddTorrentResponse::ListOnly(r) = self.session.add_torrent(add, Some(o)).await? else {
+            anyhow::bail!(m("no se pudo leer el torrent", "could not read the torrent"));
+        };
+        let mut archivos: Vec<Archivo> = r
+            .info
+            .iter_file_details()
+            .enumerate()
+            .filter(|(_, f)| !f.attrs().padding)
+            .map(|(n, f)| Archivo {
+                n,
+                nombre: f.filename.to_string(),
+                bytes: f.len,
+                bajado: 0,
+                elegido: r.only_files.as_ref().is_none_or(|e| e.contains(&n)),
+            })
+            .collect();
+        por_nombre(&mut archivos);
+        Ok(Contenido {
+            nombre: r.info.name().map(|n| n.to_string()).unwrap_or_default(),
+            archivos,
+            bytes: r.torrent_bytes.to_vec(),
+            vistos: r.seen_peers,
         })
     }
 
-    pub async fn pause(&self, h: &Arc<librqbit::ManagedTorrent>) {
+    /// Lo añade y empieza. `carpeta` es el destino de ESTE torrent.
+    pub async fn add(&self, c: Contenido, carpeta: String) -> anyhow::Result<Arc<ManagedTorrent>> {
+        let elegidos: Vec<usize> = c.archivos.iter().filter(|a| a.elegido).map(|a| a.n).collect();
+        let o = AddTorrentOptions {
+            overwrite: true,
+            output_folder: Some(carpeta),
+            only_files: (elegidos.len() < c.archivos.len()).then_some(elegidos),
+            initial_peers: Some(c.vistos),
+            ..Default::default()
+        };
+        let r = self.session.add_torrent(AddTorrent::from_bytes(c.bytes), Some(o)).await?;
+        r.into_handle().ok_or_else(|| anyhow::anyhow!(m("no se pudo iniciar el torrent", "could not start the torrent")))
+    }
+
+    pub async fn elegir_archivos(&self, h: &Arc<ManagedTorrent>, elegidos: Vec<usize>) -> anyhow::Result<()> {
+        self.session.update_only_files(h, &elegidos.into_iter().collect()).await
+    }
+
+    pub async fn pause(&self, h: &Arc<ManagedTorrent>) {
         let _ = self.session.pause(h).await;
     }
 
-    pub async fn resume(&self, h: &Arc<librqbit::ManagedTorrent>) {
+    pub async fn resume(&self, h: &Arc<ManagedTorrent>) {
         let _ = self.session.unpause(h).await;
     }
 
     /// Elimina el torrent de la sesión. `delete_files` decide si borra lo bajado.
-    pub async fn remove(&self, h: &Arc<librqbit::ManagedTorrent>, delete_files: bool) {
-        let id = h.id();
-        let _ = self.session.delete(id.into(), delete_files).await;
+    pub async fn remove(&self, h: &Arc<ManagedTorrent>, delete_files: bool) {
+        let _ = self.session.delete(h.id().into(), delete_files).await;
+    }
+
+    /// Corta toda conexión, DHT incluida. Lo recordado no cambia: al volver a
+    /// abrir, lo que bajaba sigue bajando.
+    pub async fn parar(&self) {
+        self.session.stop().await;
+    }
+}
+
+/// Cuánto se ha compartido de cada torrent, contando otras veces que se abrió
+/// la aplicación: el motor empieza de cero cada vez que se pausa.
+#[derive(Default)]
+pub struct Compartido {
+    ruta: Option<PathBuf>,
+    total: HashMap<String, u64>,
+    visto: HashMap<String, u64>,
+    sin_guardar: bool,
+}
+
+impl Compartido {
+    pub fn abrir(ruta: Option<PathBuf>) -> Self {
+        let total = ruta.as_ref().and_then(|r| serde_json::from_slice(&std::fs::read(r).ok()?).ok()).unwrap_or_default();
+        Self { ruta, total, ..Default::default() }
+    }
+
+    /// Suma lo que marque ahora el contador del motor y devuelve el total.
+    pub fn sumar(&mut self, hash: &str, contador: u64) -> u64 {
+        let antes = self.visto.insert(hash.into(), contador).unwrap_or(0);
+        // Si marca menos, se ha pausado y ha vuelto a empezar.
+        let nuevo = if contador >= antes { contador - antes } else { contador };
+        if nuevo == 0 {
+            return self.total.get(hash).copied().unwrap_or(0);
+        }
+        self.sin_guardar = true;
+        let t = self.total.entry(hash.into()).or_default();
+        *t += nuevo;
+        *t
+    }
+
+    pub fn olvidar(&mut self, hash: &str) {
+        self.visto.remove(hash);
+        self.sin_guardar |= self.total.remove(hash).is_some();
+    }
+
+    pub fn guardar(&mut self) {
+        if !std::mem::take(&mut self.sin_guardar) {
+            return;
+        }
+        if let (Some(r), Ok(j)) = (&self.ruta, serde_json::to_vec(&self.total)) {
+            let tmp = r.with_extension("tmp");
+            if std::fs::write(&tmp, j).is_ok() {
+                let _ = std::fs::rename(&tmp, r);
+            }
+        }
     }
 }
 
@@ -225,46 +534,79 @@ pub fn preparar_memoria(carpeta: &Path, en_pausa: bool) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    fn limites() -> Limits {
-        Limits::default()
+    /// Sin salir de este ordenador.
+    fn cerrado() -> Opciones {
+        Opciones { dht: false, ..Default::default() }
     }
 
-    /// Un torrent de un archivo que ya está en disco: no hace falta red.
-    async fn torrent_local(dir: &Path) -> PathBuf {
-        let datos = dir.join("hola.bin");
-        std::fs::write(&datos, vec![7u8; 300_000]).unwrap();
-        let t = librqbit::create_torrent(&datos, Default::default()).await.unwrap();
-        let ruta = dir.join("hola.torrent");
+    fn carpeta(nombre: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("td-torrents-{nombre}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Un torrent de lo que ya está en `que`, dejado al lado.
+    async fn torrent_de(que: &Path, trackers: Vec<String>) -> String {
+        let o = librqbit::CreateTorrentOptions { trackers, piece_length: Some(65536), ..Default::default() };
+        let t = librqbit::create_torrent(que, o, &librqbit::spawn_utils::BlockingSpawner::new(1)).await.unwrap();
+        let ruta = que.with_extension("torrent");
         std::fs::write(&ruta, t.as_bytes().unwrap()).unwrap();
-        ruta
+        ruta.to_string_lossy().into_owned()
+    }
+
+    async fn cliente(dir: &Path, l: Limits, o: Opciones, proxy: Option<String>) -> Client {
+        Client::new(dir.to_path_buf(), l, o, proxy, None).await.unwrap()
+    }
+
+    fn local(c: &Client) -> SocketAddr {
+        (Ipv4Addr::LOCALHOST, c.puerto().unwrap()).into()
+    }
+
+    async fn hasta(que: &str, mut f: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no ha pasado: {que}");
+    }
+
+    fn handle(inner: Arc<ManagedTorrent>) -> Handle {
+        Handle { id: 0, inner, name: String::new() }
+    }
+
+    fn texto(d: &Path) -> String {
+        d.to_string_lossy().into_owned()
     }
 
     #[test]
     fn los_torrents_vuelven_en_pausa_y_los_quitados_no() {
-        let dir = std::env::temp_dir().join(format!("td-torrents-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = carpeta("memoria");
         let memoria = dir.join("memoria");
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let t = torrent_local(&dir).await;
-            let salida = Some(dir.to_string_lossy().into_owned());
+            std::fs::write(dir.join("hola.bin"), vec![7u8; 300_000]).unwrap();
+            let t = torrent_de(&dir.join("hola.bin"), vec![]).await;
+            let abrir = || Client::new(dir.clone(), Limits::default(), cerrado(), None, Some(memoria.clone()));
             {
-                let c = Client::new(dir.clone(), limites(), Some(memoria.clone())).await.unwrap();
+                let c = abrir().await.unwrap();
                 assert!(c.recordados().is_empty());
-                let h = c.add(t.to_str().unwrap(), salida).await.unwrap();
+                let h = c.add(c.mirar(&t).await.unwrap(), texto(&dir)).await.unwrap();
                 assert!(!h.is_paused());
-                c.session.stop().await;
+                c.parar().await;
             }
             assert_eq!(preparar_memoria(&memoria, true), 1);
-            let c = Client::new(dir.clone(), limites(), Some(memoria.clone())).await.unwrap();
+            let c = abrir().await.unwrap();
             let v = c.recordados();
             assert_eq!(v.len(), 1);
             assert!(v[0].is_paused());
             assert_eq!(v[0].name().as_deref(), Some("hola.bin"));
             c.remove(&v[0], false).await;
-            c.session.stop().await;
+            c.parar().await;
             assert_eq!(preparar_memoria(&memoria, true), 0);
             assert!(dir.join("hola.bin").exists());
         });
@@ -272,5 +614,189 @@ mod tests {
         assert_eq!(preparar_memoria(&memoria, true), 0);
         assert!(!memoria.join("session.json").exists() && memoria.join("session.json.danada").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Un enjambre de tres en este ordenador: uno lo tiene entero, otro solo
+    /// un archivo, y el tercero baja y mira quién es quién.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn se_distinguen_las_semillas_y_solo_baja_lo_elegido() {
+        let dir = carpeta("enjambre");
+        let origen = dir.join("cosas");
+        std::fs::create_dir_all(&origen).unwrap();
+        for (n, k) in [("a.bin", 1u32), ("b.bin", 3), ("c.bin", 7)] {
+            let d: Vec<u8> = (0..1_500_000u32).map(|i| (i.wrapping_mul(2654435761).rotate_left(9) ^ k) as u8).collect();
+            std::fs::write(origen.join(n), d).unwrap();
+        }
+        let t = torrent_de(&origen, vec![]).await;
+
+        let semilla = cliente(&dir, Limits::default(), cerrado(), None).await;
+        let hs = handle(semilla.add(semilla.mirar(&t).await.unwrap(), texto(&origen)).await.unwrap());
+        hasta("la semilla está entera", || hs.snapshot().finished).await;
+        assert!(hs.snapshot().state == State::Live);
+
+        let elegir = |mut c: Contenido, si: &[&str], a: SocketAddr| {
+            assert_eq!(c.archivos.iter().map(|a| a.nombre.as_str()).collect::<Vec<_>>(), ["a.bin", "b.bin", "c.bin"]);
+            c.archivos.iter_mut().for_each(|a| a.elegido = si.contains(&a.nombre.as_str()));
+            c.vistos = vec![a];
+            c
+        };
+        let medio = cliente(&dir, Limits::default(), cerrado(), None).await;
+        let c = elegir(medio.mirar(&t).await.unwrap(), &["a.bin"], local(&semilla));
+        let hm = handle(medio.add(c, texto(&dir.join("medio"))).await.unwrap());
+        hasta("el segundo termina el suyo", || hm.snapshot().finished).await;
+        assert!(std::fs::read(dir.join("medio/a.bin")).unwrap() == std::fs::read(origen.join("a.bin")).unwrap());
+        assert!(!hm.archivos()[2].elegido && hm.archivos()[2].bajado == 0);
+
+        // Despacio, para que dé tiempo a mirar.
+        let baja = cliente(&dir, Limits { download_kbps: 700, upload_kbps: 0 }, cerrado(), None).await;
+        let mut c = elegir(baja.mirar(&t).await.unwrap(), &["a.bin", "c.bin"], local(&semilla));
+        c.vistos.push(local(&medio));
+        let h = handle(baja.add(c, texto(&dir.join("baja"))).await.unwrap());
+        hasta("ve a los dos", || h.pares().len() == 2 && h.pares().iter().all(|p| p.tiene > 0.0)).await;
+        let v = h.pares();
+        let de = |a: SocketAddr| v.iter().find(|p| p.direccion.ends_with(&format!(":{}", a.port()))).unwrap();
+        assert_eq!(de(local(&semilla)).tiene, 1.0);
+        assert!((0.3..0.5).contains(&de(local(&medio)).tiene), "{}", de(local(&medio)).tiene);
+        assert!(!v[0].via.is_empty() && !v[0].programa.is_empty());
+        let s = h.snapshot();
+        assert_eq!((s.semillas, s.clientes), (1, 1));
+
+        // Cambiar de velocidad y de archivos sin parar.
+        baja.limitar(Limits::default());
+        baja.elegir_archivos(&h.inner, vec![0, 1, 2]).await.unwrap();
+        hasta("baja entero", || h.snapshot().finished && h.archivos().iter().all(|a| a.bajado == a.bytes)).await;
+        for n in ["a.bin", "b.bin", "c.bin"] {
+            assert!(std::fs::read(dir.join("baja").join(n)).unwrap() == std::fs::read(origen.join(n)).unwrap(), "{n}");
+        }
+        for c in [semilla, medio, baja] {
+            c.parar().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Un SOCKS5 mínimo, que cuenta a quién se conecta.
+    async fn socks() -> (u16, Arc<std::sync::Mutex<Vec<u16>>>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let puerto = l.local_addr().unwrap().port();
+        let vistos = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let v = vistos.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let v = v.clone();
+                tokio::spawn(async move {
+                    let mut b = [0u8; 10];
+                    s.read_exact(&mut b[..2]).await?;
+                    let n = usize::from(b[1]);
+                    s.read_exact(&mut b[..n]).await?;
+                    s.write_all(&[5, 0]).await?;
+                    s.read_exact(&mut b).await?;
+                    let p = u16::from_be_bytes([b[8], b[9]]);
+                    v.lock().unwrap().push(p);
+                    let mut fuera = tokio::net::TcpStream::connect(("127.0.0.1", p)).await?;
+                    s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+                    tokio::io::copy_bidirectional(&mut s, &mut fuera).await
+                });
+            }
+        });
+        (puerto, vistos)
+    }
+
+    /// Con proxy, NADA sale por su cuenta: ni a los trackers UDP, que es por
+    /// donde se escapan muchos clientes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_proxy_todo_va_por_el_proxy() {
+        let dir = carpeta("proxy");
+        std::fs::create_dir_all(dir.join("o")).unwrap();
+        std::fs::write(dir.join("o/x.bin"), vec![9u8; 400_000]).unwrap();
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tracker = format!("udp://{}/announce", udp.local_addr().unwrap());
+        let t = torrent_de(&dir.join("o/x.bin"), vec![tracker]).await;
+        let semilla = cliente(&dir, Limits::default(), Opciones { trackers: false, ..cerrado() }, None).await;
+        let hs = handle(semilla.add(semilla.mirar(&t).await.unwrap(), texto(&dir.join("o"))).await.unwrap());
+        hasta("la semilla está entera", || hs.snapshot().finished).await;
+
+        let (puerto, vistos) = socks().await;
+        let c = cliente(&dir, Limits::default(), Opciones::default(), Some(format!("socks5h://127.0.0.1:{puerto}"))).await;
+        assert!(c.puerto().is_none() && c.session.get_dht().is_none());
+        let mut q = c.mirar(&t).await.unwrap();
+        q.vistos = vec![local(&semilla)];
+        let h = handle(c.add(q, texto(&dir.join("b"))).await.unwrap());
+        hasta("baja por el proxy", || h.snapshot().finished).await;
+        assert!(vistos.lock().unwrap().contains(&semilla.puerto().unwrap()));
+        let mut b = [0u8; 64];
+        let espera = Duration::from_millis(1500);
+        assert!(tokio::time::timeout(espera, udp.recv(&mut b)).await.is_err(), "ha salido sin el proxy");
+
+        // Y sin proxy sí se le pregunta: la prueba de arriba no mira a ciegas.
+        let d = cliente(&dir, Limits::default(), cerrado(), None).await;
+        d.add(d.mirar(&t).await.unwrap(), texto(&dir.join("d"))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), udp.recv(&mut b)).await.expect("el tracker no recibe nada").unwrap();
+        for c in [semilla, c, d] {
+            c.parar().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Un enjambre con el que probar la aplicación a mano: tres semillas y dos
+    /// a medias, durante unos minutos, con el tracker de `TD_TRACKER`.
+    /// `TD_TRACKER=http://127.0.0.1:6969/announce cargo test -- --ignored enjambre_para_mirar`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn enjambre_para_mirar() {
+        let Ok(tracker) = std::env::var("TD_TRACKER") else { return };
+        let dir = std::env::temp_dir().join("td-enjambre");
+        let _ = std::fs::remove_dir_all(&dir);
+        let origen = dir.join("Fotos de prueba");
+        std::fs::create_dir_all(&origen).unwrap();
+        for n in 1..=6u32 {
+            let d: Vec<u8> = (0..20_000_000u32).map(|i| (i.wrapping_mul(2654435761).rotate_left(9) ^ n) as u8).collect();
+            std::fs::write(origen.join(format!("foto {n}.tif")), d).unwrap();
+        }
+        let t = torrent_de(&origen, vec![tracker]).await;
+        let mut todos = Vec::new();
+        for i in 0..5 {
+            let c = cliente(&dir, Limits { download_kbps: 0, upload_kbps: 900 }, cerrado(), None).await;
+            let mut q = c.mirar(&t).await.unwrap();
+            let donde = if i < 3 { origen.clone() } else { dir.join(format!("medio{i}")) };
+            if i >= 3 {
+                q.archivos.iter_mut().for_each(|a| a.elegido = a.nombre.as_str() < if i == 3 { "foto 2" } else { "foto 4" });
+            }
+            let h = c.add(q, texto(&donde)).await.unwrap();
+            todos.push((c, h));
+        }
+        println!("listo: {t}");
+        tokio::time::sleep(Duration::from_secs(600)).await;
+    }
+
+    #[test]
+    fn sin_el_adaptador_de_la_vpn_no_hay_red() {
+        assert!(hay_vpn(""));
+        assert!(!hay_vpn("Una VPN que no existe"));
+        assert!(adaptadores().iter().all(|a| hay_vpn(a)));
+    }
+
+    #[test]
+    fn lo_compartido_se_acumula_entre_pausas() {
+        let dir = carpeta("compartido");
+        let ruta = dir.join("compartido.json");
+        let mut c = Compartido::abrir(Some(ruta.clone()));
+        assert_eq!(c.sumar("a", 100), 100);
+        assert_eq!(c.sumar("a", 150), 150);
+        // Se pausa: el contador del motor vuelve a cero.
+        assert_eq!(c.sumar("a", 0), 150);
+        assert_eq!(c.sumar("a", 30), 180);
+        c.guardar();
+        let mut c = Compartido::abrir(Some(ruta));
+        assert_eq!(c.sumar("a", 20), 200);
+        c.olvidar("a");
+        assert_eq!(c.sumar("a", 0), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn la_lista_de_bloqueo_puede_ser_un_archivo() {
+        assert_eq!(url_de_lista("https://s.net/l.gz"), "https://s.net/l.gz");
+        #[cfg(unix)]
+        assert_eq!(url_de_lista("/tmp/mi lista.p2p"), "file:///tmp/mi%20lista.p2p");
     }
 }

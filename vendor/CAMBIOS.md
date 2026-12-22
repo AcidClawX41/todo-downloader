@@ -1,0 +1,21 @@
+# Cambios respecto a librqbit 9.1.0
+
+Copias de <https://crates.io/crates/librqbit/9.1.0> y
+<https://crates.io/crates/librqbit-tracker-comms/9.1.0> (Igor Katson, Apache-2.0;
+ver `LICENSE` en cada una), con estos cambios. En el código llevan el comentario «Todo Downloader».
+
+1. `PeerStats.have` y `PeerStats.peer_id`: qué parte del torrent tiene cada
+   cliente conectado, para distinguir las semillas de quienes todavía
+   descargan, y quién es, porque uno mismo puede estar conectado dos veces.
+2. Con proxy SOCKS5 no se usan los trackers UDP. Un SOCKS5 solo lleva TCP, y a
+   ellos se les hablaba directamente, enseñando la dirección de verdad.
+3. `rust-tls` usa `reqwest/rustls-no-provider` y `sha1-crypto-hash`: la
+   aplicación ya cifra con `ring` y el SHA-1 lo da el sistema, y traer además
+   `aws-lc` obligaba a compilar otra biblioteca en C.
+4. En `librqbit-tracker-comms`: si el equipo no tiene IPv6, usar IPv4. La
+   sesión entera no abría.
+
+Se han quitado `src/http_api`, `src/tests`, los ejemplos y la interfaz web, que
+la aplicación no usa.
+
+Para actualizar: copiar la versión nueva y volver a aplicar los cuatro.

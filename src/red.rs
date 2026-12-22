@@ -226,8 +226,8 @@ impl crate::App {
         }
         ui.label(
             RichText::new(msg_lang(
-                "Vale para las descargas que empiecen a partir de ahora, también las de yt-dlp y gallery-dl. No para cyberdrop-dl, y los torrents tienen el suyo en su pestaña. La clave se guarda sin cifrar con el resto de los ajustes. La aplicación nunca lo enciende por su cuenta.",
-                "It applies to downloads started from now on, including those of yt-dlp and gallery-dl. Not to cyberdrop-dl, and torrents have their own in their tab. The password is stored unencrypted with the other settings. The app never switches it on by itself.",
+                "Vale para las descargas que empiecen a partir de ahora, también las de yt-dlp y gallery-dl. No para cyberdrop-dl, y los torrents lo encienden aparte, en su pestaña. La clave se guarda sin cifrar con el resto de los ajustes. La aplicación nunca lo enciende por su cuenta.",
+                "It applies to downloads started from now on, including those of yt-dlp and gallery-dl. Not to cyberdrop-dl, and torrents switch it on separately, in their tab. The password is stored unencrypted with the other settings. The app never switches it on by itself.",
             ))
             .size(11.5)
             .color(MUTED()),
