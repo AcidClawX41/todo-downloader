@@ -237,8 +237,20 @@ macro_rules! pal {
 
 pal! {
     BG => bg, PANEL => panel, CARD => card, CARD_HOVER => card_hover,
-    ACCENT => accent, CYAN => cyan, TEXT => text, MUTED => muted,
+    ACCENT => accent, CYAN => cyan, TEXT => text, GRIS => muted,
     GREEN => green, AMBER => amber, RED => red,
+}
+
+thread_local! {
+    /// Mientras se pinta lo de dentro de un cristal (`App::cristal`).
+    static EN_CRISTAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lo secundario. Más claro sobre un cristal: encima de una foto, el gris de
+/// siempre se pierde.
+#[allow(non_snake_case)]
+fn MUTED() -> Color32 {
+    if EN_CRISTAL.get() { Color32::from_rgb(196, 203, 214) } else { GRIS() }
 }
 
 fn main() -> eframe::Result<()> {
@@ -3004,7 +3016,10 @@ struct App {
     /// Ancla del desplazamiento automático con el botón central del ratón
     autoscroll: Option<egui::Pos2>,
     /// Textura del fondo personalizado y ruta con la que se cargó
-    bg_texture: Option<egui::TextureHandle>,
+    bg_texture: Option<Fondo>,
+    /// Dónde se ha pintado en este fotograma, para que el cristal de encima
+    /// enseñe justo el trozo que tapa.
+    bg_rect: egui::Rect,
     bg_loaded_from: String,
     /// Imagen original en memoria: permite re-difuminar sin releer del disco
     bg_source: Option<image::DynamicImage>,
@@ -3019,7 +3034,7 @@ struct App {
     /// Cuándo toca el siguiente cambio.
     bg_cambio: Option<Instant>,
     /// La imagen que SALE durante el fundido.
-    bg_saliente: Option<egui::TextureHandle>,
+    bg_saliente: Option<Fondo>,
     /// Avance del fundido, 0.0 → 1.0. Fuera del fundido vale 1.0.
     bg_mezcla: f32,
     /// Hay una exploración de carpetas en marcha.
@@ -3351,6 +3366,7 @@ impl App {
             emule: Default::default(),
             autoscroll: None,
             bg_texture: None,
+            bg_rect: egui::Rect::NOTHING,
             bg_loaded_from: String::new(),
             bg_source: None,
             bg_dirty: false,
@@ -13797,7 +13813,7 @@ async fn install_ytdlp(client: reqwest::Client, tx: UnboundedSender<Ev>) {
 /// Se comparan NOMBRES de archivo, no rutas completas, porque el nombre del
 /// paquete cambia entre distribuciones pero el de la fuente no.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn buscar_cjk_linux() -> Option<Vec<u8>> {
+fn buscar_fuente_linux(patrones: &[&str]) -> Option<Vec<u8>> {
     const DIRS: &[&str] = &[
         "/usr/share/fonts/noto-cjk",        // Arch, Manjaro, Garuda
         "/usr/share/fonts/opentype/noto",   // Debian, Ubuntu
@@ -13809,16 +13825,6 @@ fn buscar_cjk_linux() -> Option<Vec<u8>> {
         "/usr/share/fonts/opentype",
         "/usr/share/fonts",
     ];
-    // Por orden de preferencia. Sans antes que Serif porque la interfaz es sans.
-    const PATRONES: &[&str] = &[
-        "notosanscjk",
-        "sourcehansans",
-        "wqy-microhei",
-        "wqy-zenhei",
-        "notoserifcjk",
-        "sourcehanserif",
-    ];
-
     // Un nivel de subdirectorios: suficiente para `/usr/share/fonts/<paquete>/`
     // sin recorrer el árbol entero, que en un sistema con muchas fuentes
     // instaladas costaría más que el arranque.
@@ -13837,7 +13843,7 @@ fn buscar_cjk_linux() -> Option<Vec<u8>> {
         }
     }
 
-    for patron in PATRONES {
+    for patron in patrones {
         for ruta in &candidatos {
             let Some(nombre) = ruta.file_name().and_then(|n| n.to_str()) else { continue };
             let n = nombre.to_ascii_lowercase();
@@ -13857,7 +13863,7 @@ fn buscar_cjk_linux() -> Option<Vec<u8>> {
 
 /// En Windows y macOS las rutas exactas bastan, así que no hay nada que buscar.
 #[cfg(not(all(unix, not(target_os = "macos"))))]
-fn buscar_cjk_linux() -> Option<Vec<u8>> {
+fn buscar_fuente_linux(_: &[&str]) -> Option<Vec<u8>> {
     None
 }
 
@@ -13868,48 +13874,58 @@ fn buscar_cjk_linux() -> Option<Vec<u8>> {
 ///   faltan a Ubuntu-Light y a las de emoji: →, ▸, ●, ▲, ↑, ↓. Sin ella salían
 ///   como un cuadrado salvo que la fuente CJK del sistema los tuviera, y ▸ no
 ///   lo tiene casi ninguna. No ocupa nada: ya va dentro del ejecutable.
-/// - Una **CJK** del sistema, si la hay, para el chino y el japonés.
-fn fuentes_de_la_app(cjk: Option<Vec<u8>>) -> egui::FontDefinitions {
+/// - Las **del sistema** que haya para el chino y el japonés, y para el coreano.
+fn fuentes_de_la_app(del_sistema: Vec<Vec<u8>>) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     fonts
         .families
         .entry(egui::FontFamily::Proportional)
         .or_default()
         .push("Hack".to_owned());
-    if let Some(data) = cjk {
-        fonts
-            .font_data
-            .insert("cjk".to_owned(), egui::FontData::from_owned(data));
+    for (i, data) in del_sistema.into_iter().enumerate() {
+        let nombre = format!("sistema{i}");
+        fonts.font_data.insert(nombre.clone(), egui::FontData::from_owned(data));
         // Como respaldo (al final): solo se usa para los glifos que falten
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts.families.entry(family).or_default().push("cjk".to_owned());
+            fonts.families.entry(family).or_default().push(nombre.clone());
         }
     }
     fonts
 }
 
-/// Carga una fuente del sistema con glifos CJK (chino/japonés/coreano).
+/// Carga las fuentes del sistema para el chino, el japonés y el coreano.
 /// Sin esto, los títulos de Douyin/TikTok en chino se ven como cuadrados «□».
 fn load_cjk_font(ctx: &egui::Context) {
-    // Rutas exactas: Windows y macOS instalan siempre las mismas.
-    const EXACTAS: &[&str] = &[
-        // Windows — .ttf primero por ser el formato más simple de parsear
-        "C:/Windows/Fonts/simhei.ttf",
-        "C:/Windows/Fonts/msyh.ttc",
-        "C:/Windows/Fonts/simsun.ttc",
-        "C:/Windows/Fonts/msgothic.ttc",
-        // macOS
-        "/System/Library/Fonts/PingFang.ttc",
-        "/Library/Fonts/Arial Unicode.ttf",
+    // De cada grupo, la primera que haya: rutas exactas (Windows y macOS
+    // instalan siempre las mismas) y, en Linux, trozos del nombre por orden de
+    // preferencia. Sans antes que Serif porque la interfaz es sans.
+    const GRUPOS: [(&[&str], &[&str]); 2] = [
+        (
+            &[
+                // Windows — .ttf primero por ser el formato más simple de parsear
+                "C:/Windows/Fonts/simhei.ttf",
+                "C:/Windows/Fonts/msyh.ttc",
+                "C:/Windows/Fonts/simsun.ttc",
+                "C:/Windows/Fonts/msgothic.ttc",
+                // macOS
+                "/System/Library/Fonts/PingFang.ttc",
+                "/Library/Fonts/Arial Unicode.ttf",
+            ],
+            &["notosanscjk", "sourcehansans", "wqy-microhei", "wqy-zenhei", "notoserifcjk", "sourcehanserif"],
+        ),
+        // El coreano va aparte: en Windows y macOS las de arriba no lo traen, y
+        // los nombres coreanos de eMule salían como «□□□».
+        (
+            &["C:/Windows/Fonts/malgun.ttf", "C:/Windows/Fonts/gulim.ttc", "/System/Library/Fonts/AppleSDGothicNeo.ttc"],
+            &["nanumgothic.ttf", "notosanskr", "unbatang", "undotum", "baekmuk"],
+        ),
     ];
-
-    let data = EXACTAS
+    let v = GRUPOS
         .iter()
-        .find_map(|p| std::fs::read(p).ok())
-        .or_else(buscar_cjk_linux);
-
-    // Siempre, haya CJK o no: el respaldo de Hack no depende de ella.
-    ctx.set_fonts(fuentes_de_la_app(data));
+        .filter_map(|(rutas, nombres)| rutas.iter().find_map(|p| std::fs::read(p).ok()).or_else(|| buscar_fuente_linux(nombres)))
+        .collect();
+    // Siempre, haya fuentes o no: el respaldo de Hack no depende de ellas.
+    ctx.set_fonts(fuentes_de_la_app(v));
 }
 
 /// Qué pinta detrás del panel principal.
@@ -14033,53 +14049,54 @@ fn load_bg_source(path: &str) -> Option<image::DynamicImage> {
 /// que no tiene sentido calcularlo a 1920 px (sería lentísimo, O(n) por píxel).
 /// Se reduce antes a 720 px y la GPU lo reescala con filtrado lineal: mismo
 /// resultado visual, una fracción del coste.
-fn make_bg_texture(
-    ctx: &egui::Context,
-    src: &image::DynamicImage,
-    blur: f32,
-) -> Option<egui::TextureHandle> {
-    let rgba = if blur > 0.1 {
-        let small = src
-            .resize(720, u32::MAX, image::imageops::FilterType::Triangle)
-            .to_rgba8();
-        image::imageops::blur(&small, blur)
-    } else {
-        src.to_rgba8()
+fn make_bg_texture(ctx: &egui::Context, src: &image::DynamicImage, blur: f32) -> Option<Fondo> {
+    let reducir = |ancho, sigma| {
+        let small = src.resize(ancho, u32::MAX, image::imageops::FilterType::Triangle).to_rgba8();
+        image::imageops::blur(&small, sigma)
     };
-    let (w, h) = rgba.dimensions();
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
-    Some(ctx.load_texture("bg_image", color, egui::TextureOptions::LINEAR))
+    let cargar = |rgba: image::RgbaImage| {
+        let (w, h) = rgba.dimensions();
+        (w > 0 && h > 0).then(|| {
+            let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
+            ctx.load_texture("bg_image", color, egui::TextureOptions::LINEAR)
+        })
+    };
+    Some(Fondo {
+        imagen: cargar(if blur > 0.1 { reducir(720, blur) } else { src.to_rgba8() })?,
+        // Siempre muy desenfocada, sea como sea la de detrás.
+        cristal: cargar(reducir(240, 5.0 + blur / 3.0))?,
+    })
 }
 
-/// Pinta la imagen de fondo cubriendo el rectángulo dado, **sin deformarla**.
+/// La imagen de fondo, y la misma muy desenfocada para verla tras un cristal.
+struct Fondo {
+    imagen: egui::TextureHandle,
+    cristal: egui::TextureHandle,
+}
+
+/// Qué parte de una imagen se ve al cubrir `rect` **sin deformarla**.
 ///
 /// Emula el `background-size: cover` de CSS: se recorta por el eje que sobra y
 /// se centra, así una foto apaisada en una ventana alta no sale estirada.
+fn uv_cubriendo(imagen: egui::Vec2, rect: egui::Rect) -> egui::Rect {
+    let img_ar = imagen.x / imagen.y.max(1.0);
+    let rect_ar = rect.width() / rect.height().max(1.0);
+    let parte = if img_ar > rect_ar { egui::vec2(rect_ar / img_ar, 1.0) } else { egui::vec2(1.0, img_ar / rect_ar) };
+    egui::Rect::from_center_size(egui::pos2(0.5, 0.5), parte)
+}
+
+/// De `uv`, que cubre `todo`, el trozo que cae en `parte`.
+fn uv_de_un_trozo(uv: egui::Rect, todo: egui::Rect, parte: egui::Rect) -> egui::Rect {
+    let p = |q: egui::Pos2| uv.lerp_inside((q - todo.min) / todo.size());
+    egui::Rect::from_min_max(p(parte.min), p(parte.max))
+}
+
+/// Pinta la imagen de fondo cubriendo el rectángulo dado, sin deformarla.
 fn paint_bg_image(ui: &egui::Ui, tex: &egui::TextureHandle, rect: egui::Rect, opacity: f32) {
     if opacity <= 0.001 || rect.width() < 1.0 || rect.height() < 1.0 {
         return;
     }
-    let ts = tex.size_vec2();
-    let img_ar = ts.x / ts.y.max(1.0);
-    let rect_ar = rect.width() / rect.height().max(1.0);
-
-    // UV recortado y centrado sobre el eje sobrante
-    let uv = if img_ar > rect_ar {
-        let frac = rect_ar / img_ar; // porción del ancho que se usa
-        egui::Rect::from_min_max(
-            egui::pos2((1.0 - frac) * 0.5, 0.0),
-            egui::pos2((1.0 + frac) * 0.5, 1.0),
-        )
-    } else {
-        let frac = img_ar / rect_ar; // porción del alto que se usa
-        egui::Rect::from_min_max(
-            egui::pos2(0.0, (1.0 - frac) * 0.5),
-            egui::pos2(1.0, (1.0 + frac) * 0.5),
-        )
-    };
+    let uv = uv_cubriendo(tex.size_vec2(), rect);
 
     // El tint blanco con alfa actúa como opacidad global de la imagen
     let tint = Color32::from_white_alpha((opacity.clamp(0.0, 1.0) * 255.0) as u8);
@@ -14192,6 +14209,49 @@ fn apply_theme(ctx: &egui::Context) {
 /// parecía que ya había algo escrito.
 fn pista_gris(texto: impl Into<String>) -> RichText {
     RichText::new(texto).color(MUTED())
+}
+
+impl App {
+    /// Un cristal esmerilado, para los listados: deja ver la imagen de fondo que tiene detrás,
+    /// desenfocada y oscurecida lo justo para que las letras se lean con
+    /// cualquier foto. Sin imagen de fondo, una tarjeta normal.
+    ///
+    /// egui no sabe desenfocar lo ya pintado. Se pinta de nuevo el trozo que
+    /// cae detrás, de una copia desenfocada al cargarla: no cuesta nada más.
+    fn cristal(&mut self, ui: &mut egui::Ui, margen: Margin, dentro: impl FnOnce(&mut Self, &mut egui::Ui)) {
+        let op = self.settings.bg_opacity;
+        let r = Rounding::same(12.0);
+        let marco = egui::Frame::none().rounding(r).inner_margin(margen);
+        if self.settings.bg_modo == ModoFondo::Ninguno || self.bg_texture.is_none() || op <= 0.001 {
+            marco.fill(CARD()).stroke(Stroke::new(1.0f32, CARD_HOVER())).show(ui, |ui| dentro(self, ui));
+            return;
+        }
+        // El tamaño no se sabe hasta tener lo de dentro, que va encima.
+        let detras = ui.painter().add(egui::Shape::Noop);
+        let rect = marco
+            .show(ui, |ui| {
+                let v = ui.visuals_mut();
+                v.faint_bg_color = Color32::from_black_alpha(48);
+                v.widgets.inactive.weak_bg_fill = Color32::from_rgba_premultiplied(30, 32, 36, 30);
+                let antes = EN_CRISTAL.replace(true);
+                dentro(self, ui);
+                EN_CRISTAL.set(antes);
+            })
+            .response
+            .rect;
+        let mut v = vec![egui::Shape::rect_filled(rect, r, BG())];
+        for (fondo, parte) in [(&self.bg_saliente, 1.0 - self.bg_mezcla), (&self.bg_texture, self.bg_mezcla)] {
+            let Some(f) = fondo else { continue };
+            let tinte = Color32::from_white_alpha(((op * parte).clamp(0.0, 1.0) * 255.0) as u8);
+            let mut s = egui::epaint::RectShape::filled(rect, r, tinte);
+            s.fill_texture_id = f.cristal.id();
+            s.uv = uv_de_un_trozo(uv_cubriendo(f.cristal.size_vec2(), self.bg_rect), self.bg_rect, rect);
+            v.push(s.into());
+        }
+        v.push(egui::Shape::rect_filled(rect, r, CARD().gamma_multiply(0.76)));
+        v.push(egui::Shape::rect_stroke(rect.shrink(0.5), r, Stroke::new(1.0f32, Color32::from_white_alpha(38))));
+        ui.painter().set(detras, egui::Shape::Vec(v));
+    }
 }
 
 fn card_frame() -> egui::Frame {
@@ -14585,15 +14645,16 @@ impl eframe::App for App {
                 // para que el menú se lea siempre.
                 if self.settings.bg_modo != ModoFondo::Ninguno {
                     let full = ui.max_rect().expand2(egui::vec2(22.0, 18.0)); // compensa el margen
+                    self.bg_rect = full;
                     let op = self.settings.bg_opacity;
                     // Durante un fundido se pintan las dos, con la opacidad
                     // repartida. La suma se mantiene constante, así que el
                     // fondo no parpadea a mitad de transición.
                     if let Some(sal) = &self.bg_saliente {
-                        paint_bg_image(ui, sal, full, op * (1.0 - self.bg_mezcla));
+                        paint_bg_image(ui, &sal.imagen, full, op * (1.0 - self.bg_mezcla));
                     }
                     if let Some(tex) = &self.bg_texture {
-                        paint_bg_image(ui, tex, full, op * self.bg_mezcla);
+                        paint_bg_image(ui, &tex.imagen, full, op * self.bg_mezcla);
                     }
                 }
 
@@ -18212,6 +18273,20 @@ mod tests {
     /// chino y japonés queda fuera: para eso se carga una fuente CJK del
     /// sistema (`load_cjk_font`).
     #[test]
+    fn el_cristal_ensena_el_trozo_de_fondo_que_tapa() {
+        let r = |x, y, w, h| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+        let todo = r(200.0, 0.0, 1000.0, 500.0);
+        // Una foto cuadrada en una ventana apaisada: se ve la mitad de su alto.
+        let uv = uv_cubriendo(egui::vec2(800.0, 800.0), todo);
+        assert_eq!(uv, egui::Rect::from_min_max(egui::pos2(0.0, 0.25), egui::pos2(1.0, 0.75)));
+        assert_eq!(uv_de_un_trozo(uv, todo, todo), uv);
+        let t = uv_de_un_trozo(uv, todo, r(700.0, 250.0, 500.0, 250.0));
+        assert_eq!(t, egui::Rect::from_min_max(egui::pos2(0.5, 0.5), egui::pos2(1.0, 0.75)));
+        // Y con una estrecha se recorta el ancho.
+        assert_eq!(uv_cubriendo(egui::vec2(400.0, 100.0), r(0.0, 0.0, 200.0, 100.0)).width(), 0.5);
+    }
+
+    #[test]
     fn los_simbolos_de_la_interfaz_existen_en_las_fuentes_de_egui() {
         use ab_glyph::Font as _;
         // Las fuentes que la aplicación usa de verdad, sin la CJK del sistema
@@ -18219,7 +18294,7 @@ mod tests {
         // con la que se pinta la interfaz. Antes se miraban todas las de egui,
         // Hack incluida, que entonces solo estaba en la monoespaciada: así
         // pasaron ▸ y → sin glifo en un texto normal.
-        let defs = fuentes_de_la_app(None);
+        let defs = fuentes_de_la_app(Vec::new());
         let fuentes: Vec<ab_glyph::FontRef<'_>> = defs.families[&egui::FontFamily::Proportional]
             .iter()
             .filter_map(|nombre| defs.font_data.get(nombre))
