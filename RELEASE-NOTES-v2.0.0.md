@@ -17,9 +17,9 @@ size. Tick the photos you want and queue them. No torrent involved.
   `cookies.txt`) the app downloads the original; without it, the copy the site
   shows, saved with its width in the name (`008_photo_1280px.webp`) so it cannot
   pass for the original. Photos that are already small have no such split.
-  **Downloading originals with a session has not been tested against a real
-  account yet**: `TD_EH_COOKIES=<cookies.txt> cargo test -- --ignored
-  ehentai_en_vivo --nocapture` checks it.
+  Some photos measure the same in both versions and only differ in compression
+  (938×1250: 114.6 KB shown, 621 KB original), so notices give the size too.
+  Checked with a real account on Windows.
 - What is queued is the photo's page, which does not expire; the image link,
   which does, is resolved when its turn comes. If the volunteer server behind it
   does not answer, another one is asked for.

@@ -20,9 +20,11 @@
 //! ella la de 1280, que se guarda con su anchura en el nombre para que no pase
 //! por el original.
 //!
-//! LO QUE NO SE HA PODIDO MEDIR: bajar un original con una sesión de verdad,
-//! porque donde se escribió esto no hay cuenta. `ehentai_en_vivo` lo
-//! prueba con un cookies.txt.
+//! CON SESIÓN lo comprobó el autor el mismo día, en Windows: el original llega
+//! (938×1250 y 621 KB, donde la web enseña 114,6 KiB). Esa foto tiene además
+//! las MISMAS medidas en las dos versiones, así que la reducida no se reconoce
+//! por la resolución: por eso los avisos dan también el peso.
+//! `ehentai_en_vivo` lo vuelve a probar con un cookies.txt.
 
 use regex::Regex;
 use serde_json::Value;
