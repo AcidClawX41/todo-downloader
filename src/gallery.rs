@@ -268,6 +268,41 @@ pub fn list_args_flujo(url: &str) -> Vec<String> {
     ]
 }
 
+/// Lo que Instagram dice de un perfil en su ficha (`…/usuario/info/`).
+#[derive(Debug, Default, PartialEq)]
+pub struct FichaInstagram {
+    pub publicaciones: Option<u64>,
+    pub privado: bool,
+    /// ¿Lo sigue la cuenta de la sesión? `None` si no lo dice.
+    pub lo_sigues: Option<bool>,
+}
+
+/// La ficha, de las líneas de `gallery-dl -j -o output.jsonl=true …/info/`.
+pub fn ficha_instagram(lineas: &[String]) -> Option<FichaInstagram> {
+    lineas.iter().find_map(|l| {
+        let v: Value = serde_json::from_str(l.trim()).ok()?;
+        let campos = v.as_array()?;
+        // 2 = «directorio», la única entrada que da ese extractor.
+        if campos.first()?.as_i64()? != 2 {
+            return None;
+        }
+        let u = campos.last()?.as_object()?;
+        // `count_media` lo pone gallery-dl, y vale 0 TAMBIÉN cuando no lo
+        // encuentra: un cero suyo no prueba nada. El de Instagram, sí.
+        let suyas = u.get("media_count").and_then(Value::as_u64);
+        let publicaciones = suyas.or_else(|| u.get("count_media").and_then(Value::as_u64).filter(|n| *n > 0));
+        Some(FichaInstagram {
+            publicaciones,
+            privado: u.get("is_private").and_then(Value::as_bool).unwrap_or(false),
+            lo_sigues: u
+                .get("friendship_status")
+                .and_then(|f| f.get("following"))
+                .or_else(|| u.get("followed_by_viewer"))
+                .and_then(Value::as_bool),
+        })
+    })
+}
+
 /// Resultado de listar: archivos y, en su caso, URLs que hay que seguir.
 #[derive(Debug, Default)]
 pub struct Listing {
@@ -862,6 +897,20 @@ pub fn is_browsable(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn la_ficha_de_instagram_distingue_cero_de_no_se_sabe() {
+        let f = |s: &str| ficha_instagram(&[s.to_string()]);
+        assert_eq!(
+            f(r#"[2, {"username":"a","media_count":312,"is_private":false,"friendship_status":{"following":false},"count_media":0}]"#),
+            Some(FichaInstagram { publicaciones: Some(312), privado: false, lo_sigues: Some(false) })
+        );
+        assert_eq!(f(r#"[2, {"media_count":0}]"#).unwrap().publicaciones, Some(0));
+        // El cero que rellena gallery-dl no es un dato.
+        assert_eq!(f(r#"[2, {"count_media":0,"is_private":true}]"#), Some(FichaInstagram { publicaciones: None, privado: true, lo_sigues: None }));
+        assert_eq!(f(r#"[-1, {"error":"NotFoundError","message":"x"}]"#), None);
+        assert_eq!(f("no es json"), None);
+    }
 
     /// Herramienta de diagnóstico: analiza un volcado REAL de `gallery-dl -j -o
     /// output.jsonl=true` y resume lo que vería la rejilla. No corre en la
