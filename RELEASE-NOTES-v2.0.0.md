@@ -128,6 +128,9 @@ With a background image, the eMule results and the eMule and Torrent downloads s
 on frosted glass: the picture shows through, blurred, and the text stays readable.
 Korean file names no longer show as empty boxes.
 
+The booru gallery now fills the window, with larger thumbnails that show each
+picture whole instead of squashed into a square.
+
 ## Notices
 
 - **A new version**: the app asks GitHub at most once a day and only tells you; it

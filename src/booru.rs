@@ -534,6 +534,13 @@ pub fn parse(json: &str) -> Result<Vec<Post>, String> {
     Ok(out)
 }
 
+/// La misma miniatura en 360 px, en los sitios que la tienen (los que usan el
+/// programa de Danbooru). En los demás, la de siempre.
+pub fn miniatura_grande(url: &str) -> String {
+    let suya = ["https://cdn.donmai.us/", "https://cdn.aibooru.download/"].iter().any(|h| url.starts_with(h));
+    if suya { url.replacen("/180x180/", "/360x360/", 1) } else { url.to_string() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -541,6 +548,13 @@ mod tests {
     /// El aviso de Cloudflare nombraba «danbooru.donmai.us» pasara lo que
     /// pasara. Buscando en AIBooru mandaba a por una cookie de otro dominio,
     /// que no vale: la `cf_clearance` va atada al sitio que la emitió.
+    #[test]
+    fn la_miniatura_grande_solo_donde_existe() {
+        assert_eq!(miniatura_grande("https://cdn.donmai.us/180x180/7e/64/a.jpg"), "https://cdn.donmai.us/360x360/7e/64/a.jpg");
+        let otra = "https://assets.yande.re/data/preview/11/22/a.jpg";
+        assert_eq!(miniatura_grande(otra), otra);
+    }
+
     #[test]
     fn cada_sitio_sabe_su_dominio() {
         let d: Vec<&str> = SITES.iter().map(|s| s.dominio()).collect();

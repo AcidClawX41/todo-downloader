@@ -9212,7 +9212,8 @@ async fn fetch_booru_thumb(
     // saber si era el CDN, el Referer o que no se llegaba a conectar.
     let mut motivo = String::new();
     for attempt in 0..2u32 {
-        let mut req = client.get(&url);
+        // Primero la grande, donde la haya; si falla, la de siempre.
+        let mut req = client.get(if attempt == 0 { booru::miniatura_grande(&url) } else { url.clone() });
         if !referer.is_empty() {
             req = req.header(reqwest::header::REFERER, referer);
         }
@@ -9265,7 +9266,8 @@ async fn fetch_booru_thumb(
 
     let img = tokio::task::spawn_blocking(move || {
         let im = image::load_from_memory(&bytes).ok()?;
-        let im = im.thumbnail(180, 180);
+        // Solo se encoge: `thumbnail` también agranda, y sería memoria tirada.
+        let im = if im.width().max(im.height()) > 360 { im.thumbnail(360, 360) } else { im };
         let rgba = im.to_rgba8();
         let (w, h) = rgba.dimensions();
         Some(egui::ColorImage::from_rgba_unmultiplied(
@@ -14222,7 +14224,7 @@ impl App {
         let op = self.settings.bg_opacity;
         let r = Rounding::same(12.0);
         let marco = egui::Frame::none().rounding(r).inner_margin(margen);
-        if self.settings.bg_modo == ModoFondo::Ninguno || self.bg_texture.is_none() || op <= 0.001 {
+        if !self.hay_fondo() {
             marco.fill(CARD()).stroke(Stroke::new(1.0f32, CARD_HOVER())).show(ui, |ui| dentro(self, ui));
             return;
         }
@@ -14252,6 +14254,28 @@ impl App {
         v.push(egui::Shape::rect_stroke(rect.shrink(0.5), r, Stroke::new(1.0f32, Color32::from_white_alpha(38))));
         ui.painter().set(detras, egui::Shape::Vec(v));
     }
+
+    fn hay_fondo(&self) -> bool {
+        self.settings.bg_modo != ModoFondo::Ninguno && self.bg_texture.is_some() && self.settings.bg_opacity > 0.001
+    }
+
+    /// Para un título suelto: cristal del tamaño del texto con imagen de fondo,
+    /// y sin ella el texto tal cual, sin tarjeta.
+    fn cristal_si_hay_fondo(&mut self, ui: &mut egui::Ui, dentro: impl FnOnce(&mut Self, &mut egui::Ui)) {
+        if self.hay_fondo() {
+            self.cristal(ui, Margin::symmetric(16.0, 10.0), dentro);
+        } else {
+            dentro(self, ui);
+        }
+    }
+}
+
+/// Columnas y ancho de cada miniatura para llenar `ancho` de lado a lado.
+fn rejilla_booru(ancho: f32) -> (usize, f32) {
+    const IDEAL: f32 = 200.0;
+    const APARTE: f32 = 22.0; // los dos márgenes de la ficha y el hueco entre fichas
+    let cols = (((ancho + 10.0) / (IDEAL + APARTE)).floor() as usize).max(1);
+    (cols, ((ancho + 10.0) / cols as f32 - APARTE).floor().max(60.0))
 }
 
 fn card_frame() -> egui::Frame {
@@ -16758,16 +16782,18 @@ impl App {
 
     fn booru_ui(&mut self, ui: &mut egui::Ui) {
         let lang = self.settings.lang;
-        ui.label(RichText::new(t(lang, "booru.title")).size(24.0).strong().color(Color32::WHITE));
-        ui.add_space(4.0);
-        ui.label(RichText::new(t(lang, "booru.subtitle")).color(MUTED()));
+        self.cristal_si_hay_fondo(ui, |_, ui| {
+            ui.label(RichText::new(t(lang, "booru.title")).size(24.0).strong().color(Color32::WHITE));
+            ui.add_space(4.0);
+            ui.label(RichText::new(t(lang, "booru.subtitle")).color(MUTED()));
+        });
         ui.add_space(14.0);
 
         let site = &booru::SITES[self.booru_site.min(booru::SITES.len() - 1)];
         let mut do_search = false;
 
         card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width().min(860.0));
+            ui.set_width(ui.available_width());
             // Selector de sitio
             ui.horizontal_wrapped(|ui| {
                 for (i, s) in booru::SITES.iter().enumerate() {
@@ -17147,7 +17173,7 @@ impl App {
         let mut set_all: Option<bool> = None;
         let mut page_delta: i32 = 0;
         card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width().min(860.0));
+            ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(i18n::booru_summary(lang, visible.len(), sel_count)).strong(),
@@ -17188,9 +17214,13 @@ impl App {
         ui.add_space(8.0);
 
         // Rejilla de miniaturas
-        const CELL: f32 = 150.0;
-        let avail = ui.available_width().min(880.0);
-        let cols = ((avail / (CELL + 10.0)).floor() as usize).max(1);
+        let (cols, celda) = rejilla_booru(ui.available_width() - ui.spacing().scroll.allocated_width());
+        let caja = egui::vec2(celda, (celda * 1.3).round());
+        // Lo que quede de ventana, menos el botón de abajo. Se mide desde el
+        // principio de la página y no desde el cursor: al bajar la página, el
+        // cursor sube, y la rejilla crecería sin fin.
+        let gastado = ui.cursor().top() - ui.min_rect().top();
+        let alto = (ui.clip_rect().height() - gastado - 82.0).max(340.0);
         let client = self.client.clone();
         let tx = self.tx.clone();
         let rt = self.rt.handle().clone();
@@ -17198,7 +17228,8 @@ impl App {
         let mut toggle: Option<usize> = None;
 
         egui::ScrollArea::vertical()
-            .max_height(520.0)
+            .id_source("booru_rejilla")
+            .max_height(alto)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Grid::new("booru_grid").spacing([10.0, 10.0]).show(ui, |ui| {
@@ -17229,25 +17260,19 @@ impl App {
                             ))
                             .inner_margin(Margin::same(6.0))
                             .show(ui, |ui| {
-                                ui.set_width(CELL);
+                                ui.set_width(celda);
                                 ui.vertical(|ui| {
-                                    let resp = if let Some(tex) = self.booru_thumbs.get(&p.id) {
-                                        let ts = tex.size_vec2();
-                                        let h = (CELL / ts.x.max(1.0) * ts.y).min(CELL);
-                                        ui.add(
-                                            egui::Image::new(egui::load::SizedTexture::new(
-                                                tex.id(),
-                                                egui::vec2(CELL, h),
-                                            ))
+                                    // La imagen entera, sin deformarla: para
+                                    // elegir hay que verla como es.
+                                    let resp = ui.allocate_response(caja, egui::Sense::click());
+                                    ui.painter().rect_filled(resp.rect, Rounding::same(6.0), BG());
+                                    if let Some(tex) = self.booru_thumbs.get(&p.id) {
+                                        let ts = tex.size_vec2().max(egui::vec2(1.0, 1.0));
+                                        let cabe = ts * (caja / ts).min_elem();
+                                        egui::Image::new(egui::load::SizedTexture::new(tex.id(), cabe))
                                             .rounding(Rounding::same(6.0))
-                                            .sense(egui::Sense::click()),
-                                        )
-                                    } else {
-                                        ui.allocate_response(
-                                            egui::vec2(CELL, CELL * 0.7),
-                                            egui::Sense::click(),
-                                        )
-                                    };
+                                            .paint_at(ui, egui::Rect::from_center_size(resp.rect.center(), cabe));
+                                    }
                                     if resp.clicked() {
                                         toggle = Some(i);
                                     }
@@ -18272,6 +18297,16 @@ mod tests {
     /// carruseles de la rejilla, 🧹 en dos botones y ✓ en siete textos. Lo
     /// chino y japonés queda fuera: para eso se carga una fuente CJK del
     /// sistema (`load_cjk_font`).
+    #[test]
+    fn la_rejilla_de_boorus_llena_el_ancho_sin_pasarse() {
+        for ancho in [300.0f32, 700.0, 1030.0, 1750.0, 3400.0] {
+            let (cols, celda) = rejilla_booru(ancho);
+            let usado = cols as f32 * (celda + 12.0) + (cols - 1) as f32 * 10.0;
+            assert!(usado <= ancho && ancho - usado < 10.0 + cols as f32, "{ancho}: {cols} x {celda} = {usado}");
+        }
+        assert!(rejilla_booru(1750.0).0 >= 7);
+    }
+
     #[test]
     fn el_cristal_ensena_el_trozo_de_fondo_que_tapa() {
         let r = |x, y, w, h| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
