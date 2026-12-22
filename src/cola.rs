@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 
 /// Versión del formato. Una base de una versión MÁS NUEVA no se toca.
-const FORMATO: i64 = 1;
+const FORMATO: i64 = 2;
 
 /// En qué estaba una fila.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -82,6 +82,9 @@ pub struct Fila {
     pub audio: String,
     /// Carpeta en la que se empezó a bajar. Vacía = no se ha empezado.
     pub carpeta: String,
+    /// Ver `Calidad::clave`. Vacía = la de siempre.
+    pub calidad: String,
+    pub titulo: String,
 }
 
 impl Fila {
@@ -256,16 +259,25 @@ fn abrir_base(ruta: &Path) -> Result<Connection, Problema> {
     if salud != "ok" {
         return Err(Problema::Danada);
     }
-    con.execute_batch(&format!(
+    con.execute_batch(
         "CREATE TABLE IF NOT EXISTS cola (
             id INTEGER PRIMARY KEY, nombre TEXT NOT NULL, url TEXT NOT NULL, pagina TEXT NOT NULL,
             autor TEXT NOT NULL, motor TEXT NOT NULL, bytes INTEGER NOT NULL, bajado INTEGER NOT NULL,
             estado INTEGER NOT NULL, error TEXT NOT NULL, error_completo TEXT NOT NULL,
             portada TEXT NOT NULL, cookie TEXT NOT NULL, num_en_post INTEGER NOT NULL,
-            audio TEXT NOT NULL, carpeta TEXT NOT NULL
-        );
-        PRAGMA user_version = {FORMATO};"
-    ))?;
+            audio TEXT NOT NULL, carpeta TEXT NOT NULL,
+            calidad TEXT NOT NULL DEFAULT '', titulo TEXT NOT NULL DEFAULT ''
+        );",
+    )?;
+    // La primera versión no guardaba la calidad ni el título. En una sola
+    // operación: un corte a medias no puede dejar una columna sí y otra no.
+    let cambio = if version == 1 {
+        "ALTER TABLE cola ADD COLUMN calidad TEXT NOT NULL DEFAULT '';
+         ALTER TABLE cola ADD COLUMN titulo TEXT NOT NULL DEFAULT '';"
+    } else {
+        ""
+    };
+    con.execute_batch(&format!("BEGIN; {cambio} PRAGMA user_version = {FORMATO}; COMMIT;"))?;
     Ok(con)
 }
 
@@ -304,7 +316,7 @@ fn apartar(ruta: &Path) -> std::io::Result<PathBuf> {
 fn leer(con: &Connection) -> rusqlite::Result<Vec<Fila>> {
     let mut st = con.prepare(
         "SELECT id, nombre, url, pagina, autor, motor, bytes, bajado, estado, error, error_completo,
-                portada, cookie, num_en_post, audio, carpeta FROM cola ORDER BY id",
+                portada, cookie, num_en_post, audio, carpeta, calidad, titulo FROM cola ORDER BY id",
     )?;
     let filas = st.query_map([], |r| {
         Ok(Fila {
@@ -324,6 +336,8 @@ fn leer(con: &Connection) -> rusqlite::Result<Vec<Fila>> {
             num_en_post: r.get(13)?,
             audio: r.get(14)?,
             carpeta: r.get(15)?,
+            calidad: r.get(16)?,
+            titulo: r.get(17)?,
         })
     })?;
     filas.collect()
@@ -340,12 +354,13 @@ fn escribir(con: &mut Connection, o: &Orden) -> rusqlite::Result<()> {
             borrar.execute([*id as i64])?;
         }
         let mut poner = tx.prepare_cached(
-            "INSERT OR REPLACE INTO cola VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+            "INSERT OR REPLACE INTO cola VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
         )?;
         for f in &o.poner {
             poner.execute(params![
                 f.id as i64, f.nombre, f.url, f.pagina, f.autor, f.motor, f.bytes as i64, f.bajado as i64,
                 f.estado.num(), f.error, f.error_completo, f.portada, f.cookie, f.num_en_post, f.audio, f.carpeta,
+                f.calidad, f.titulo,
             ])?;
         }
     }
@@ -374,6 +389,8 @@ mod tests {
             num_en_post: 3,
             audio: String::new(),
             carpeta: "/tmp/a".into(),
+            calidad: "1080-mp4".into(),
+            titulo: "Un título".into(),
         }
     }
 
@@ -419,6 +436,38 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&r).unwrap().permissions().mode() & 0o777, 0o600);
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// La cola de la primera versión se conserva al actualizar.
+    #[test]
+    fn la_de_la_version_anterior_se_pone_al_dia() {
+        let d = carpeta("anterior");
+        std::fs::create_dir_all(&d).unwrap();
+        let r = d.join("cola.db");
+        let con = Connection::open(&r).unwrap();
+        con.execute_batch(
+            "CREATE TABLE cola (
+                id INTEGER PRIMARY KEY, nombre TEXT NOT NULL, url TEXT NOT NULL, pagina TEXT NOT NULL,
+                autor TEXT NOT NULL, motor TEXT NOT NULL, bytes INTEGER NOT NULL, bajado INTEGER NOT NULL,
+                estado INTEGER NOT NULL, error TEXT NOT NULL, error_completo TEXT NOT NULL,
+                portada TEXT NOT NULL, cookie TEXT NOT NULL, num_en_post INTEGER NOT NULL,
+                audio TEXT NOT NULL, carpeta TEXT NOT NULL
+            );
+            INSERT INTO cola VALUES (7,'a.mp4','u','','','yt-dlp',9,4,2,'','','','',0,'','/x');
+            PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(con);
+        for _ in 0..2 {
+            let (_c, filas, apartada) = abierta(&r);
+            assert!(apartada.is_none());
+            assert_eq!((filas[0].id, filas[0].bajado, filas[0].calidad.as_str()), (7, 4, ""));
+        }
+        let (mut c, ..) = abierta(&r);
+        c.guardar([fila(8)].into_iter());
+        c.cerrar();
+        assert_eq!(abierta(&r).1, [fila(8)]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

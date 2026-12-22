@@ -14,9 +14,11 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod anadir;
 mod artistas;
 mod booru;
 mod buscar_x;
+mod calidad;
 mod cola;
 mod cookies;
 mod ehentai;
@@ -27,6 +29,8 @@ mod hosters;
 mod i18n;
 mod kemono;
 mod mega;
+mod motor_js;
+mod nube;
 #[cfg(test)]
 mod pruebas_reanudar;
 mod receiver;
@@ -35,6 +39,7 @@ mod threads;
 mod torrents;
 mod v2ph;
 mod ytdlp_plugins;
+use calidad::Calidad;
 use i18n::{t, Lang};
 
 use std::path::PathBuf;
@@ -592,9 +597,19 @@ struct Row {
     /// manda la de Ajustes. Sin esto, cambiar la carpeta con una descarga a
     /// medias la empezaba de cero en la nueva y abandonaba el `.part`.
     dir: Option<PathBuf>,
+    /// Hasta qué resolución, o solo el sonido. Solo cuenta con yt-dlp.
+    calidad: Calidad,
+    /// Título del vídeo, para enseñarlo mientras se baja con otro nombre.
+    /// Vacío = se enseña `filename`. Ver `entregar_video`.
+    titulo: String,
 }
 
 impl Row {
+    /// Lo que se lee en la tabla.
+    fn rotulo(&self) -> &str {
+        if self.titulo.is_empty() { &self.filename } else { &self.titulo }
+    }
+
     /// Lo que se guarda en disco, o `None` si no hay nada que recordar: lo
     /// terminado. `era_activa` = se está cerrando la app con ella en marcha.
     fn a_fila(&self, era_activa: bool) -> Option<cola::Fila> {
@@ -622,6 +637,8 @@ impl Row {
             num_en_post: self.num_en_post,
             audio: self.audio_url.clone(),
             carpeta: self.dir.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
+            calidad: self.calidad.clave(),
+            titulo: self.titulo.clone(),
         })
     }
 
@@ -667,6 +684,8 @@ impl Row {
             num_en_post: f.num_en_post,
             audio_url: f.audio,
             dir,
+            calidad: Calidad::de_clave(&f.calidad),
+            titulo: f.titulo,
         })
     }
 }
@@ -708,6 +727,17 @@ enum Ev {
     /// La descarga se guarda con otro nombre del que se encoló: la vista
     /// previa de Kemono (`…_preview.jpg`) en lugar del original, o al revés.
     Renamed(u64, String),
+    /// yt-dlp dice cómo se titula el vídeo que está bajando.
+    Titulo(u64, String),
+    /// Lo que ofrece un vídeo, para la ventana de añadir. El número es el de
+    /// la consulta: la respuesta a una anterior se tira.
+    Calidades(u64, Result<calidad::Info, String>),
+    /// Carpetas de la nube encontradas en este ordenador.
+    Nubes(Vec<nube::Nube>),
+    /// Motor de JavaScript para YouTube. `None` = no hay ninguno.
+    Js(Option<motor_js::Motor>),
+    JsProgress(f32),
+    JsError(String),
     /// Aviso pasajero generado fuera de la interfaz.
     Toast(String),
     CookieFallback,
@@ -1560,6 +1590,7 @@ fn short_hash(url: &str) -> String {
 }
 
 enum RowAction {
+    Calidad(Calidad),
     Pause,
     Resume,
     OpenDir,
@@ -1758,6 +1789,8 @@ struct Settings {
     /// más pequeños con códecs modernos. Ninguna de las dos opciones es «la
     /// buena»; por eso es una casilla y no una constante.
     prefer_bitrate: bool,
+    /// Con qué calidad entran los vídeos nuevos (ver `Calidad::clave`).
+    calidad: String,
     /// Carpeta de destino de los torrents (vacío = <dest>/Torrents)
     torrent_dir: String,
     /// Límite de descarga de torrents en KiB/s (0 = sin límite)
@@ -1809,6 +1842,7 @@ impl Default for Settings {
             booru_key: String::new(),
             post_to_grid: true,
             prefer_bitrate: true,
+            calidad: String::new(),
             receiver_enabled: true,
             receiver_port: 9777,
             torrent_dir: String::new(),
@@ -2627,32 +2661,6 @@ fn author_from_url(url: &str) -> String {
     String::new()
 }
 
-/// Selector de formato de yt-dlp.
-///
-/// Con ffmpeg se piden los mejores flujos por separado y se fusionan, que es
-/// la única forma de pasar de 720p en YouTube y de bajar cualquier cosa de
-/// Bilibili (solo sirve DASH).
-///
-/// Sin ffmpeg, SOLO formatos ya fusionados. El respaldo anterior era
-/// `b/bv*+ba`, que ante la ausencia de un premezclado intentaba fusionar sin
-/// fusionador y abortaba con OSError [Errno 2] — exactamente lo que se quería
-/// evitar.
-/// Orden de preferencia que antepone el bitrate al códec.
-///
-/// `res` y `fps` van primero para no sacrificar nunca resolución ni fluidez:
-/// esto NO baja la calidad, solo desempata entre encodes de la misma imagen.
-/// `hdr` antes que `tbr` porque un HDR de menos bitrate sigue teniendo más
-/// información de color que un SDR de más.
-const FORMAT_SORT_BITRATE: &str = "res,fps,hdr,tbr";
-
-fn format_selector(has_ffmpeg: bool) -> &'static str {
-    if has_ffmpeg {
-        "bv*+ba/b"
-    } else {
-        "b"
-    }
-}
-
 fn dirs_download() -> PathBuf {
     if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
         PathBuf::from(home).join("Downloads")
@@ -2853,8 +2861,16 @@ struct App {
     profile_analyzing: bool,
     profile_entries: Vec<ProfileEntry>,
     view: View,
-    show_add: bool,
-    add_text: String,
+    /// Ventana «Añadir enlaces». `None` = cerrada.
+    anadir: Option<anadir::Ventana>,
+    /// Lo elegido en esa ventana, mientras se dan de alta sus enlaces.
+    alta: Option<anadir::Alta>,
+    /// Consulta de calidades en curso (ver `Ev::Calidades`).
+    consulta_num: u64,
+    nubes: Arc<Vec<nube::Nube>>,
+    js: Option<motor_js::Motor>,
+    js_installing: bool,
+    js_progress: f32,
     search: String,
     toast: String,
     toast_until: Option<Instant>,
@@ -3152,6 +3168,7 @@ impl App {
         spawn_ytdlp_check(tx.clone());
         spawn_galdl_check(tx.clone());
         spawn_ffmpeg_check(tx.clone());
+        spawn_js_check(tx.clone());
         spawn_cyberdrop_check(tx.clone());
 
         let mut app = Self {
@@ -3207,8 +3224,13 @@ impl App {
             profile_analyzing: false,
             profile_entries: Vec::new(),
             view: View::Downloads,
-            show_add: false,
-            add_text: String::new(),
+            anadir: None,
+            alta: None,
+            consulta_num: 0,
+            nubes: Arc::default(),
+            js: None,
+            js_installing: false,
+            js_progress: 0.0,
             search: String::new(),
             toast: String::new(),
             toast_until: None,
@@ -3294,6 +3316,10 @@ impl App {
             booru_pending: std::collections::HashSet::new(),
         };
         app.abrir_cola();
+        // Después de la cola: hace falta saber qué hay a medias.
+        app.limpiar_en_curso();
+        let tx = app.tx.clone();
+        std::thread::spawn(move || tx.send(Ev::Nubes(nube::buscar())));
         app.recuperar_torrents();
 
         // Enlace recibido por línea de comandos (clic en un magnet del navegador)
@@ -4354,7 +4380,11 @@ impl App {
             None => url,
         };
 
-        if url.is_empty() || self.rows.iter().any(|r| r.url == url) {
+        // El mismo vídeo en 1080p y en MP3 son dos descargas, no un repetido.
+        let calidad = self.calidad_de_alta();
+        if url.is_empty()
+            || self.rows.iter().any(|r| r.url == url && (r.engine != Engine::YtDlp || r.calidad == calidad))
+        {
             return;
         }
         // Un elemento del listado ES un archivo directo: gallery-dl ya lo
@@ -4453,7 +4483,7 @@ impl App {
             // un archivo con ese nombre en la carpeta del repo es este mismo,
             // y volver a bajarlo lo repara en vez de dejar una copia `(2)` que
             // ningún cargador busca.
-            let carpeta = self.dest_dir(folder_author);
+            let carpeta = self.dir_de_alta(folder_author);
             let base = sanitize_conservando_ext(ruta.rsplit('/').next().unwrap_or(ruta), 150);
             let con_padre = ruta.rsplit('/').nth(1).map(|p| sanitize_conservando_ext(&format!("{p}_{base}"), 150));
             match con_padre {
@@ -4465,7 +4495,7 @@ impl App {
             // en un navegador, y se numera si otra fila o un archivo de esa
             // carpeta ya lo tiene (`foto (2).jpg`). Las rutas de CDN sin nombre
             // siguen con el hash corto de siempre.
-            let carpeta = self.dest_dir(folder_author);
+            let carpeta = self.dir_de_alta(folder_author);
             numerar(&propio, |n| self.nombre_en_cola(&carpeta, n) || carpeta.join(n).exists())
         } else {
             match engine {
@@ -4488,7 +4518,7 @@ impl App {
             Engine::GalleryDl => {
                 format!("{stem} {}", i18n::t(self.settings.lang, "label.gallery"))
             }
-            Engine::YtDlp => format!("{stem}.mp4"),
+            Engine::YtDlp => format!("{stem}.{}", calidad.ext()),
             // Se resuelve al iniciar; el nombre real llega con cada archivo.
             Engine::FileHost => format!("{} ({})", stem, hosters::host_name(url)),
             Engine::Cyberdrop => format!("{stem} (cyberdrop-dl)"),
@@ -4534,8 +4564,43 @@ impl App {
             dl_cookie: cookie.to_string(),
             num_en_post: 0,
             audio_url: String::new(),
-            dir: None,
+            dir: self.alta.as_ref().and_then(|a| a.carpeta.clone()),
+            calidad: if engine == Engine::YtDlp { self.calidad_de_alta() } else { Calidad::default() },
+            titulo: String::new(),
         });
+    }
+
+    /// Calidad de lo que se está añadiendo: la elegida en la ventana, o la de
+    /// Ajustes para lo que llega por otro lado (navegador, portapapeles…).
+    fn calidad_de_alta(&self) -> Calidad {
+        self.alta.as_ref().map_or_else(|| Calidad::de_clave(&self.settings.calidad), |a| a.calidad)
+    }
+
+    /// Carpeta de lo que se está añadiendo.
+    fn dir_de_alta(&self, autor: &str) -> PathBuf {
+        self.alta.as_ref().and_then(|a| a.carpeta.clone()).unwrap_or_else(|| self.dest_dir(autor))
+    }
+
+    /// Carpeta donde se baja lo que va a la nube, hasta que está entero. Una
+    /// por descarga, y siempre la misma: así se reanuda.
+    fn en_curso(dir: &std::path::Path, r: &Row) -> PathBuf {
+        let clave = format!("{}\n{}\n{}", dir.display(), r.url, r.calidad.clave());
+        dir_datos().join("en-curso").join(short_hash(&clave))
+    }
+
+    /// Borra lo que dejaron a medias las descargas que ya no están en la cola.
+    /// Solo si la cola se ha podido leer: sin ella no se sabe cuáles son.
+    fn limpiar_en_curso(&self) {
+        if self.cola.is_none() {
+            return;
+        }
+        let vivas: std::collections::HashSet<PathBuf> =
+            self.rows.iter().filter_map(|r| Some(Self::en_curso(r.dir.as_deref()?, r))).collect();
+        if let Ok(dir) = std::fs::read_dir(dir_datos().join("en-curso")) {
+            for e in dir.flatten().filter(|e| !vivas.contains(&e.path())) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
     }
 
     /// Recupera la cola de la sesión anterior.
@@ -4649,6 +4714,7 @@ impl App {
                     Ev::Renamed(id, nombre) => {
                         if let Some(i) = self.idx(id) {
                             self.rows[i].filename = nombre;
+                            self.rows[i].titulo.clear();
                         }
                     }
                     _ => {}
@@ -4771,6 +4837,12 @@ impl App {
         // inspeccionando cada acceso, la ventana se queda «No responde».
         // La carpeta se crea ahora dentro de la tarea asíncrona.
 
+        // Lo que va a una carpeta de la nube se baja aparte (ver `nube.rs`).
+        // Las galerías no: gallery-dl mira en el destino qué tiene ya.
+        let aparte = (matches!(self.rows[i].engine, Engine::Http | Engine::YtDlp | Engine::Mega)
+            && nube::dentro(&dir, &self.nubes))
+        .then(|| Self::en_curso(&dir, &self.rows[i]));
+
         let row = &mut self.rows[i];
         row.cancel = Arc::new(AtomicBool::new(false));
         row.status = Status::Waiting;
@@ -4781,7 +4853,10 @@ impl App {
             id: row.id,
             url: row.url.clone(),
             page_url: row.page_url.clone(),
-            path: dir.join(&row.filename),
+            path: aparte.as_ref().unwrap_or(&dir).join(&row.filename),
+            entrega: dir.clone(),
+            calidad: row.calidad,
+            js: self.js.clone(),
             engine: row.engine,
             extra_args: cookie_args(&self.settings),
             ffmpeg: self.ffmpeg_cmd.clone(),
@@ -4816,8 +4891,43 @@ impl App {
         let galdl = self.galdl_cmd.clone();
         let cyberdrop = self.cyberdrop_cmd.clone();
         self.rt.spawn(async move {
-            let _ = tokio::fs::create_dir_all(&dir).await;
-            download_task(client, spec, sem, tx, ytdlp, galdl, cyberdrop).await;
+            let Some(aparte) = aparte else {
+                let _ = tokio::fs::create_dir_all(&dir).await;
+                download_task(client, spec, sem, tx, ytdlp, galdl, cyberdrop).await;
+                return;
+            };
+            let _ = tokio::fs::create_dir_all(&aparte).await;
+            let id = spec.id;
+            // «Hecho» no se dice hasta que está en su sitio. El motor no sabe
+            // nada de esto: sus avisos pasan por aquí, y ese se retiene.
+            let (tx2, mut rx2) = unbounded_channel::<Ev>();
+            let tarea = tokio::spawn(download_task(client, spec, sem, tx2, ytdlp, galdl, cyberdrop));
+            let mut hecho = false;
+            while let Some(ev) = rx2.recv().await {
+                match ev {
+                    Ev::Status(_, Status::Done) => hecho = true,
+                    otro => {
+                        let _ = tx.send(otro);
+                    }
+                }
+            }
+            let _ = tarea.await;
+            if !hecho {
+                return;
+            }
+            let _ = tx.send(Ev::Status(id, Status::Verifying));
+            let (de, a) = (aparte.clone(), dir.clone());
+            let r = tokio::task::spawn_blocking(move || nube::trasladar(&de, &a)).await;
+            let e = match r {
+                Ok(Ok(())) => {
+                    let _ = tx.send(Ev::Status(id, Status::Done));
+                    return;
+                }
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => e.to_string(),
+            };
+            let _ = tx.send(Ev::ErrorDetail(id, i18n::nube_sin_mover(i18n::lang(), &e, &aparte.display().to_string())));
+            let _ = tx.send(Ev::Status(id, Status::Error(msg_lang("no se ha podido mover a la nube", "could not be moved to the cloud folder").into())));
         });
     }
 
@@ -4953,6 +5063,26 @@ impl App {
                         }
                     }
                 }
+                Ev::Titulo(id, titulo) => {
+                    if let Some(i) = self.idx(id) {
+                        self.rows[i].titulo = titulo;
+                    }
+                }
+                Ev::Calidades(n, r) => self.recibir_calidades(n, r),
+                Ev::Nubes(n) => self.nubes = Arc::new(n),
+                Ev::Js(m) => {
+                    self.js = m;
+                    self.js_installing = false;
+                }
+                Ev::JsProgress(p) => {
+                    self.js_installing = true;
+                    self.js_progress = p;
+                }
+                Ev::JsError(e) => {
+                    self.js_installing = false;
+                    let msg = i18n::install_error(self.settings.lang, "Deno", &e);
+                    self.toast(msg);
+                }
                 Ev::ErrorDetail(id, detail) => {
                     if let Some(i) = self.idx(id) {
                         self.rows[i].error_full = detail;
@@ -4961,6 +5091,7 @@ impl App {
                 Ev::Renamed(id, nombre) => {
                     if let Some(i) = self.idx(id) {
                         self.rows[i].filename = nombre;
+                        self.rows[i].titulo.clear();
                     }
                 }
                 Ev::Toast(msg) => self.toast(msg),
@@ -5068,8 +5199,8 @@ impl App {
                 Ev::FileHostResolved(id, items) => {
                     // La fila del hoster se sustituye por una fila HTTP por
                     // archivo resuelto; se heredan autor y carpeta de la origen.
-                    let (author, page_url) = match self.idx(id) {
-                        Some(i) => (self.rows[i].author.clone(), self.rows[i].page_url.clone()),
+                    let (author, page_url, dir) = match self.idx(id) {
+                        Some(i) => (self.rows[i].author.clone(), self.rows[i].page_url.clone(), self.rows[i].dir.clone()),
                         None => continue,
                     };
                     self.rows.retain(|r| r.id != id);
@@ -5082,6 +5213,9 @@ impl App {
                         }
                         let name = sanitize(&it.filename, 150);
                         self.push_row(&it.url, &page_url, &author, it.engine, name, "", &it.cookie);
+                        if let Some(r) = self.rows.last_mut() {
+                            r.dir = dir.clone();
+                        }
                         new_ids.push(self.next_id);
                     }
                     // Arrancar de inmediato lo resuelto (el usuario ya dio a iniciar)
@@ -5447,6 +5581,10 @@ struct DlSpec {
     url: String,
     page_url: String,
     path: PathBuf,
+    /// Carpeta donde acabará. Casi siempre la de `path`; otra si va a la nube.
+    entrega: PathBuf,
+    calidad: Calidad,
+    js: Option<motor_js::Motor>,
     engine: Engine,
     extra_args: Vec<String>,
     ffmpeg: Option<String>,
@@ -9841,6 +9979,9 @@ struct ExecOutcome {
     /// Archivos que gallery-dl dice haber escrito (o saltado por existir ya):
     /// una línea de stdout por archivo. yt-dlp no informa así y deja cero.
     archivos: u64,
+    /// Extensión con la que yt-dlp ha dejado el archivo, y título del vídeo.
+    ext: String,
+    titulo: String,
 }
 
 /// Mata el proceso **y toda su descendencia**.
@@ -9950,10 +10091,19 @@ async fn ytdlp_exec(
     // Lector de progreso: líneas "TDPROG|descargado|total|velocidad"
     let tx_prog = tx.clone();
     let progress_task = tokio::spawn(async move {
-        let Some(out) = stdout else { return };
+        let (mut ext, mut titulo) = (String::new(), String::new());
+        let Some(out) = stdout else { return (ext, titulo) };
         let mut lines = BufReader::new(out).lines();
         let mut last_total: u64 = 0;
         while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(e) = line.trim().strip_prefix("TDEXT|") {
+                ext = e.trim().to_string();
+            } else if let Some(t) = line.trim().strip_prefix("TDTIT|") {
+                if let Ok(t) = serde_json::from_str::<String>(t) {
+                    titulo.clone_from(&t);
+                    let _ = tx_prog.send(Ev::Titulo(id, t));
+                }
+            }
             let Some(rest) = line.trim().strip_prefix("TDPROG|") else { continue };
             let f: Vec<&str> = rest.split('|').collect();
             if f.len() < 3 {
@@ -9969,6 +10119,7 @@ async fn ytdlp_exec(
             }
             let _ = tx_prog.send(Ev::Progress(id, done, speed));
         }
+        (ext, titulo)
     });
 
     // stderr en su propia tarea: hay que drenar la tubería mientras esperamos,
@@ -9986,9 +10137,9 @@ async fn ytdlp_exec(
     });
 
     let (status, killed) = wait_or_kill(&mut child, cancel).await?;
-    let _ = progress_task.await;
+    let (ext, titulo) = progress_task.await.unwrap_or_default();
     let stderr = err_task.await.unwrap_or_default();
-    Ok(ExecOutcome { ok: status.success() && !killed, stderr, killed, archivos: 0 })
+    Ok(ExecOutcome { ok: status.success() && !killed, stderr, killed, archivos: 0, ext, titulo })
 }
 
 /// ¿La URL pertenece a Bilibili? (incluye el acortador b23.tv)
@@ -10000,6 +10151,139 @@ fn is_bilibili(url: &str) -> bool {
 /// ¿La URL es de NicoNico? (incluye el acortador nico.ms)
 fn is_niconico(url: &str) -> bool {
     host_of(url).is_some_and(|h| host_matches(&h, "nicovideo.jp") || host_matches(&h, "nico.ms"))
+}
+
+/// ¿La URL es de YouTube?
+fn is_youtube(url: &str) -> bool {
+    host_of(url).is_some_and(|h| ["youtube.com", "youtu.be", "youtube-nocookie.com"].iter().any(|d| host_matches(&h, d)))
+}
+
+/// Lo que un sitio concreto necesita de yt-dlp, se baje o solo se consulte.
+fn ytdlp_args_de_sitio(url: &str, js: Option<&motor_js::Motor>) -> Vec<String> {
+    // Bilibili cambió su web el 22/10/2026 y yt-dlp aún no lo sigue: el plugin
+    // propio pide la página que sí trae los datos (ver `ytdlp_plugins.rs`).
+    // Solo para Bilibili: al resto no le hace falta, y así un plugin que algún
+    // día no cargara no ensuciaría los errores de otros sitios.
+    // Si no se puede escribir, la descarga se intenta igual, y el error de
+    // yt-dlp, con su pista (`pista_ytdlp`), dirá por qué.
+    if is_bilibili(url) {
+        return ytdlp_plugins::preparar(&ytdlp_dir().join("plugins")).map(|d| ytdlp_plugins::args(&d)).unwrap_or_default();
+    }
+    match js {
+        Some(m) if is_youtube(url) => m.args(),
+        _ => Vec::new(),
+    }
+}
+
+/// `ytdlp_exec`, y otra vez sin el motor de JavaScript si es un yt-dlp que no
+/// conoce esa opción.
+async fn ytdlp_exec_js(
+    program: &str,
+    args: &[String],
+    id: u64,
+    tx: &UnboundedSender<Ev>,
+    cancel: &Arc<AtomicBool>,
+) -> std::io::Result<ExecOutcome> {
+    let r = ytdlp_exec(program, args, id, tx, cancel).await?;
+    if r.ok || r.killed || !motor_js::no_la_conoce(&r.stderr) {
+        return Ok(r);
+    }
+    ytdlp_exec(program, &motor_js::sin_opcion(args), id, tx, cancel).await
+}
+
+/// Le pone a lo que ha bajado yt-dlp su nombre definitivo, y da la fila por
+/// hecha.
+///
+/// La extensión de verdad solo se sabe ahora: se pide «lo mejor» y puede salir
+/// MKV o WebM. Y un enlace pegado suelto no trae título, así que se baja con
+/// un código (`1a2b3c4d.mp4`) y al terminar se llama como el vídeo. No antes:
+/// yt-dlp reanuda por el nombre, y no puede cambiar a mitad.
+fn entregar_video(spec: &DlSpec, dir: &std::path::Path, stem: &str, trabajo: &str, r: &ExecOutcome, tx: &UnboundedSender<Ev>) {
+    let ext = if r.ext.is_empty() { spec.calidad.ext() } else { &r.ext };
+    let de = dir.join(format!("{trabajo}.{ext}"));
+    let nombre = if stem == short_hash(&spec.url) && !r.titulo.trim().is_empty() {
+        // Un vídeo puede haber quedado en cualquiera de los contenedores; el
+        // sonido solo choca con el de su formato.
+        let otras: &[&str] = if spec.calidad.es_audio() { &[] } else { &["mp4", "mkv", "webm"] };
+        numerar(&format!("{}.{ext}", sanitize(&r.titulo, 120)), |n| {
+            let p = spec.entrega.join(n);
+            p.exists() || otras.iter().any(|e| p.with_extension(e).exists())
+        })
+    } else {
+        format!("{stem}.{ext}")
+    };
+    // Si no está con el nombre que se esperaba, se deja como esté: lo bajado
+    // está bien, y la fila no puede decir que ha fallado.
+    if de.is_file() && (de == dir.join(&nombre) || std::fs::rename(&de, dir.join(&nombre)).is_ok()) {
+        let _ = tx.send(Ev::Renamed(spec.id, nombre));
+    }
+    let _ = tx.send(Ev::Status(spec.id, Status::Done));
+}
+
+/// Pregunta a yt-dlp qué calidades tiene un vídeo. No baja nada.
+async fn consultar_calidades(
+    program: String,
+    url: String,
+    cookies: Vec<String>,
+    js: Option<motor_js::Motor>,
+    bitrate: bool,
+) -> Result<calidad::Info, String> {
+    let sitio = ytdlp_args_de_sitio(&url, js.as_ref());
+    let pedir = |con_cookies: bool, con_js: bool| {
+        let mut a: Vec<String> = ["-J", "--no-playlist", "--flat-playlist", "--playlist-end", "1", "--socket-timeout", "30"].map(String::from).into();
+        a.extend(sitio.iter().cloned());
+        if con_cookies {
+            a.extend(cookies.iter().cloned());
+        }
+        a.extend(["--".into(), url.clone()]);
+        let a = if con_js { a } else { motor_js::sin_opcion(&a) };
+        let mut cmd = tokio::process::Command::new(&program);
+        utf8_env(&mut cmd);
+        cmd.args(a).stdin(std::process::Stdio::null()).kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(0x0800_0000);
+        }
+        async move {
+            match tokio::time::timeout(Duration::from_secs(90), cmd.output()).await {
+                Ok(Ok(o)) => Ok(o),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err(msg_lang("yt-dlp no contesta", "yt-dlp is not answering").to_string()),
+            }
+        }
+    };
+    // Misma política de cookies que al bajar (ver `run_ytdlp`).
+    let primero = !cookies.is_empty() && needs_cookies_upfront(&url);
+    let (mut con_cookies, mut con_js) = (primero, true);
+    let mut out = pedir(con_cookies, con_js).await?;
+    for _ in 0..2 {
+        if out.status.success() {
+            break;
+        }
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        if con_js && motor_js::no_la_conoce(&err) {
+            con_js = false;
+        } else if !con_cookies && !cookies.is_empty() && needs_auth_error(&err) {
+            con_cookies = true;
+        } else {
+            break;
+        }
+        out = pedir(con_cookies, con_js).await?;
+    }
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let linea = err.lines().rev().find(|l| l.starts_with("ERROR:")).or_else(|| err.lines().last()).unwrap_or("yt-dlp");
+        return Err(pista_ytdlp(&url, &err).map_or_else(|| linea.chars().take(300).collect(), String::from));
+    }
+    match calidad::leer(&out.stdout, bitrate) {
+        calidad::Leido::Video(i) => Ok(i),
+        calidad::Leido::Lista => Err(msg_lang(
+            "Eso es una lista o un canal: pégalo en Perfil y elige los vídeos.",
+            "That is a playlist or a channel: paste it in Profile and pick the videos.",
+        )
+        .into()),
+        calidad::Leido::Nada => Err(msg_lang("Ese enlace no dice qué calidades tiene.", "That link does not say which qualities it has.").into()),
+    }
 }
 
 async fn run_ytdlp(spec: &DlSpec, url: &str, tx: &UnboundedSender<Ev>, program: Option<&str>) {
@@ -10025,6 +10309,11 @@ async fn run_ytdlp(spec: &DlSpec, url: &str, tx: &UnboundedSender<Ev>, program: 
         Some(msg_lang(
             "Bilibili necesita ffmpeg (Ajustes → instalar ffmpeg)",
             "Bilibili requires ffmpeg (Settings → install ffmpeg)",
+        ))
+    } else if spec.calidad.es_audio() {
+        Some(msg_lang(
+            "Guardar solo el sonido necesita ffmpeg (Ajustes → instalar ffmpeg)",
+            "Saving only the audio requires ffmpeg (Settings → install ffmpeg)",
         ))
     } else if is_niconico(url) {
         Some(msg_lang(
@@ -10054,16 +10343,14 @@ async fn run_ytdlp(spec: &DlSpec, url: &str, tx: &UnboundedSender<Ev>, program: 
     // campo suyo. `sanitize` no lo quita, y con razón: no es un carácter
     // prohibido por Windows, es un carácter con significado para el motor. Son
     // dos problemas distintos y se arreglan en sitios distintos.
-    let tmpl = dir.join(format!("{}.%(ext)s", stem.replace('%', "%%")));
+    // EL SONIDO SE BAJA CON OTRO NOMBRE. Para sacar un MP3, yt-dlp baja la
+    // pista como `nombre.webm`, la convierte y BORRA el `.webm`. Si con ese
+    // nombre ya estaba el vídeo, lo daría por bajado y lo borraría.
+    let trabajo = if spec.calidad.es_audio() { format!("{stem}.tdaudio") } else { stem.clone() };
+    let tmpl = dir.join(format!("{}.%(ext)s", trabajo.replace('%', "%%")));
 
     // Argumentos base, con plantilla de progreso legible por la app
-    // Calidad adaptativa: con ffmpeg se puede fusionar vídeo y audio por
-    // separado (necesario para 1080p+ en YouTube y similares). Sin él, hay que
-    // limitarse a un archivo ya fusionado o yt-dlp aborta con OSError [Errno 2].
-    let fmt = format_selector(spec.ffmpeg.is_some());
-
-    let mut base: Vec<String> = vec![
-        "-f".into(), fmt.into(),
+    let mut base = vec![
         "--no-playlist".into(),
         "-o".into(), tmpl.to_string_lossy().into_owned(),
         // Progreso en streaming, una línea por actualización
@@ -10090,6 +10377,11 @@ async fn run_ytdlp(spec: &DlSpec, url: &str, tx: &UnboundedSender<Ev>, program: 
         "--progress".into(),
         "--progress-template".into(),
         "TDPROG|%(progress.downloaded_bytes)s|%(progress.total_bytes,progress.total_bytes_estimate)s|%(progress.speed)s".into(),
+        // El título y la extensión final. No rompen el silencio de arriba: `j`
+        // escribe JSON con todo lo que no es ASCII como \\uXXXX, y una
+        // extensión siempre lo es.
+        "--print".into(), "before_dl:TDTIT|%(title)j".into(),
+        "--print".into(), "after_move:TDEXT|%(ext)s".into(),
         // Amabilidad con el servidor
         "--sleep-requests".into(), "1.5".into(),
         "--retries".into(), "5".into(),
@@ -10103,32 +10395,18 @@ async fn run_ytdlp(spec: &DlSpec, url: &str, tx: &UnboundedSender<Ev>, program: 
         // línea relevante; la salida íntegra queda en Ev::ErrorDetail.
     ];
 
-    // Orden de preferencia de formato.
+    // Qué formato y en qué orden de preferencia (ver `Calidad::args`).
     //
-    // Bilibili lo lleva SIEMPRE, no es opcional: publica cada resolución en
-    // AVC y HEVC, y el AVC suele traer bastante más bitrate (4174k frente a
-    // 2503k a 1080p). Sin esto se elige el peor de los dos.
+    // Bilibili antepone el bitrate SIEMPRE, no es opcional: publica cada
+    // resolución en AVC y HEVC, y el AVC suele traer bastante más bitrate
+    // (4174k frente a 2503k a 1080p). Sin esto se elige el peor de los dos.
     //
     // Para el resto manda el ajuste del usuario. Ver `Settings::prefer_bitrate`
     // para el porqué: el criterio de fábrica de yt-dlp pone el códec por
     // delante del bitrate y acaba prefiriendo AV1, que es el encode más
     // pequeño.
-    if is_bilibili(url) || spec.prefer_bitrate {
-        base.push("-S".into());
-        base.push(FORMAT_SORT_BITRATE.into());
-    }
-
-    // Bilibili cambió su web el 22/10/2026 y yt-dlp aún no lo sigue: el plugin
-    // propio pide la página que sí trae los datos (ver `ytdlp_plugins.rs`).
-    // Solo para Bilibili: al resto no le hace falta, y así un plugin que algún
-    // día no cargara no ensuciaría los errores de otros sitios.
-    // Si no se puede escribir, la descarga se intenta igual, y el error de
-    // yt-dlp, con su pista (`pista_ytdlp`), dirá por qué.
-    if is_bilibili(url) {
-        if let Ok(dir) = ytdlp_plugins::preparar(&ytdlp_dir().join("plugins")) {
-            base.extend(ytdlp_plugins::args(&dir));
-        }
-    }
+    base.extend(spec.calidad.args(spec.ffmpeg.is_some(), is_bilibili(url) || spec.prefer_bitrate, is_youtube(url)));
+    base.extend(ytdlp_args_de_sitio(url, spec.js.as_ref()));
 
     // Indicar a yt-dlp dónde está nuestro ffmpeg integrado
     if let Some(dir) = spec.ffmpeg.as_deref().and_then(ffmpeg_location_arg) {
@@ -10156,7 +10434,9 @@ async fn run_ytdlp(spec: &DlSpec, url: &str, tx: &UnboundedSender<Ev>, program: 
         a
     };
 
-    let first = match ytdlp_exec(program, &build(cookies_first), spec.id, tx, &spec.cancel).await {
+    let entrega = |r: &ExecOutcome| entregar_video(spec, &dir, &stem, &trabajo, r, tx);
+
+    let first = match ytdlp_exec_js(program, &build(cookies_first), spec.id, tx, &spec.cancel).await {
         Ok(r) => r,
         Err(e) => {
             let _ = tx.send(Ev::Status(spec.id, Status::Error(format!("yt-dlp: {e}"))));
@@ -10170,7 +10450,7 @@ async fn run_ytdlp(spec: &DlSpec, url: &str, tx: &UnboundedSender<Ev>, program: 
         return;
     }
     if first.ok {
-        let _ = tx.send(Ev::Status(spec.id, Status::Done));
+        entrega(&first);
         return;
     }
 
@@ -10189,13 +10469,11 @@ async fn run_ytdlp(spec: &DlSpec, url: &str, tx: &UnboundedSender<Ev>, program: 
             let _ = tx.send(Ev::CookieFallback);
             let _ = tx.send(Ev::DisableCookies);
         }
-        match ytdlp_exec(program, &build(retry_with_cookies), spec.id, tx, &spec.cancel).await {
+        match ytdlp_exec_js(program, &build(retry_with_cookies), spec.id, tx, &spec.cancel).await {
             Ok(r) if r.killed => {
                 let _ = tx.send(Ev::Status(spec.id, Status::Paused));
             }
-            Ok(r) if r.ok => {
-                let _ = tx.send(Ev::Status(spec.id, Status::Done));
-            }
+            Ok(r) if r.ok => entrega(&r),
             Ok(r) => report_ytdlp_error(spec.id, url, &err, r.stderr, &tmpl.to_string_lossy(), tx),
             Err(e) => {
                 let _ = tx.send(Ev::Status(spec.id, Status::Error(format!("yt-dlp: {e}"))));
@@ -12012,7 +12290,7 @@ async fn galdl_exec(
     let (status, killed) = wait_or_kill(&mut child, cancel).await?;
     let archivos = counter.await.unwrap_or(0);
     let stderr = err_task.await.unwrap_or_default();
-    Ok(ExecOutcome { ok: status.success() && !killed, stderr, killed, archivos })
+    Ok(ExecOutcome { ok: status.success() && !killed, stderr, killed, archivos, ext: String::new(), titulo: String::new() })
 }
 
 /// Historial de archivos ya descargados por gallery-dl.
@@ -13003,6 +13281,57 @@ fn spawn_ffmpeg_check(tx: UnboundedSender<Ev>) {
     });
 }
 
+/// Busca un motor de JavaScript para YouTube (ver `motor_js.rs`).
+fn spawn_js_check(tx: UnboundedSender<Ev>) {
+    std::thread::spawn(move || {
+        let version = |p: &str| {
+            // Con límite, por lo mismo que `responde`; y la salida, después.
+            if !responde(p, "--version", LIMITE_DETECCION) {
+                return None;
+            }
+            let mut c = std::process::Command::new(p);
+            c.arg("--version").stdin(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(0x0800_0000);
+            }
+            Some(String::from_utf8_lossy(&c.output().ok()?.stdout).into_owned())
+        };
+        let _ = tx.send(Ev::Js(motor_js::buscar(&ytdlp_dir(), version)));
+    });
+}
+
+/// Instala Deno, el que recomienda yt-dlp, desde sus publicaciones oficiales.
+async fn install_deno(client: reqwest::Client, tx: UnboundedSender<Ev>) {
+    let r: anyhow::Result<()> = async {
+        let url = motor_js::paquete().ok_or_else(|| {
+            anyhow::anyhow!(msg_lang("no hay Deno para este sistema: instala Node 22 o posterior", "there is no Deno for this system: install Node 22 or later"))
+        })?;
+        let bin = ytdlp_dir();
+        let zip = bin.join("deno.zip");
+        let tx2 = tx.clone();
+        download_binary(&client, &url, &zip, move |p| {
+            let _ = tx2.send(Ev::JsProgress(p * 0.95));
+        })
+        .await?;
+        let zip2 = zip.clone();
+        let sacado = tokio::task::spawn_blocking(move || motor_js::extraer(&zip2, &bin)).await;
+        let _ = tokio::fs::remove_file(&zip).await;
+        let exe = sacado??;
+        if !verify_tool(&exe).await {
+            let _ = tokio::fs::remove_file(&exe).await;
+            anyhow::bail!(msg_lang("el programa descargado no arranca", "the downloaded program does not start"));
+        }
+        let _ = tx.send(Ev::Js(Some(motor_js::Motor { tipo: "deno", ruta: exe.to_string_lossy().into_owned() })));
+        Ok(())
+    }
+    .await;
+    if let Err(e) = r {
+        let _ = tx.send(Ev::JsError(e.to_string()));
+    }
+}
+
 /// Detecta cyberdrop-dl en el PATH. A diferencia de yt-dlp/gallery-dl, no se
 /// distribuye como binario suelto: se instala con `uv tool install` y queda
 /// accesible por PATH (o en ~/.local/bin).
@@ -13713,7 +14042,9 @@ fn apply_theme(ctx: &egui::Context) {
 
     v.widgets.inactive.rounding = r;
     v.widgets.inactive.weak_bg_fill = CARD(); // relleno de botones
-    v.widgets.inactive.bg_fill = CARD();
+    // Casillas y círculos sin marcar. Con el color de la tarjeta no se veían,
+    // y parecía que solo existía la opción marcada.
+    v.widgets.inactive.bg_fill = MUTED().gamma_multiply(0.45);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0f32,TEXT());
     v.widgets.inactive.bg_stroke = Stroke::NONE;
 
@@ -14211,43 +14542,7 @@ impl eframe::App for App {
                 }
             });
 
-        // ---------------- Ventana "Añadir enlaces" ----------------
-        if self.show_add {
-            let mut open_flag = true;
-            let mut do_add = false;
-            let lang = self.settings.lang;
-            egui::Window::new(t(lang, "add.title"))
-                .open(&mut open_flag)
-                .default_size([560.0, 300.0])
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.label(RichText::new(t(lang, "add.hint")).color(MUTED()));
-                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.add_text)
-                                .desired_rows(10)
-                                .desired_width(f32::INFINITY),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, t(lang, "add.confirm")).clicked() {
-                            do_add = true;
-                        }
-                        if ui.button(t(lang, "btn.cancel")).clicked() {
-                            self.add_text.clear();
-                            self.show_add = false;
-                        }
-                    });
-                });
-            if do_add {
-                let text = std::mem::take(&mut self.add_text);
-                let n = self.add_plain_urls(&text);
-                self.toast(i18n::added_links(lang, n));
-                self.show_add = false;
-            } else if !open_flag {
-                self.show_add = false;
-            }
-        }
+        self.ventana_anadir(ctx);
 
         if self.rows.iter().any(|r| r.status.is_active()) {
             ctx.request_repaint_after(Duration::from_millis(150));
@@ -14311,7 +14606,7 @@ impl App {
                         self.pause_all();
                     }
                     if soft_button(ui, t(lang, "btn.add_links")).clicked() {
-                        self.show_add = true;
+                        self.abrir_anadir();
                     }
                     if soft_button(ui, t(lang, "btn.clear_all")).clicked() {
                         let n = self.rows.len();
@@ -14382,6 +14677,7 @@ impl App {
             .filter(|(_, r)| {
                 search.is_empty()
                     || r.filename.to_lowercase().contains(&search)
+                    || r.titulo.to_lowercase().contains(&search)
                     || r.author.to_lowercase().contains(&search)
             })
             .map(|(i, _)| i)
@@ -14482,7 +14778,12 @@ impl App {
                                         thumb_tx.clone(),
                                     ));
                                 }
-                                ui.label(RichText::new(&r.filename).color(TEXT()))
+                                if r.engine == Engine::YtDlp {
+                                    if let Some(c) = anadir::boton_calidad(ui, r) {
+                                        actions.push((i, RowAction::Calidad(c)));
+                                    }
+                                }
+                                ui.label(RichText::new(r.rotulo()).color(TEXT()))
                                     .on_hover_text(&r.url);
                             });
                             row.col(|ui| {
@@ -14606,6 +14907,18 @@ impl App {
         let mut to_remove: Vec<usize> = Vec::new();
         for (i, a) in actions {
             match a {
+                RowAction::Calidad(c) => {
+                    let r = &mut self.rows[i];
+                    if let Some((tronco, _)) = r.filename.rsplit_once('.') {
+                        r.filename = format!("{tronco}.{}", c.ext());
+                    }
+                    r.calidad = c;
+                    r.size = 0;
+                    r.downloaded = 0;
+                    // Un error era de la calidad anterior.
+                    r.status = Status::Queued;
+                    r.error_full.clear();
+                }
                 RowAction::Pause => self.rows[i].cancel.store(true, Ordering::Relaxed),
                 RowAction::Resume => {
                     self.rows[i].status = Status::Queued;
@@ -17246,6 +17559,8 @@ impl App {
             ui.checkbox(&mut self.settings.continuar_al_abrir, t(lang, "set.continuar"));
             ui.label(RichText::new(t(lang, "set.continuar_note")).size(11.5).color(MUTED()));
             ui.add_space(6.0);
+            self.ajuste_calidad(ui);
+            ui.add_space(6.0);
             ui.checkbox(&mut self.settings.prefer_bitrate, t(lang, "set.prefer_br"));
             ui.label(RichText::new(t(lang, "set.prefer_br_note")).size(11.5).color(MUTED()));
             ui.add_space(8.0);
@@ -17541,6 +17856,8 @@ impl App {
             }
         });
         ui.add_space(12.0);
+
+        self.ajuste_motor_js(ui);
 
         // ---- Cuenta de V2PH ----
         card_frame().show(ui, |ui| {
@@ -18361,6 +18678,9 @@ mod tests {
                 url: v.url.clone(),
                 page_url: v.post_url.clone(),
                 path: path.clone(),
+                entrega: PathBuf::new(),
+                calidad: Calidad::default(),
+                js: None,
                 engine: Engine::Http,
                 extra_args: Vec::new(),
                 ffmpeg: Some("ffmpeg".into()),
@@ -18514,6 +18834,9 @@ mod tests {
                 url: elegida.url.clone(),
                 page_url: elegida.post_url.clone(),
                 path: dir.join(&elegida.filename),
+                entrega: PathBuf::new(),
+                calidad: Calidad::default(),
+                js: None,
                 engine: Engine::Http,
                 extra_args: cookies.clone(),
                 ffmpeg: None,
@@ -18815,6 +19138,9 @@ mod tests {
                 url: format!("https://kemono.cr/data/{}/{}/{hash}.png", &hash[..2], &hash[2..4]),
                 page_url: "https://kemono.cr/patreon/user/135298579/post/121604542".into(),
                 path: dir.join(nombre),
+                entrega: PathBuf::new(),
+                calidad: Calidad::default(),
+                js: None,
                 engine: Engine::Http,
                 extra_args: Vec::new(),
                 ffmpeg: None,
@@ -19709,11 +20035,11 @@ Set-Cookie: sesion=SECRETO_CUATRO; Path=/";
     #[test]
     fn sin_ffmpeg_nunca_se_piden_flujos_separados() {
         // Pedir bv*+ba sin fusionador aborta con OSError [Errno 2]
-        let sin = format_selector(false);
+        let sin = Calidad::default().args(false, false, false)[1].clone();
         assert!(!sin.contains('+'), "selector sin ffmpeg no debe fusionar: {sin}");
         assert_eq!(sin, "b");
         // Con ffmpeg sí, que es como se pasa de 720p en YouTube
-        assert_eq!(format_selector(true), "bv*+ba/b");
+        assert_eq!(Calidad::default().args(true, false, false)[1], "bv*+ba/b");
     }
 
     /// El orden por defecto de yt-dlp es `res, fps, hdr, vcodec, …, br`: el
@@ -19739,7 +20065,8 @@ Set-Cookie: sesion=SECRETO_CUATRO; Path=/";
 
     #[test]
     fn el_orden_por_bitrate_no_sacrifica_resolucion_ni_fps() {
-        let campos: Vec<&str> = FORMAT_SORT_BITRATE.split(',').collect();
+        let orden = Calidad::default().args(true, true, false)[3].clone();
+        let campos: Vec<&str> = orden.split(',').collect();
         assert_eq!(campos[0], "res", "la resolución tiene que decidir primero");
         assert_eq!(campos[1], "fps");
         assert!(!campos.contains(&"vcodec"), "el códec no debe desempatar antes que el bitrate");
