@@ -896,6 +896,7 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
         "set.theme" => entry!("TEMA", "THEME"),
         "theme.classic" => entry!("Clásico", "Classic"),
         "theme.sober" => entry!("Sobrio", "Sober"),
+        "theme.night" => entry!("Nocturna", "Night"),
         "set.bg_image" => entry!("FONDO", "BACKGROUND"),
         "set.bg_none" => entry!("Ninguno", "None"),
         "set.bg_one" => entry!("Una imagen", "One image"),
@@ -930,8 +931,8 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
             "Applied to the main panel only; the sidebar stays solid so the menu is always readable. Lower the strength if it hurts legibility."
         ),
         "set.theme_note" => entry!(
-            "Clásico: oscuro con acento rosa. Sobrio: gris pizarra, discreto. Hot Pink: rosa intenso con halos difuminados de fondo.",
-            "Classic: dark with pink accent. Sober: slate grey, understated. Hot Pink: vivid pink with soft background glows."
+            "Clásico: oscuro con acento rosa. Nocturna: casi negro y violeta, y cambia también el icono. Sobrio: gris pizarra, discreto. Hot Pink: rosa intenso con halos difuminados de fondo.",
+            "Classic: dark with pink accent. Night: near-black and violet, and it changes the icon too. Sober: slate grey, understated. Hot Pink: vivid pink with soft background glows."
         ),
 
         "btn.clear_list" => entry!("🗑  Vaciar lista", "🗑  Clear list"),
@@ -1143,6 +1144,16 @@ pub fn semillas(n: usize) -> String {
 
 pub fn clientes(n: usize) -> String {
     cuantos(n, ["cliente", "clientes"], ["leecher", "leechers"])
+}
+
+/// De cuántos no se sabe si lo tienen entero.
+pub fn emule_reparto(n: usize) -> String {
+    let g = cuantos(n, ["persona", "personas"], ["person", "people"]);
+    if crate::msg_lang("es", "en") == "es" {
+        format!("De {g}, el servidor no dice si lo tienen entero.")
+    } else {
+        format!("For {g}, the server does not say whether they have all of it.")
+    }
 }
 
 pub fn semillas_titulo(n: usize) -> String {

@@ -30,6 +30,7 @@ mod gallery;
 mod hf;
 mod hosters;
 mod i18n;
+mod icono;
 mod limite;
 mod llavero;
 mod kemono;
@@ -111,10 +112,12 @@ enum Theme {
     Sober,
     /// Rosa intenso, con halos difuminados de fondo y gloss rosa al pasar
     HotPink,
+    /// Casi negro, violeta y azul hielo: los colores del icono de noche
+    Nocturna,
 }
 
 impl Theme {
-    const ALL: [Theme; 3] = [Theme::Classic, Theme::Sober, Theme::HotPink];
+    const ALL: [Theme; 4] = [Theme::Classic, Theme::Nocturna, Theme::Sober, Theme::HotPink];
 
     /// Etiqueta traducida. Antes estaba escrita a fuego en español y no
     /// respetaba el idioma elegido.
@@ -122,6 +125,7 @@ impl Theme {
         match self {
             Theme::Classic => t(lang, "theme.classic"),
             Theme::Sober => t(lang, "theme.sober"),
+            Theme::Nocturna => t(lang, "theme.night"),
             Theme::HotPink => "Hot Pink", // nombre propio: igual en ambos idiomas
         }
     }
@@ -174,6 +178,19 @@ impl Theme {
                 green: rgb(94, 226, 158),
                 amber: rgb(255, 190, 120),
                 red: rgb(255, 96, 130),
+            },
+            Theme::Nocturna => Palette {
+                bg: rgb(7, 6, 12),
+                panel: rgb(12, 10, 20),
+                card: rgb(21, 17, 34),
+                card_hover: rgb(36, 28, 58),
+                accent: rgb(138, 76, 222),
+                cyan: rgb(126, 206, 246),
+                text: rgb(222, 220, 236),
+                muted: rgb(140, 134, 164),
+                green: rgb(88, 206, 142),
+                amber: rgb(255, 190, 70),
+                red: rgb(240, 92, 122),
             },
         }
     }
@@ -248,7 +265,7 @@ fn main() -> eframe::Result<()> {
         // Mínimo calculado para que la tabla nunca recorte la columna de acciones
         .with_min_inner_size([1000.0, 520.0])
         .with_title("Todo Downloader");
-    if let Some(icon) = load_app_icon() {
+    if let Some(icon) = icono::Icono::guardado().ventana() {
         viewport = viewport.with_icon(icon);
     }
 
@@ -261,15 +278,6 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(App::new(cc, cli_link)))),
     )
-}
-
-/// Decodifica el PNG del icono, incrustado en el binario en tiempo de compilación.
-/// Devuelve `None` si algo falla: la app arranca igual, solo sin icono propio.
-fn load_app_icon() -> Option<egui::IconData> {
-    const PNG: &[u8] = include_bytes!("../assets/icon.png");
-    let img = image::load_from_memory(PNG).ok()?.into_rgba8();
-    let (width, height) = img.dimensions();
-    Some(egui::IconData { rgba: img.into_raw(), width, height })
 }
 
 /// Registra (o quita) Todo Downloader como manejador de los enlaces `magnet:`.
@@ -1740,6 +1748,9 @@ struct Settings {
     lang: Lang,
     /// Skin de la interfaz
     theme: Theme,
+    /// La skin Nocturna, aparte de `theme`: una versión anterior no la conoce, y
+    /// con un tema que no entiende daría por perdidos todos los ajustes.
+    nocturna: bool,
     /// Ruta a una imagen de fondo para el panel principal (vacío = ninguna)
     bg_image: String,
     /// Intensidad del fondo, 0.0–1.0. Bajo por defecto para no estorbar
@@ -1898,6 +1909,7 @@ impl Default for Settings {
             v2ph_session: String::new(),
             lang: Lang::detect(),
             theme: Theme::default(),
+            nocturna: false,
             bg_image: String::new(),
             bg_opacity: 0.22,
             bg_blur: 0.0,
@@ -2892,6 +2904,7 @@ struct App {
     rx: UnboundedReceiver<Ev>,
     control: control_ui::Control,
     llavero: llavero::Llavero,
+    logo: icono::Logo,
     historial: control::Historial,
     client: reqwest::Client,
     clip_enabled: Arc<AtomicBool>,
@@ -3206,6 +3219,9 @@ impl App {
 
         load_cjk_font(&cc.egui_ctx);
         // La paleta debe estar puesta ANTES de construir el estilo
+        if settings.nocturna {
+            settings.theme = Theme::Nocturna;
+        }
         set_palette(settings.theme);
         apply_theme(&cc.egui_ctx);
 
@@ -3270,6 +3286,7 @@ impl App {
             next_id: 0,
             control: control_ui::Control::default(),
             llavero: llavero::Llavero::default(),
+            logo: icono::Logo::default(),
             historial: control::Historial::abrir(dir_datos().join("historial.bin")),
             settings,
             rt,
@@ -14502,13 +14519,7 @@ impl eframe::App for App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            egui::Frame::none()
-                                .fill(ACCENT())
-                                .rounding(Rounding::same(10.0))
-                                .inner_margin(Margin::symmetric(9.0, 5.0))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new("⬇").size(18.0).color(Color32::WHITE));
-                                });
+                            self.logo.pintar(ui, self.settings.theme.into(), 44.0);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 ui.label(RichText::new("Todo").size(16.0).strong().color(Color32::WHITE));
@@ -17348,6 +17359,7 @@ impl App {
                         // Aplicar en caliente: paleta primero, luego el estilo
                         set_palette(th);
                         apply_theme(ui.ctx());
+                        icono::Icono::from(th).aplicar(ui.ctx());
                     }
                 }
             });

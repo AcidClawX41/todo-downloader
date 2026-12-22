@@ -61,8 +61,8 @@ down would need.
 A new **eMule** tab searches the eD2k network and downloads from it, with no
 eMule or aMule installed. The client was written for this app, in Rust.
 
-- **Search** asks the busiest servers at once and shows size, sources and how
-  many are complete. It warns about files that run when opened, and removes from
+- **Search** asks the busiest servers at once and lists size, seeders, leechers
+  and total. A server that does not tell them apart shows "—". It warns about files that run when opened, and removes from
   names the characters used to hide an extension.
 - **Download** from several people at once, checking every 9.28 MB part against
   its MD4 before trusting it, resuming after a restart, and sharing back.
@@ -110,6 +110,12 @@ Organization](https://www.nro.net/), CC BY 4.0, through
   project or GitHub publishes, and not installed if it differs. An update only
   replaces a working engine once the new one runs.
 - The settings folder can only be read by your user on Linux and macOS.
+
+## New icon and a Night theme
+
+A diamond arrow with a lightning bolt around it. The new **Night** theme,
+near-black and violet, has its own version, in the menu, the window and the
+taskbar. The `.exe` file and its shortcuts keep the red one.
 
 ## Notices
 

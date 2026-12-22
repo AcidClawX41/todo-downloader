@@ -107,6 +107,10 @@ impl Llavero {
             fuera.extend(s.en_llavero.iter().filter(|n| !hay.contains_key(*n)).cloned());
         }
         d.en_llavero = fuera;
+        d.nocturna = d.theme == Theme::Nocturna;
+        if d.nocturna {
+            d.theme = Theme::Classic;
+        }
         d
     }
 

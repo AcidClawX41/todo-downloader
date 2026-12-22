@@ -70,11 +70,19 @@ pub struct Hallazgo {
     pub nombre: String,
     pub bytes: u64,
     pub fuentes: u32,
-    /// Cuántas de ellas lo tienen entero.
+    /// Cuántas de ellas lo tienen entero: las semillas.
     pub completas: u32,
+    /// De cuántas no dice el servidor si lo tienen entero.
+    pub sin_saber: u32,
 }
 
 impl Hallazgo {
+    /// Semillas y clientes. Nada si el servidor no los distingue: no se inventa.
+    pub fn reparto(&self) -> Option<(u32, u32)> {
+        let resto = self.fuentes.saturating_sub(self.sin_saber);
+        (resto > 0 || self.fuentes == 0).then(|| (self.completas, resto.saturating_sub(self.completas)))
+    }
+
     pub fn enlace(&self) -> String {
         enlace_de(&self.nombre, self.bytes, &self.hash)
     }
@@ -287,7 +295,8 @@ fn leer_resultados(d: &[u8]) -> (Vec<Hallazgo>, bool) {
 fn un_resultado(l: &mut Lector) -> Result<Hallazgo> {
     let hash = l.trozo(16)?.try_into()?;
     l.trozo(6)?; // quién lo tiene: su número y su puerto
-    let mut h = Hallazgo { hash, nombre: String::new(), bytes: 0, fuentes: 0, completas: 0 };
+    let mut h = Hallazgo { hash, nombre: String::new(), bytes: 0, fuentes: 0, completas: 0, sin_saber: 0 };
+    let mut enteras = None;
     let mut alto = 0;
     for _ in 0..l.numero(4)? {
         match l.etiqueta()? {
@@ -295,11 +304,15 @@ fn un_resultado(l: &mut Lector) -> Result<Hallazgo> {
             (Nombre::Num(0x02), Valor::Num(n)) => h.bytes = n,
             (Nombre::Num(0x3A), Valor::Num(n)) => alto = n,
             (Nombre::Num(0x15), Valor::Num(n)) => h.fuentes = n as u32,
-            (Nombre::Num(0x30), Valor::Num(n)) => h.completas = n as u32,
+            (Nombre::Num(0x30), Valor::Num(n)) => enteras = Some(n as u32),
             _ => {}
         }
     }
     h.bytes |= alto << 32;
+    match enteras {
+        Some(n) => h.completas = n.min(h.fuentes),
+        None => h.sin_saber = h.fuentes,
+    }
     Ok(h)
 }
 
@@ -550,6 +563,7 @@ impl Juntos {
                 let ya = &mut self.lista[*i];
                 ya.fuentes = ya.fuentes.saturating_add(h.fuentes);
                 ya.completas = ya.completas.saturating_add(h.completas);
+                ya.sin_saber = ya.sin_saber.saturating_add(h.sin_saber);
                 if h.fuentes > *mejor {
                     *mejor = h.fuentes;
                     ya.nombre = h.nombre;
@@ -589,6 +603,21 @@ mod tests {
         b.extend([0x93, 0x03]);
         b.extend(b"Pro");
         b
+    }
+
+    #[test]
+    fn semillas_y_clientes_solo_si_el_servidor_lo_dice() {
+        let callado = resultado(7, "a.iso", 10, 52);
+        let mut habla = resultado(7, "a.iso", 10, 9);
+        habla[22] += 1; // una etiqueta más
+        habla.extend([0x89, 0x30, 3]);
+        let lee = |b: &[u8]| un_resultado(&mut Lector(b)).unwrap();
+        assert_eq!(lee(&callado).reparto(), None);
+        assert_eq!(lee(&habla).reparto(), Some((3, 6)));
+        let mut j = Juntos::default();
+        j.sumar(vec![lee(&callado)]);
+        j.sumar(vec![lee(&habla)]);
+        assert_eq!((j.lista[0].fuentes, j.lista[0].reparto()), (61, Some((3, 6))));
     }
 
     fn respuesta(v: &[Vec<u8>], mas: u8) -> Vec<u8> {
