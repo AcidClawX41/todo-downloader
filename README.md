@@ -37,6 +37,15 @@ own thumbnails, choose, download. No account and no cookies.
 |:---:|:---:|:---:|
 | ![Kemono creator search](docs/media/kemono-search.png) | ![Kemono preview grid](docs/media/kemono-preview.png) | ![Kemono downloads completed](docs/media/kemono-downloads.png) |
 
+**Torrents and eMule, with who sends you what.** Each person with their country,
+looked up inside the app without asking anyone.
+
+| Torrent | eMule |
+|:---:|:---:|
+| ![A torrent with its seeders and leechers, by country](docs/media/screenshot-torrent.png) | ![An eMule download with its people table](docs/media/screenshot-emule.png) |
+
+<sub>Local test networks; addresses blanked out.</sub>
+
 **More screenshots**
 
 | | |
@@ -66,14 +75,18 @@ and grew into something that handles 1000+ sites:
   Bilibili, Threads, V2PH, Patreon, Fanbox, Kemono and Coomer: analyse, see each
   file's resolution and type, and queue only what you want.
 - **Video from 1000+ sites** through yt-dlp, with ffmpeg joining separate video
-  and audio tracks, at the best quality on offer.
+  and audio tracks: the best quality on offer, the one you choose, or only the
+  sound as MP3, M4A or Opus.
 - **Hugging Face model repositories** — the complete model ticked, alternatives
   not, gated models caught before anything is queued, several connections per
   file and resume.
 - **Booru browser and artist discovery** — search by tags at original quality,
   or type a character and get the profiles that draw them.
 - **Native engines** for MEGA (decrypted on your machine), BitTorrent (magnet and
-  `.torrent`) and file hosts such as Pixeldrain, GoFile and MediaFire.
+  `.torrent`), the eMule network (`ed2k://`) and file hosts such as Pixeldrain,
+  GoFile and MediaFire.
+- **A queue that survives closing the app**, a crash or a power cut, with order,
+  a speed limit and a schedule.
 - **LinkGrabber and browser capture** — copy a link and it is queued; a
   userscript or bookmarklet sends what the page itself loaded.
 - **Spanish and English**, everywhere, including every warning and error.
@@ -81,7 +94,29 @@ and grew into something that handles 1000+ sites:
 
 ---
 
-## What's new in v1.9.0
+## What's new in v2.0.0
+
+- **The queue survives** closing the app, a crash or a power cut, torrents
+  included. Half-done downloads continue where they stopped, after checking the
+  server still has the same file.
+- **Quality, audio only and folder** chosen before downloading a video, with your
+  synced cloud folders among the options.
+- **MEGA waits for its quota** and carries on by itself, and there is an optional
+  HTTP or SOCKS5 proxy.
+- **A complete torrent client**: seeders and leechers with their country, file
+  selection, VPN-only mode, SOCKS5 without leaks, blocklist and share ratio.
+- **An eMule tab** that searches and downloads from the eD2k network with nothing
+  else installed.
+- **Queue control**: speed limit, schedule, order, a warning for what you already
+  downloaded, a notification at the end, and unzip.
+- **Safer**: keys in the system keyring, and engines checked by SHA-256.
+- **E-Hentai galleries** in the Profile grid.
+
+Details, limits and what has not been tried in the real world yet:
+[`RELEASE-NOTES-v2.0.0.md`](RELEASE-NOTES-v2.0.0.md).
+
+<details>
+<summary><b>What was new in v1.9.0</b></summary>
 
 ### New
 
@@ -173,6 +208,8 @@ Everything below went into v1.9.0 itself rather than a v1.9.1.
 
 The full list, with the reasoning behind each change, is in
 [`RELEASE-NOTES-v1.9.0.md`](RELEASE-NOTES-v1.9.0.md).
+
+</details>
 
 <details>
 <summary><b>Earlier releases</b> (v1.6.0 – v1.8.8)</summary>
@@ -334,7 +371,12 @@ The Moebooru pair are deliberately not queried for profiles: they expose a
 - **Universal**: direct file links over native HTTP, and pages from 1000+ sites (YouTube, TikTok, Instagram, X, Reddit, Twitch, Weibo, Bilibili…) through the built-in engines.
 - **File hosts, resolved natively.** Pixeldrain, GoFile and MediaFire links are resolved to their real CDN URLs in pure Rust — no extra binary, no Python — and then downloaded through the native HTTP engine with full resume. A folder link expands into one row per file. For hosts that actively fight scrapers (Bunkr, Cyberdrop…), an **optional** cyberdrop-dl engine can be installed from Settings; it's the only thing here that pulls in Python, and only if you choose to.
 - **MEGA.nz public links, natively.** Public file and folder links are downloaded by an engine compiled into the binary — no MEGAcmd, no browser automation, no helper executable. MEGA never sees your decryption key: it lives only in the URL fragment, so the file is decrypted **on your machine** while it streams to disk. Full `.part` resume works because AES-CTR is seekable, and every download is checked against MEGA's own file MAC before the final filename is created — a corrupt or truncated transfer never appears as a completed file. A folder link expands into one queue row per file, each with its own progress, pause and error. **Account login is not supported and no MEGA credentials are ever requested or stored.**
-- **Native BitTorrent** (magnet + `.torrent`) in its own **Torrent** tab, built on the embedded [librqbit](https://github.com/ikatson/rqbit) engine (Rust, Apache-2.0): DHT so magnets work trackerless, UDP/HTTP trackers, uTP, PEX and UPnP port-forwarding. No external client, no Java, no daemon — it compiles into the single binary. Each torrent shows live progress, download speed, connected peers, ETA and uploaded amount; you can set a **per-download folder** and **download/upload speed limits**, and pause/resume/remove. Downloading via torrent also seeds, so the tab carries a clear legal reminder.
+- **Quality or only the sound.** Before a video is queued, choose a maximum resolution, MP4, or the audio alone as MP3, M4A or Opus. YouTube needs a JavaScript engine to offer every quality: Node or Bun are used if present, and Deno installs from Settings.
+- **MEGA's quota, waited out.** When the free data of your connection runs out, its downloads wait for the time MEGA states and carry on where they were.
+- **Native BitTorrent** (magnet + `.torrent`) in its own **Torrent** tab, built on [librqbit](https://github.com/ikatson/rqbit) (Rust, Apache-2.0; the four small changes made to it are listed in [`vendor/CAMBIOS.md`](vendor/CAMBIOS.md)). No external client and no ads: it compiles into the single binary. It lists **every seeder and leecher** with country, program and speeds; lets you **pick files**; and has the privacy options a torrent client should: **only through your VPN** (cut if it drops), SOCKS5 without leaks, a blocklist, and switches for DHT, trackers, local discovery, incoming connections and UPnP. Downloading also shares, up to the ratio you set, and the tab says so.
+- **eMule network** in its own **eMule** tab, with a client written for this app: search the eD2k servers, download from several people at once with every part verified, resume and share back. No eMule or aMule needed. It has no Kad or protocol encryption.
+- **Queue control**: a speed limit for the whole queue, a schedule, *this one first*, a warning for links you already downloaded, a notification when it ends and unzip on completion.
+- **Optional proxy** (HTTP or SOCKS5) for the app, yt-dlp and gallery-dl, with a test button. Only you switch it on.
 - **Always maximum quality.** For ByteDance images (TikTok/Douyin) it detects the CDN's `~tplv-` processing template — which applies watermarks and downscaling — and requests the unprocessed original first. The difference is real: from a recompressed thumbnail to **2160×2880, watermark-free**.
 - **Adaptive video quality**: with ffmpeg installed it merges separate video and audio streams (1080p+ on YouTube); without it, it falls back to the best pre-merged file instead of failing.
 - **Bilibili tuned for maximum bitrate.** Bilibili publishes every resolution twice — once in AVC, once in HEVC — and the AVC stream often carries far more bitrate (4174k vs 2503k at 1080p). The format sorter prefers resolution, then fps, then bitrate, ignoring the default codec preference. Note that 720p and above require cookies, and 4K / 1080p60 additionally require a premium (大会员) account.
@@ -447,18 +489,19 @@ from inside your own browser instead. See below.
 
 ### Built-in engines
 
-All three install **with one click from Settings**, downloading the official binary from GitHub Releases. No Python, no pip, no PATH setup.
+They install **with one click from Settings**, downloading the official binary from GitHub Releases. No Python, no pip, no PATH setup.
 
 | Engine | Purpose | Source |
 |---|---|---|
 | **yt-dlp** | Video pages (1000+ sites) | `github.com/yt-dlp/yt-dlp` |
 | **gallery-dl** | Galleries, carousels and image profiles | `github.com/gdl-org/builds` |
 | **ffmpeg** | Merging video+audio for maximum quality | `github.com/yt-dlp/FFmpeg-Builds` |
+| **Deno** *(optional)* | Every YouTube quality, if you have no Node or Bun | `github.com/denoland/deno` |
 | **cyberdrop-dl** *(optional)* | Hard file hosts: Bunkr, Cyberdrop… | installed via `uv` (needs Python) |
 
 Pixeldrain, GoFile and MediaFire need **no engine at all** — they're resolved natively in Rust. cyberdrop-dl is the only optional, Python-based engine, off by default.
 
-Each binary is verified by running it after download; if it doesn't respond, it's deleted.
+Each download is compared with the SHA-256 its project or GitHub publishes, and then run. If either fails it is not installed, and the engine you had stays.
 
 ### Interface
 
@@ -501,7 +544,8 @@ You need [Rust](https://rustup.rs). On Linux, also:
 ```bash
 sudo apt install libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
                  libxkbcommon-dev libxkbcommon-x11-dev \
-                 libwayland-dev libgl1-mesa-dev libegl1-mesa-dev pkg-config
+                 libwayland-dev libgl1-mesa-dev libegl1-mesa-dev \
+                 libssl-dev pkg-config
 ```
 
 > GTK is not required — file dialogs use the XDG Desktop Portal.
@@ -529,6 +573,7 @@ cargo test
 | I want to… | How |
 |---|---|
 | Grab a single video | Copy the URL — the LinkGrabber picks it up automatically |
+| Choose its quality, or only the sound | **Add links** → paste it → choose |
 | Grab a TikTok profile | **Profile** tab → analyze → select → download |
 | Grab an Instagram/Weibo profile | **Profile** tab → downloaded whole via gallery-dl |
 | Grab a Douyin profile | **Capture** tab → copy script → paste into the browser console (F12) |
@@ -538,6 +583,7 @@ cargo test
 | Grab a Bilibili channel | **Profile** tab → paste `space.bilibili.com/UID/video` → analyze |
 | Browse and grab booru art | **Booru** tab → pick a site → tags → select thumbnails → queue |
 | Download a torrent / magnet | **Torrent** tab → paste the magnet or pick a `.torrent` |
+| Search or download from the eMule network | **eMule** tab → search, or paste an `ed2k://` link |
 | Click magnet links in the browser | **Settings** → *Open magnet links with Todo Downloader*, then pick it in Windows *Default apps → MAGNET* |
 | Grab a Pixeldrain / GoFile / MediaFire link | Just paste it — resolved natively, folders expand into individual files |
 | Grab from Bunkr / Cyberdrop | Install cyberdrop-dl once in **Settings**, then paste the link |
@@ -586,8 +632,12 @@ Being upfront about these:
 - Automatic ffmpeg installation is Windows-only; on Linux and macOS use your package manager.
 - **Reading cookies straight from the browser only covers Firefox**, whose cookie database is unencrypted. It also only sees cookies **with an expiry date** — session cookies live in memory and are never on disk, so a login that issues one cannot be picked up this way by any external tool. Use a `cookies.txt` in that case. Chromium browsers are unreadable on Windows (App-Bound Encryption); on Linux and macOS yt-dlp and gallery-dl can read them, with a Keychain prompt on macOS.
 - **V2PH gates its login page behind Cloudflare**, so the in-app sign-in cannot work there and says so. Album pages are not challenged; a `cookies.txt` is the supported route.
-- The Torrent tab shows **connected peers**, not a swarm seeder/leecher split — librqbit's aggregate stats don't expose that cleanly, and per-peer inspection isn't worth the fragility. Peer GeoIP (countries) is intentionally omitted: it needs a multi-MB database and is unreliable behind VPNs.
-- BitTorrent opens a listening port; your firewall may prompt on first use. Torrent speed limits are applied when the session starts (restart to change them mid-session).
+- **Torrents have no protocol encryption**, and on Windows the VPN-only guard needs about a second to notice that the VPN dropped.
+- **eMule has no Kad, protocol encryption, AICH or compression.** Files are only found through servers. `ed2k://` links in the browser are not registered: paste them.
+- **Countries come from who an address is registered to**, in a table as recent as the version you use. Behind a VPN you see the VPN's country, and an address that is not in it shows "—".
+- Torrent and eMule open a listening port while in use, and your firewall may ask the first time. Torrent has a switch to refuse incoming connections; with a proxy neither opens one.
+- **The queue's speed limit is approximate for yt-dlp and gallery-dl**, which are separate programs. The schedule and that limit do not cover Torrent or eMule, and the app has to be open.
+- **Cloud folders work through the cloud's own desktop program**; the app does not sign in to any cloud.
 - **A Hugging Face repository with several precision variants in one folder ticks all of them.** `Comfy-Org/Qwen-Image_ComfyUI` offers eight diffusion models — bf16, fp8_e4m3fn, fp8_hq, fp8mixed, nvfp4 — and only the `.bin`-vs-`.safetensors` and GGUF cases are recognised as alternatives. That listing marks around 260 GB. Use *Select none* and pick.
 - **Multi-connection downloads apply only where the server proves it supports ranges**, and only to heavy files. If a host rate-limits you for opening several, set connections per file to 1.
 - **Bilibili and NicoNico require ffmpeg**, always — both serve video and audio as separate streams that must be merged. The app says so explicitly instead of letting yt-dlp fail cryptically. Bilibili also returns HTTP 412 if channel pagination goes too fast, or to connections its anti-bot control distrusts; requests are spaced out, and a signed-in session usually helps. Bilibili's video pages need the app's yt-dlp plugin since its site change of 22 October 2026, until yt-dlp catches up.
@@ -600,6 +650,12 @@ assets/           App icon (.ico embedded in the Windows .exe, .png for the wind
 build.rs          Embeds the icon and version metadata into the Windows binary
 src/
 ├── main.rs       UI (egui) + download engine (tokio/reqwest)
+├── anadir.rs     "Add links": quality, sound only, folder (calidad.rs, nube.rs)
+├── control.rs    Slots by order, schedule, history, unzip (control_ui.rs, limite.rs, avisos.rs)
+├── red.rs        Proxy
+├── llavero.rs    Keys in the system keyring
+├── motores.rs    Engines: download, SHA-256 check, safe replacement (motor_js.rs: Deno, Node, Bun)
+├── novedades.rs  Notice of a new version
 ├── gallery.rs    Gallery listing for the Instagram/Weibo preview grid
 ├── hf.rs         Hugging Face repository listing: URL classification, tree, file naming
 ├── hosters.rs    Native resolvers for open-API file hosts (Pixeldrain, GoFile, MediaFire)
@@ -607,7 +663,9 @@ src/
 ├── cookies.rs    Reads Firefox's cookie database for the native engines
 ├── mega/         Native MEGA.nz engine: link parsing, crypto, API, folders, download
 ├── booru.rs      Booru search over gallery-dl's JSON dump, tolerant across APIs
-├── torrents.rs   BitTorrent engine facade over librqbit (magnet + .torrent)
+├── torrents.rs   BitTorrent engine facade over librqbit (magnet + .torrent); torrents_ui.rs is the tab
+├── emule.rs      eD2k search; emule/ is the client and emule_ui.rs the tab
+├── paises.rs     Country and flag of an address, from a table inside the app
 ├── i18n.rs       EN/ES translations — adding languages is trivial
 ├── receiver.rs   Local HTTP receiver (Click'n'Load), 127.0.0.1 only
 ├── cola.rs       The queue on disk (SQLite): survives closing, a crash or a kill
@@ -615,9 +673,11 @@ src/
 ├── ehentai.rs    E-Hentai galleries: what its API and pages say (ehentai_red.rs does the network side)
 ├── ytdlp_plugins.rs  yt-dlp plugin written and loaded for Bilibili's new page paths
 └── scripts.rs    Browser console scripts (TikTok, Douyin, V2PH, Threads) with an on-page HUD
+vendor/           librqbit with four small changes (vendor/CAMBIOS.md)
+tools/paises/     Rebuilds the country table and the flags
 ```
 
-**Stack**: [egui/eframe](https://github.com/emilk/egui) for the UI (GPU-accelerated, pure Rust), [tokio](https://tokio.rs) + [reqwest](https://github.com/seanmonstar/reqwest) for the async engine. TLS goes through the platform stack (Schannel / Secure Transport / OpenSSL) rather than rustls — see [SECURITY.md](SECURITY.md) for why, and why saying otherwise would be inaccurate.
+**Stack**: [egui/eframe](https://github.com/emilk/egui) for the UI (GPU-accelerated, pure Rust), [tokio](https://tokio.rs) + [reqwest](https://github.com/seanmonstar/reqwest) for the async engine. TLS goes through rustls, trusting both its bundled roots and the system's — see [SECURITY.md](SECURITY.md).
 
 See [SECURITY.md](SECURITY.md) for the threat model and security audit.
 
@@ -631,7 +691,7 @@ Issues and pull requests are welcome. If you're reporting a download failure, pl
 
 ## Support
 
-Todo Downloader is free, open source, ad-free and telemetry-free, and it will stay that way — **no feature is behind a paywall**. If it saves you time, there's a *Support this project* panel in **Settings** with links to Ko-fi, PayPal and GitHub Sponsors.
+Todo Downloader is free, open source, ad-free and telemetry-free (once a day it asks GitHub for the latest version number, and you can turn that off), and it will stay that way — **no feature is behind a paywall**. If it saves you time, there's a *Support this project* panel in **Settings** with links to Ko-fi, PayPal and GitHub Sponsors.
 
 Those buttons simply open your browser. The application contains no payment SDK, no API keys and no credentials, and never sees payments or banking details.
 
