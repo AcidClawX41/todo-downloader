@@ -312,8 +312,8 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
         // ---------- Ventana Añadir enlaces ----------
         "add.title" => entry!("Añadir enlaces", "Add links"),
         "add.hint" => entry!(
-            "Uno por línea: vídeos de YouTube, TikTok…, archivos directos, MEGA…",
-            "One per line: YouTube or TikTok videos, direct files, MEGA…"
+            "Uno por línea: vídeos de YouTube o TikTok, archivos directos, MEGA, magnet: o ed2k://…",
+            "One per line: YouTube or TikTok videos, direct files, MEGA, magnet: or ed2k://…"
         ),
         "add.confirm" => entry!("Añadir a la cola", "Add to queue"),
 
@@ -514,7 +514,7 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
             "Official build by the yt-dlp team (github.com/yt-dlp/FFmpeg-Builds). Only ffmpeg and ffprobe are extracted."
         ),
         // ---------- Historial de gallery-dl ----------
-        "set.history" => entry!("HISTORIAL DE GALERÍAS", "GALLERY HISTORY"),
+        "set.history" => entry!("HISTORIAL", "HISTORY"),
         "set.history_note" => entry!(
             "gallery-dl anota lo ya descargado para que «Reintentar» continúe donde se cortó \
              en vez de empezar de cero. Vacíalo si quieres volver a bajar algo que ya tenías.",
@@ -2077,6 +2077,71 @@ pub fn hidden_by_filter(lang: Lang, n: usize) -> String {
         Lang::Es if n == 1 => "(1 oculto por el filtro)".into(),
         Lang::Es => format!("({n} ocultos por el filtro)"),
         _ => format!("({n} hidden by the filter)"),
+    }
+}
+
+pub fn cola_acabada(lang: Lang, bien: usize, mal: usize) -> String {
+    let (uno_b, uno_m) = (bien == 1, mal == 1);
+    match (lang, mal) {
+        (Lang::Es, 0) => format!("Cola terminada: {bien} {}.", if uno_b { "descargada" } else { "descargadas" }),
+        (Lang::Es, _) => format!("Cola terminada: {bien} {} y {mal} {}.", if uno_b { "descargada" } else { "descargadas" }, if uno_m { "con error" } else { "con errores" }),
+        (_, 0) => format!("Queue finished: {bien} downloaded."),
+        _ => format!("Queue finished: {bien} downloaded and {mal} failed."),
+    }
+}
+
+pub fn zip_abierto(lang: Lang, n: usize, carpeta: &str) -> String {
+    match lang {
+        Lang::Es => format!("ZIP descomprimido: {n} {} en {carpeta}", if n == 1 { "archivo" } else { "archivos" }),
+        _ => format!("ZIP extracted: {n} {} in {carpeta}", if n == 1 { "file" } else { "files" }),
+    }
+}
+
+pub fn zip_mal(lang: Lang, e: &str) -> String {
+    match lang {
+        Lang::Es => format!("No se ha podido descomprimir el ZIP (se conserva): {e}"),
+        _ => format!("The ZIP could not be extracted (it is kept): {e}"),
+    }
+}
+
+pub fn fuera_de_hora(lang: Lang, desde: &str) -> String {
+    match lang {
+        Lang::Es => format!("Fuera del horario de descarga: la cola sigue sola a las {desde}."),
+        _ => format!("Outside the download hours: the queue carries on by itself at {desde}."),
+    }
+}
+
+pub fn fuera_de_hora_lento(lang: Lang, kbps: u32, desde: &str) -> String {
+    match lang {
+        Lang::Es => format!("Fuera del horario de descarga: a {kbps} KB/s hasta las {desde}."),
+        _ => format!("Outside the download hours: at {kbps} KB/s until {desde}."),
+    }
+}
+
+pub fn repetidas(lang: Lang, n: usize) -> String {
+    match (lang, n) {
+        (Lang::Es, 1) => "Un enlace de la cola ya lo habías bajado.".into(),
+        (Lang::Es, _) => format!("{n} enlaces de la cola ya los habías bajado."),
+        (_, 1) => "You had already downloaded one link in the queue.".into(),
+        _ => format!("You had already downloaded {n} links in the queue."),
+    }
+}
+
+pub fn ya_bajado(lang: Lang, dias: u32) -> String {
+    match (lang, dias) {
+        (Lang::Es, 0) => "ya bajado hoy ·".into(),
+        (Lang::Es, 1) => "ya bajado ayer ·".into(),
+        (Lang::Es, _) => format!("ya bajado hace {dias} días ·"),
+        (_, 0) => "already downloaded today ·".into(),
+        (_, 1) => "already downloaded yesterday ·".into(),
+        _ => format!("already downloaded {dias} days ago ·"),
+    }
+}
+
+pub fn historial_nota(lang: Lang, n: usize) -> String {
+    match lang {
+        Lang::Es => format!("{n} recordados, solo en este ordenador. De cada enlace se guarda una huella y el día, no el enlace. Sin marcar, tampoco se apunta lo que baja gallery-dl."),
+        _ => format!("{n} remembered, only on this computer. A fingerprint and the date are kept for each link, not the link. When off, what gallery-dl downloads is not recorded either."),
     }
 }
 

@@ -135,9 +135,16 @@ impl App {
         }
     }
 
+    /// Lo pegado fuera de la pestaña: se lleva a donde se ve bajar.
+    pub fn emule_pegados(&mut self, v: Vec<Enlace>) {
+        self.view = View::Emule;
+        self.emule.apartado = Apartado::Descargas;
+        self.emule_bajar(v);
+    }
+
     pub fn emule_bajar(&mut self, v: Vec<Enlace>) {
         let Some(m) = self.emule_motor() else { return };
-        let carpeta = self.settings.emule_folder();
+        let carpeta = self.alta.as_ref().and_then(|a| a.carpeta.clone()).unwrap_or_else(|| self.settings.emule_folder());
         let n = v.iter().filter(|e| m.anadir(e, &carpeta)).count();
         self.emule.mirado = None;
         self.toast(if n == 0 {

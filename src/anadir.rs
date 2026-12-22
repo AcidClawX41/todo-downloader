@@ -33,11 +33,18 @@ pub struct Ventana {
     num: u64,
 }
 
+/// Lo que se puede pegar: también torrents y eMule, que van a su pestaña.
+pub fn es_enlace(l: &str) -> bool {
+    let l = l.trim_start().as_bytes();
+    ["http://", "https://", "magnet:", "ed2k://"].iter().any(|p| l.len() > p.len() && l[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
+}
+
 /// Los enlaces que irán a yt-dlp, y cuántos hay en total.
 fn repartir(texto: &str) -> (Vec<String>, usize) {
-    let todos: Vec<&str> = texto.lines().map(str::trim).filter(|l| l.starts_with("http")).collect();
+    let todos: Vec<&str> = texto.lines().map(str::trim).filter(|l| es_enlace(l)).collect();
     let videos = todos
         .iter()
+        .filter(|u| u.starts_with("http"))
         .filter(|u| engine_for_url(u) == Engine::YtDlp)
         // Estos se abren en Perfil o tienen motor propio (ver `add_url_ext`).
         .filter(|u| threads::clasificar(u).is_none() && !ehentai::es_ehentai(u) && !es_huggingface(u))
@@ -381,7 +388,7 @@ impl App {
         }
         if empezar {
             for i in 0..self.rows.len() {
-                if self.rows[i].id > antes {
+                if self.rows[i].id > antes && self.rows[i].repetida.is_none() {
                     self.start_row(i);
                 }
             }
@@ -449,5 +456,9 @@ mod tests {
         );
         assert_eq!(n, 5);
         assert_eq!(v, ["https://www.youtube.com/watch?v=abc12345678", "https://youtu.be/abc12345678"]);
+        // Torrents y eMule cuentan, pero no son de yt-dlp.
+        let (v, n) = repartir("magnet:?xt=urn:btih:aa\nED2K://|file|a|1|b|/\nmagnet:\nñ\nhttp://");
+        assert!(v.is_empty());
+        assert_eq!(n, 2);
     }
 }

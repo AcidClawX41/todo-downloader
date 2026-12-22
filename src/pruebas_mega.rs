@@ -101,10 +101,10 @@ fn sin_cupo_espera_sin_ocupar_hueco_y_sigue_donde_iba() {
         s
     };
     // Un solo hueco: si la que espera lo retuviera, no pasaría nadie más.
-    let sem = Arc::new(Semaphore::new(1));
+    let turnos = control::cola();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let (tx, mut rx) = unbounded_channel();
-    let lanzar = || rt.spawn(download_task(client.clone(), spec(), sem.clone(), tx.clone(), None, None, None));
+    let lanzar = || rt.spawn(download_task(client.clone(), spec(), None, tx.clone(), None, None, None));
     let mut hasta = |quiero: &dyn Fn(&Status) -> bool| {
         rt.block_on(async {
             tokio::time::timeout(Duration::from_secs(20), async {
@@ -128,7 +128,7 @@ fn sin_cupo_espera_sin_ocupar_hueco_y_sigue_donde_iba() {
     let Status::Cupo(h) = hasta(&|s| matches!(s, Status::Cupo(_))) else { unreachable!() };
     assert!((7190..=7200).contains(&(h - mega::ahora())));
     std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(sem.available_permits(), 1);
+    assert_eq!(turnos.libres(), 1);
 
     // Pausa mientras espera: para enseguida y no pide nada.
     let pedidas = rangos.lock().unwrap().len();
