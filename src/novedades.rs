@@ -91,4 +91,13 @@ mod tests {
         assert!(!version_anterior("2.0.0", "2.0.0") && !version_anterior("2.0.0", "1.9.0"));
         assert!(!version_anterior("2.0.0", ""));
     }
+
+    /// Pregunta a GitHub de verdad: `cargo test -- --ignored novedades_en_vivo --nocapture`.
+    #[test]
+    #[ignore = "usa internet"]
+    fn novedades_en_vivo() {
+        let v = tokio::runtime::Runtime::new().unwrap().block_on(ultima_publicada(&crate::motores::cliente_de_prueba(), DONDE));
+        println!("última publicada: {v:?}");
+        assert!(v.is_some_and(|v| version_numeros(&v).is_some()));
+    }
 }

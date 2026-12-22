@@ -1,6 +1,6 @@
 ﻿TODO DOWNLOADER — CONDICIONES DE USO Y EXENCIÓN DE RESPONSABILIDAD
 
-Versión 1.9.0 — Copyright (c) 2026 Eric Valls Gramunt
+Versión 2.0.0 — Copyright (c) 2026 Eric Valls Gramunt
 
 Lee esto antes de instalar. Al pulsar «Acepto» confirmas que has leído y
 entendido estas condiciones. Si no las aceptas, cancela la instalación y
@@ -11,7 +11,7 @@ elimina los archivos descargados.
 
 Todo Downloader es un gestor de descargas de propósito general. Obtiene
 archivos por HTTP, desde enlaces públicos de servicios de alojamiento, desde
-la red BitTorrent y —dirigiendo programas de terceros independientes— desde
+las redes BitTorrent y eDonkey2000 (eMule) y —dirigiendo programas de terceros independientes— desde
 sitios de vídeo y de galerías.
 
 Es una herramienta. Igual que un navegador web, un cliente FTP o un
@@ -135,6 +135,7 @@ NO forman parte de él y NO se distribuyen con él:
   - gallery-dl    (GPL-2.0)        extracción de galerías
   - ffmpeg        (LGPL/GPL)       fusión de audio y vídeo
   - cyberdrop-dl  (GPL-3.0)        opcional, para ciertos alojamientos
+  - Deno          (MIT)            opcional, para algunas calidades de YouTube
 
 Cuando los solicitas desde la aplicación, se descargan de sus puntos de
 distribución oficiales, a petición tuya, y se ejecutan como procesos
@@ -143,31 +144,34 @@ autor de Todo Downloader no es su autor, no los respalda, no controla lo que
 hacen y no ofrece garantía alguna respecto de ellos.
 
 El soporte de BitTorrent lo proporciona la biblioteca librqbit (Apache-2.0),
-que sí se compila dentro de este programa.
+que sí se compila dentro de este programa. El cliente de eDonkey2000 forma
+parte de este programa y no tiene relación con los proyectos eMule ni aMule.
 
 
-7. BITTORRENT EN PARTICULAR
+7. BITTORRENT Y EMULE EN PARTICULAR
 
-Mientras un torrent está activo, este programa no solo descarga: también
-ENVÍA datos a otros participantes del enjambre. Así funciona el protocolo y
-no puede ser de otro modo mientras se participa en él.
+Mientras un torrent o una descarga de eMule está activa, este programa no solo descarga: también
+ENVÍA datos a otros participantes. Así funcionan estas redes y no puede ser
+de otro modo mientras se participa en ellas.
 
 Esto significa que (i) tu dirección IP es visible para todos los demás
 participantes y para quien monitorice el enjambre, y (ii) según el material,
 puedes estar poniéndolo a disposición del público, lo que en muchas
 jurisdicciones es un acto distinto y más grave que descargarlo. Tenlo en
-cuenta antes de usar la pestaña Torrent.
+cuenta antes de usar las pestañas Torrent y eMule.
 
 
 8. PRIVACIDAD
 
 Este programa no contiene telemetría, ni analítica, ni envío de informes de
-error, ni comprobación automática de actualizaciones. No abre ninguna
-conexión que no le hayas pedido, salvo la descarga de los programas auxiliares
-opcionales de la sección 6 cuando los solicitas explícitamente.
+error. Una vez al día, como mucho, pregunta a GitHub cuál es la última versión
+publicada; no envía ningún dato tuyo ni instala nada, y se puede apagar en
+Ajustes. GitHub ve tu dirección IP, como en cualquier visita. Aparte de eso,
+no abre ninguna conexión que no le hayas pedido, incluida la descarga de los
+programas auxiliares opcionales de la sección 6.
 
 Las credenciales o cookies de sesión que facilites se guardan en tu propio
-ordenador, en tu perfil de usuario, y nunca se transmiten a ningún sitio
+ordenador, en tu perfil de usuario o en el llavero del sistema, y nunca se transmiten a ningún sitio
 salvo al que pertenecen. Las contraseñas introducidas para el inicio de
 sesión desde la aplicación se destruyen en cuanto retorna la petición que las
 usa y no se escriben nunca en disco. El detalle completo está publicado en
