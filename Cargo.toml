@@ -43,6 +43,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # attribute CBC and the chunked CBC-MAC are all built on top of the block
 # cipher in src/mega/crypto.rs, to avoid pulling in crates used only in part.
 aes = "0.8"
+# Las claves, en el llavero del sistema. Con `async-io` y no con `tokio`: esa
+# opción la heredaría el D-Bus de los diálogos de abrir, que no lo espera.
+keyring = { version = "3.6", default-features = false, features = ["windows-native", "apple-native", "async-secret-service", "async-io", "crypto-rust"] }
 # Firefox guarda sus cookies en un SQLite sin cifrar. `bundled` compila SQLite
 # desde el código incluido en el crate: no depende de que el sistema traiga la
 # librería, así que Windows, Linux y macOS se comportan igual. No toca la pila
