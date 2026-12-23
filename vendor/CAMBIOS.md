@@ -34,8 +34,10 @@ ver `LICENSE` en cada una), con estos cambios. En el código llevan el comentari
 10. Con un límite de velocidad por debajo de 16 KiB/s, que es lo que mide un
     trozo, no se bajaba ni se subía nada, y quitarlo no lo arreglaba. Y un
     cambio de límite vale también para lo que ya estaba esperando.
+11. A dos torrents añadidos a la vez les tocaba el mismo número, y el segundo
+    no entraba en la lista.
 
 Se han quitado `src/http_api`, `src/tests`, los ejemplos y la interfaz web, que
 la aplicación no usa.
 
-Para actualizar: copiar la versión nueva y volver a aplicar los 10.
+Para actualizar: copiar la versión nueva y volver a aplicar los 11.

@@ -1330,7 +1330,9 @@ impl Session {
             .or_else(|| self.default_storage_factory.as_ref().map(|f| f.clone_box()))
             .unwrap_or_else(|| FilesystemStorageFactory::default().boxed());
 
-        let id = if let Some(id) = opts.preferred_id {
+        // Todo Downloader: los que vuelven de la sesión anterior ya tienen número.
+        let remembered = opts.preferred_id.is_some();
+        let next_id = if let Some(id) = opts.preferred_id {
             id
         } else if let Some(p) = self.persistence.as_ref() {
             p.next_id().await?
@@ -1341,8 +1343,15 @@ impl Session {
 
         let _permit = self.spawner.semaphore().acquire_owned().await?;
 
-        let (managed_torrent, metadata) = {
+        let (id, managed_torrent, metadata) = {
             let mut g = self.db.write();
+            // Todo Downloader: el número se decide con el candado. Añadiendo dos a la
+            // vez salía el mismo para los dos, y el segundo no entraba.
+            let id = if remembered {
+                next_id
+            } else {
+                next_id.max(g.torrents.keys().max().map_or(0, |m| m + 1))
+            };
             if let Some((id, handle)) = g.torrents.iter().find_map(|(eid, t)| {
                 if t.info_hash() == info_hash || *eid == id {
                     Some((*eid, t.clone()))
@@ -1403,7 +1412,7 @@ impl Session {
             });
 
             g.add_torrent(handle.clone(), id);
-            (handle, metadata)
+            (id, handle, metadata)
         };
 
         if let Some(p) = self.persistence.as_ref()

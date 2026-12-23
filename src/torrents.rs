@@ -1249,6 +1249,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Pegar varios de golpe: a dos a la vez les tocaba el mismo número, y uno
+    /// de los dos no entraba en la lista.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn anadir_varios_a_la_vez_los_anade_todos() {
+        let dir = carpeta("a-la-vez");
+        let c = Arc::new(Client::new(dir.clone(), Limits::default(), cerrado(), None, Some(dir.join("memoria"))).await.unwrap());
+        let mut v = Vec::new();
+        for i in 0..8u32 {
+            let r = dir.join(format!("{i}.bin"));
+            std::fs::write(&r, datos(100_000, i)).unwrap();
+            v.push(c.mirar(&torrent_de(&r, vec![]).await).await.unwrap());
+        }
+        let mut t = tokio::task::JoinSet::new();
+        for q in v {
+            let (c, d) = (c.clone(), texto(&dir));
+            t.spawn(async move { (q.nombre.clone(), c.add(q, d).await.unwrap()) });
+        }
+        while let Some(r) = t.join_next().await {
+            let (nombre, h) = r.unwrap();
+            assert_eq!(h.name().as_deref(), Some(nombre.as_str()));
+        }
+        assert_eq!(c.recordados().len(), 8);
+        c.parar().await;
+        assert_eq!(preparar_memoria(&dir.join("memoria"), false), 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn sin_el_adaptador_de_la_vpn_no_hay_red() {
         assert!(hay_vpn(""));
