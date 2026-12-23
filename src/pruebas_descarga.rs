@@ -156,6 +156,33 @@ async fn si_lo_cambian_a_mitad_no_se_mezclan_los_dos() {
     assert!(insistir(&sp, 3).await.unwrap() == *nuevo, "mitades de dos archivos distintos");
 }
 
+/// El que solo da un trozo por petición, y el que empieza donde le parece.
+#[tokio::test(flavor = "multi_thread")]
+async fn un_trozo_que_no_es_el_pedido_no_se_da_por_bueno() {
+    let c = Caso::nuevo("trozo");
+    let d = Arc::new(datos(3_000_000, 1));
+    let d2 = d.clone();
+    let corto = servir(move |p, s| {
+        let i = p.rango.map_or(0, |r| r.0);
+        let f = (i + 999_999).min(d2.len() - 1);
+        dar(s, &Pide { rango: Some((i, Some(f))), ..p }, &d2, "a", usize::MAX);
+    });
+    let d2 = d.clone();
+    let desde_cero = servir(move |p, s| {
+        let rango = p.rango.map(|_| (0, None));
+        dar(s, &Pide { rango, ..p }, &d2, "a", usize::MAX);
+    });
+    for url in [corto, desde_cero] {
+        let sp = spec(&format!("{url}/x.jpg"), c.0.join("x.jpg"), 1);
+        let part = c.0.join("x.jpg.part");
+        std::fs::write(&part, &d[..1_500_000]).unwrap();
+        Origen { total: 3_000_000, etag: "a".into(), ..Default::default() }.guardar(&part).await;
+        let r = insistir(&sp, 4).await.unwrap();
+        assert!(r == *d, "{} de {}", r.len(), d.len());
+        std::fs::remove_file(&sp.path).unwrap();
+    }
+}
+
 const PAGINA: &str = "\n<!DOCTYPE html><html><body>Your link has expired</body></html>";
 
 fn pagina(s: &mut TcpStream) {

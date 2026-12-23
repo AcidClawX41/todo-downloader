@@ -10376,7 +10376,8 @@ async fn try_http(
         }
         if code == 206 && offset > 0 {
             let ahora = Origen::de(&resp, total_de_rango(&resp).unwrap_or(0));
-            if antes.as_ref().is_some_and(|a| !a.mismo_que(&ahora)) {
+            // O no empieza donde se le ha dicho: detrás de lo que hay no encaja.
+            if antes.as_ref().is_some_and(|a| !a.mismo_que(&ahora)) || inicio_de_rango(&resp).is_some_and(|i| i != offset) {
                 offset = 0;
                 continue;
             }
@@ -10393,7 +10394,9 @@ async fn try_http(
 
     let resuming = resp.status().as_u16() == 206 && offset > 0;
     let base = if resuming { offset } else { 0 };
-    let total = resp.content_length().map(|len| base + len);
+    // El del archivo, si lo dice: hay servidores que dan menos de lo pedido, y
+    // contar solo lo que mandan daba por entero un archivo a falta del final.
+    let total = resuming.then(|| total_de_rango(&resp)).flatten().or_else(|| resp.content_length().map(|len| base + len));
     if let Some(total) = total {
         let _ = tx.send(Ev::Size(spec.id, total));
     }
@@ -10447,6 +10450,9 @@ async fn try_http(
     }
     file.flush().await?;
     drop(file);
+    if let Some(t) = total.filter(|t| downloaded < *t) {
+        anyhow::bail!("{}: {downloaded} / {t} bytes", msg_lang("ha llegado incompleto", "it arrived incomplete"));
+    }
     tokio::fs::rename(&part, &spec.path).await?;
     if antes.is_some() || total.is_none_or(|t| t >= UMBRAL_ORIGEN) {
         let _ = tokio::fs::remove_file(Origen::ruta(&part)).await;
