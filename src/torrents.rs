@@ -1276,6 +1276,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Uno grande, que tarda en comprobarse: mientras, se le cambian los
+    /// archivos, y se quita borrando lo suyo.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mientras_se_comprueba_se_puede_elegir_y_quitar() {
+        let dir = carpeta("comprobando");
+        let o = dir.join("o");
+        std::fs::create_dir_all(&o).unwrap();
+        for n in ["a", "b"] {
+            std::fs::File::create(o.join(n)).unwrap().set_len(120_000_000).unwrap();
+        }
+        let t = torrent_de(&o, vec![]).await;
+        let c = cliente(&dir, Limits::default(), cerrado(), None).await;
+        let h = handle(c.add(c.mirar(&t).await.unwrap(), texto(&o)).await.unwrap());
+        assert!(h.snapshot().state == State::Initializing);
+        let b = h.archivos().iter().find(|a| a.nombre == "b").unwrap().n;
+        c.elegir_archivos(&h.inner, vec![b]).await.unwrap();
+        assert!(h.archivos().iter().all(|a| a.elegido == (a.n == b)));
+        assert!(h.snapshot().state == State::Initializing, "ya había acabado: la prueba no mira nada");
+        hasta("comprobado", || h.snapshot().state == State::Live).await;
+        assert!(h.snapshot().finished && (120_000_000..120_200_000).contains(&h.snapshot().total), "{}", h.snapshot().total);
+        c.remove(&h.inner, false).await;
+
+        let h = handle(c.add(c.mirar(&t).await.unwrap(), texto(&o)).await.unwrap());
+        assert!(h.snapshot().state == State::Initializing);
+        assert!(c.remove(&h.inner, true).await.is_empty());
+        assert!(!o.exists());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!o.exists() && c.recordados().is_empty());
+        c.parar().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn sin_el_adaptador_de_la_vpn_no_hay_red() {
         assert!(hay_vpn(""));

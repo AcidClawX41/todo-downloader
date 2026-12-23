@@ -36,8 +36,10 @@ ver `LICENSE` en cada una), con estos cambios. En el código llevan el comentari
     cambio de límite vale también para lo que ya estaba esperando.
 11. A dos torrents añadidos a la vez les tocaba el mismo número, y el segundo
     no entraba en la lista.
+12. Cambiar los archivos elegidos durante la comprobación inicial daba error.
+    Ahora se aplica al acabarla.
 
 Se han quitado `src/http_api`, `src/tests`, los ejemplos y la interfaz web, que
 la aplicación no usa.
 
-Para actualizar: copiar la versión nueva y volver a aplicar los 11.
+Para actualizar: copiar la versión nueva y volver a aplicar los 12.

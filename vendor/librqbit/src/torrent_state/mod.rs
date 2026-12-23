@@ -395,7 +395,7 @@ impl ManagedTorrent {
                             };
 
                             match check_result {
-                                Ok(paused) => {
+                                Ok(mut paused) => {
                                     if let ManagedTorrentState::Initializing(_) = &g.state {
                                     } else {
                                         debug!(
@@ -413,6 +413,10 @@ impl ManagedTorrent {
                                     } else {
                                         peer_rx.or_else(|| session.make_peer_rx_managed_torrent(&t, true))
                                     };
+                                    // Todo Downloader: lo elegido mientras se comprobaba.
+                                    if let Some(o) = &g.only_files {
+                                        paused.update_only_files(&o.iter().copied().collect())?;
+                                    }
                                     g.state = ManagedTorrentState::Paused(paused);
                                     t.state_change_notify.notify_waiters();
                                     _start(&t, peer_rx, start_paused, session, Some(g), token)
@@ -665,7 +669,8 @@ impl ManagedTorrent {
 
         let mut g = self.locked.write();
         match &mut g.state {
-            ManagedTorrentState::Initializing(_) => bail!("can't update initializing torrent"),
+            // Todo Downloader: se aplica al acabar la comprobación.
+            ManagedTorrentState::Initializing(_) => {}
             ManagedTorrentState::Error(_) => {}
             ManagedTorrentState::None => {}
             ManagedTorrentState::Paused(p) => {
