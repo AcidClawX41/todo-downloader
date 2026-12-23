@@ -1198,6 +1198,57 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(600)).await;
     }
 
+    /// `n` bytes que no se repiten.
+    fn datos(n: u32, k: u32) -> Vec<u8> {
+        (0..n).map(|i| (i.wrapping_mul(2654435761).rotate_left(9) ^ k) as u8).collect()
+    }
+
+    /// Una semilla de lo que haya en `que`, y el .torrent.
+    async fn semilla(dir: &Path, que: &Path, l: Limits) -> (Client, String) {
+        let t = torrent_de(que, vec![]).await;
+        let c = cliente(dir, l, cerrado(), None).await;
+        let donde = if que.is_dir() { que } else { que.parent().unwrap() };
+        let h = handle(c.add(c.mirar(&t).await.unwrap(), texto(donde)).await.unwrap());
+        hasta("la semilla", || h.snapshot().finished).await;
+        (c, t)
+    }
+
+    async fn de(c: &Client, t: &str, a: &Client) -> Contenido {
+        let mut q = c.mirar(t).await.unwrap();
+        q.vistos = vec![local(a)];
+        q
+    }
+
+    /// Por debajo de 16 KiB/s, que es lo que mide cada petición, no se bajaba ni
+    /// se subía nada: ni entonces ni al quitar el límite.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_un_limite_muy_bajo_va_despacio_pero_va() {
+        let dir = carpeta("limite");
+        let v = datos(150_000, 1);
+        std::fs::create_dir_all(dir.join("o")).unwrap();
+        std::fs::write(dir.join("o/x.bin"), &v).unwrap();
+        for (baja, sube) in [(0, 6), (6, 0)] {
+            let (a, t) = semilla(&dir, &dir.join("o/x.bin"), Limits { download_kbps: 0, upload_kbps: sube }).await;
+            let b = cliente(&dir, Limits { download_kbps: baja, upload_kbps: 0 }, cerrado(), None).await;
+            let h = handle(b.add(de(&b, &t, &a).await, texto(&dir.join("b"))).await.unwrap());
+            let i = std::time::Instant::now();
+            hasta("llega algo", || h.pares().iter().any(|p| p.bajado > 0)).await;
+            tokio::time::sleep(Duration::from_secs(4).saturating_sub(i.elapsed())).await;
+            let van: u64 = h.pares().iter().map(|p| p.bajado).sum();
+            assert!(van > 0 && van < 80_000, "{baja}/{sube}: {van}");
+            a.limitar(Limits::default());
+            b.limitar(Limits::default());
+            // Lo que ya esperaba su turno con el límite de antes tampoco se queda esperando.
+            let i = std::time::Instant::now();
+            hasta("sin límite, del tirón", || h.snapshot().finished).await;
+            assert!(i.elapsed() < Duration::from_secs(3), "{baja}/{sube}: {:?}", i.elapsed());
+            b.remove(&h.inner, true).await;
+            a.parar().await;
+            b.parar().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn sin_el_adaptador_de_la_vpn_no_hay_red() {
         assert!(hay_vpn(""));

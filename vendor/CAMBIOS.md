@@ -31,8 +31,11 @@ ver `LICENSE` en cada una), con estos cambios. En el código llevan el comentari
    coincide cuenta como roto: solo contaba el que no se podía leer.
 9. En Linux y macOS, con el disco casi lleno `pwritev` escribe una parte sin
    dar error, y se daba por escrito.
+10. Con un límite de velocidad por debajo de 16 KiB/s, que es lo que mide un
+    trozo, no se bajaba ni se subía nada, y quitarlo no lo arreglaba. Y un
+    cambio de límite vale también para lo que ya estaba esperando.
 
 Se han quitado `src/http_api`, `src/tests`, los ejemplos y la interfaz web, que
 la aplicación no usa.
 
-Para actualizar: copiar la versión nueva y volver a aplicar los nueve.
+Para actualizar: copiar la versión nueva y volver a aplicar los 10.
