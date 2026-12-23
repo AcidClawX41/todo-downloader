@@ -14,8 +14,14 @@ ver `LICENSE` en cada una), con estos cambios. En el código llevan el comentari
    `aws-lc` obligaba a compilar otra biblioteca en C.
 4. En `librqbit-tracker-comms`: si el equipo no tiene IPv6, usar IPv4. La
    sesión entera no abría.
+5. Pausar y reanudar durante la comprobación inicial. Reanudar mientras se
+   estaba parando dejaba el torrent en error; pausar justo al acabar no hacía
+   nada, y uno añadido en pausa arrancaba sin buscar a nadie.
+6. Una pieza recién bajada no está ni pedida ni hecha mientras se comprueba.
+   Si se pausaba entonces, o no se podía leer, no la pedía nadie más y el
+   torrent se quedaba al 99 % con semillas conectadas.
 
 Se han quitado `src/http_api`, `src/tests`, los ejemplos y la interfaz web, que
 la aplicación no usa.
 
-Para actualizar: copiar la versión nueva y volver a aplicar los cuatro.
+Para actualizar: copiar la versión nueva y volver a aplicar los seis.

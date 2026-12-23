@@ -195,7 +195,9 @@ impl Historial {
             }
         }
         let v = d
-            .chunks_exact(FICHA)
+            .as_chunks::<FICHA>()
+            .0
+            .iter()
             .filter_map(|c| Some((c[..16].try_into().ok()?, u32::from_le_bytes(c[16..].try_into().ok()?))))
             .collect();
         Self { ruta, v }

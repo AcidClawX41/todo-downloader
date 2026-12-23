@@ -203,6 +203,12 @@ struct Pedida {
     en_cola: bool,
 }
 
+/// Lo que se espera a que venga alguien a quien se le ha pedido que llame.
+/// Sobra para que salgan todas las que caben en la lista, una por segundo.
+/// Muchos no vienen nunca, y sin olvidarlos la lista se llenaba en unas horas:
+/// desde ahí no se llamaba a nadie más, ni a ellos otra vez.
+const LLAMADA: Duration = Duration::from_secs(14 * 60);
+
 const SEGUIDAS: Duration = Duration::from_secs(10 * 60);
 
 impl Pedida {
@@ -237,7 +243,7 @@ struct Dentro {
     servidor: Option<SocketAddrV4>,
     /// Números bajos a los que hay que pedir que nos llamen, y para qué.
     llamar: VecDeque<u32>,
-    llamados: HashMap<u32, Hash>,
+    llamados: HashMap<u32, (Hash, Instant)>,
     /// Los que nos han pedido, por el servidor, que vayamos nosotros a ellos.
     devolver: Vec<SocketAddrV4>,
     /// Quién espera a que le mandemos algo, por orden de llegada.
@@ -245,6 +251,12 @@ struct Dentro {
     sin_vpn: bool,
     /// Se está escuchando en el puerto.
     oye: bool,
+}
+
+impl Dentro {
+    fn olvidar_llamadas(&mut self, ahora: Instant) {
+        self.llamados.retain(|_, (_, t)| ahora - *t < LLAMADA);
+    }
 }
 
 /// Por dónde se entra: los servidores, y los primeros conocidos de Kad.
@@ -670,6 +682,7 @@ async fn cada_segundo(m: Arc<Motor>) {
             // Con lo que dura un bloqueo sobra para acordarse de los puntos.
             d.pedidas.retain(|_, p| ahora - p.ultima < Duration::from_secs(2 * 3600));
             d.turno.retain(|t| t.conectado || ahora - t.visto < Duration::from_secs(3600));
+            d.olvidar_llamadas(ahora);
             for (h, b) in &mut d.bajadas {
                 let (baja, sube) = (b.bajado - b.antes.0, b.a.ficha.subido - b.antes.1);
                 b.antes = (b.bajado, b.a.ficha.subido);
@@ -833,7 +846,7 @@ impl Motor {
         sumar(b, altas.map(|(id, p)| SocketAddrV4::new(ip_de(*id), *p)), self);
         if fijo && !bajo(yo) {
             for (id, _) in v.into_iter().filter(|(id, _)| bajo(*id) && *id != 0) {
-                if g.llamados.len() < FUENTES && g.llamados.insert(id, h).is_none() {
+                if g.llamados.len() < FUENTES && g.llamados.insert(id, (h, Instant::now())).is_none() {
                     g.llamar.push_back(id);
                 }
             }
@@ -973,13 +986,15 @@ async fn estar_en(m: &Arc<Motor>, a: SocketAddrV4) -> Result<()> {
         if !m.hay_que_estar() {
             return Ok(());
         }
+        // De doscientos en doscientos, y los demás en la vuelta siguiente.
         let ahora = m.ofrecido();
+        ofrecido.retain(|x| ahora.contains(x));
+        let nuevos: Vec<_> = ahora.into_iter().filter(|x| !ofrecido.contains(x)).take(200).collect();
         // Uno vacío cada pocos minutos es el «sigo aquí» de la red.
-        if ahora != ofrecido || ultimo.elapsed() > Duration::from_secs(240) {
-            let nuevos: Vec<_> = ahora.iter().filter(|x| !ofrecido.contains(x)).take(200).cloned().collect();
+        if !nuevos.is_empty() || ultimo.elapsed() > Duration::from_secs(240) {
             let id = m.d().id;
             t.manda(&ofrecer(&nuevos, id, m.puerto, opciones)).await?;
-            ofrecido = ahora;
+            ofrecido.extend(nuevos);
             ultimo = Instant::now();
         }
         for (h, n) in m.por_preguntar(a, Duration::from_secs(15 * 60), false) {
@@ -1272,7 +1287,7 @@ impl<'a> Charla<'a> {
                 }
                 let id = self.otro.id;
                 let nuevo = d.hablando.insert(self.a);
-                self.quiero = d.llamados.remove(&id).filter(|_| bajo(id)).or_else(|| {
+                self.quiero = d.llamados.remove(&id).map(|x| x.0).filter(|_| bajo(id)).or_else(|| {
                     let b = d.bajadas.iter().find(|(_, b)| b.quiere() && b.fuentes.contains_key(&self.a));
                     b.map(|(h, _)| *h).filter(|_| nuevo)
                 });
@@ -2031,9 +2046,11 @@ mod tests {
         let p = l.local_addr().unwrap().port();
         tokio::spawn(async move {
             let (gente, recados) = (Gente::default(), Recados::default());
-            for n in 0.. {
+            let mut n = 0;
+            loop {
                 let (s, _) = l.accept().await.unwrap();
                 tokio::spawn(uno(s, gente.clone(), recados.clone(), n, bajos));
+                n += 1;
             }
         });
         aqui(p)
@@ -2190,6 +2207,119 @@ mod tests {
         }
         assert_eq!(vistos.len(), 12);
         m.cerrar();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn a_quien_no_devuelve_la_llamada_se_le_olvida_y_se_vuelve_a_probar() {
+        let m = motor(vec![], None, 0).await;
+        let d = carpeta("llamadas");
+        let h = [3; 16];
+        m.anadir(&Enlace { hash: h, nombre: "x".into(), bytes: 1000, fuentes: vec![] }, &d);
+        m.d().id = u32::from_le_bytes([80, 1, 2, 3]);
+        let responde = |desde: u32| {
+            let mut b = h.to_vec();
+            b.push(200);
+            (desde..desde + 200).for_each(|i| b.extend([&i.to_le_bytes()[..], &[0x36, 0x12]].concat()));
+            m.llegan_fuentes(&b, true);
+        };
+        [1, 201, 401, 601].into_iter().for_each(responde);
+        assert_eq!(m.d().llamados.len(), FUENTES);
+        assert_eq!(m.d().llamar.len(), FUENTES);
+        // Han salido todas y no ha venido nadie.
+        m.d().llamar.clear();
+        responde(1);
+        assert!(m.d().llamar.is_empty());
+        m.d().olvidar_llamadas(Instant::now() + LLAMADA);
+        responde(1);
+        assert_eq!(m.d().llamar.len(), 200);
+        m.cerrar();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn se_ofrece_todo_aunque_sea_mucho() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s = aqui(l.local_addr().unwrap().port());
+        let dichos = Arc::new(Mutex::new(HashSet::new()));
+        let oye = dichos.clone();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let mut t = Tubo::nuevo(Box::new(s));
+            t.manda(&paquete(0x40, &[127, 0, 0, 1, 0, 0, 0, 0])).await.unwrap();
+            while let Ok((_, orden, d)) = t.siguiente().await {
+                if orden != 0x15 {
+                    continue;
+                }
+                let mut l = Lector(&d);
+                for _ in 0..l.numero(4).unwrap() {
+                    let h: Hash = l.trozo(16).unwrap().try_into().unwrap();
+                    l.trozo(6).unwrap();
+                    for _ in 0..l.numero(4).unwrap() {
+                        l.etiqueta().unwrap();
+                    }
+                    assert!(oye.lock().unwrap().insert(h), "repetido");
+                }
+            }
+        });
+        let d = carpeta("muchos");
+        let m = motor(vec![s], None, 0).await;
+        for i in 0..230u32 {
+            let r = d.join(format!("{i}"));
+            std::fs::write(&r, i.to_le_bytes()).unwrap();
+            sembrar(&m, &r);
+        }
+        hasta("los 230", || dichos.lock().unwrap().len() == 230).await;
+        m.cerrar();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Una sesión larga en poco rato. Se mira a mano:
+    /// `cargo test --release aguante_ed2k -- --ignored --nocapture`
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "de aguante"]
+    async fn aguante_ed2k() {
+        let d = carpeta("aguante");
+        let a = motor(vec![], None, 0).await;
+        let b = motor(vec![], None, 0).await;
+        let vueltas = std::env::var("TD_VUELTAS").ok().and_then(|v| v.parse().ok()).unwrap_or(120u32);
+        for i in 0..vueltas {
+            let mut v = datos(3_000_000);
+            v[..4].copy_from_slice(&i.to_le_bytes());
+            let r = d.join("s.bin");
+            std::fs::write(&r, &v).unwrap();
+            sembrar(&a, &r);
+            let e = enlace(&v, vec![aqui(a.puerto)]);
+            // Mientras, gente que molesta: basura, paquetes enormes a medias,
+            // saludos que no siguen y cortes.
+            for k in 0..8u32 {
+                let p = a.puerto;
+                tokio::spawn(async move {
+                    let Ok(mut s) = TcpStream::connect(aqui(p)).await else { return };
+                    let b = match k % 4 {
+                        0 => datos(5000),
+                        1 => [&[0xE3, 0xFF, 0xFF, 0x1F, 0, 1][..], &datos(100_000)].concat(),
+                        2 => paquete(0x01, &[16]),
+                        _ => vec![],
+                    };
+                    let _ = s.write_all(&b).await;
+                    sleep(Duration::from_millis(300)).await;
+                });
+            }
+            assert!(b.anadir(&e, &d.join("b")), "{i}");
+            hasta("bajado", || b.vistas().iter().any(|v| v.acabada)).await;
+            assert_eq!(std::fs::read(d.join("b/La cosa.bin")).unwrap(), v, "{i}");
+            b.quitar(&e.hash, true);
+            a.quitar(&e.hash, false);
+            let _ = std::fs::remove_dir_all(d.join("b"));
+            if i % (vueltas / 12).max(1) == 0 || i + 1 == vueltas {
+                let (x, y) = (a.d(), b.d());
+                println!("vuelta {i}: {} · hablando {}/{} · turnos {} · pedidas {} · bajadas {}/{}", crate::torrents::gasto(), x.hablando.len(), y.hablando.len(), x.turno.len(), y.pedidas.len(), x.bajadas.len(), y.bajadas.len());
+            }
+        }
+        a.cerrar();
+        b.cerrar();
         let _ = std::fs::remove_dir_all(&d);
     }
 

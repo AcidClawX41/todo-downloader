@@ -106,6 +106,8 @@ impl PieceTracker {
         for piece in self.inflight.into_keys() {
             self.chunks.mark_piece_broken_if_not_have(piece);
         }
+        // Todo Downloader: y las que se estaban comprobando.
+        self.chunks.requeue_forgotten();
         self.chunks
     }
 
@@ -645,6 +647,17 @@ mod tests {
             AcquireResult::Reserved(p) => assert_eq!(p.get(), 0),
             _ => panic!("Expected to reserve piece 0 after into_chunks"),
         }
+    }
+
+    /// Todo Downloader: pausar mientras se comprueba una pieza la perdía.
+    #[test]
+    fn test_into_chunks_requeues_piece_being_checked() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(5));
+        let piece = tracker.chunks().get_lengths().validate_piece_index(0).unwrap();
+        tracker.chunks.reserve_needed_piece(piece);
+        assert!(!tracker.chunks.is_queued(piece));
+        let chunks = tracker.into_chunks();
+        assert!(chunks.is_queued(piece));
     }
 
     #[test]
