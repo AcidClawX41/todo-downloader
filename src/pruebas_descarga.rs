@@ -141,6 +141,21 @@ async fn las_credenciales_no_siguen_a_otro_servidor() {
     assert!(!v.iter().any(|c| c.contains("secreto") || c.contains("a=b")), "han llegado al otro servidor");
 }
 
+/// Cambian el archivo por otro del mismo tamaño mientras se baja por trozos.
+#[tokio::test(flavor = "multi_thread")]
+async fn si_lo_cambian_a_mitad_no_se_mezclan_los_dos() {
+    let c = Caso::nuevo("cambia");
+    let (viejo, nuevo) = (datos(17 << 20, 1), Arc::new(datos(17 << 20, 2)));
+    let n2 = nuevo.clone();
+    // El sondeo y los cuatro tramos ven el viejo, y se cortan a la mitad.
+    let url = servir(move |p, s| match p.num {
+        0..=4 => dar(s, &p, &viejo, "a", 2 << 20),
+        _ => dar(s, &p, &n2, "b", usize::MAX),
+    });
+    let sp = spec(&format!("{url}/x.zip"), c.0.join("x.zip"), 4);
+    assert!(insistir(&sp, 3).await.unwrap() == *nuevo, "mitades de dos archivos distintos");
+}
+
 const PAGINA: &str = "\n<!DOCTYPE html><html><body>Your link has expired</body></html>";
 
 fn pagina(s: &mut TcpStream) {

@@ -9901,6 +9901,7 @@ async fn bajar_tramo(
     fin: u64,
     bajados: &std::sync::atomic::AtomicU64,
     cancel: &Arc<AtomicBool>,
+    origen: &Origen,
 ) -> anyhow::Result<bool> {
     let inicio = cursor.load(Ordering::Relaxed);
     let pedido = cab.aplicar(client.get(url)).header(reqwest::header::RANGE, format!("bytes={inicio}-{fin}")).send();
@@ -9913,6 +9914,14 @@ async fn bajar_tramo(
     let code = resp.status().as_u16();
     if code != 206 {
         anyhow::bail!("el servidor dejó de aceptar rangos (HTTP {code})");
+    }
+    // Un tramo que se corta vuelve a pedir horas después de empezar: lo que hay
+    // en el servidor puede ser ya otro archivo.
+    if !origen.mismo_que(&Origen::de(&resp, total_de_rango(&resp).unwrap_or(0))) {
+        return Err(Cambiado.into());
+    }
+    if inicio_de_rango(&resp).is_some_and(|i| i != inicio) {
+        anyhow::bail!(msg_lang("el servidor ha dado un trozo que no es el pedido", "the server sent a different part than the one requested"));
     }
 
     let mut resp = resp;
@@ -9953,6 +9962,7 @@ async fn descarga_troceada(
     part: &std::path::Path,
     estado: &std::path::Path,
     tx: &UnboundedSender<Ev>,
+    origen: Origen,
 ) -> anyhow::Result<HttpOutcome> {
     use std::sync::atomic::AtomicU64;
 
@@ -10002,11 +10012,13 @@ async fn descarga_troceada(
     let _ = tx.send(Ev::Size(spec.id, total));
 
     let cab = Cabeceras::de(spec).hacia(spec, url);
+    let origen = Arc::new(origen);
+    let cambiado = Arc::new(AtomicBool::new(false));
     let mut tareas = Vec::with_capacity(tramos.len());
     for (idx, (_, _, fin)) in tramos.iter().enumerate() {
         let (client, url, cab) = (client.clone(), url.to_string(), cab.clone());
         let (arch, cursores, bajados) = (arch.clone(), cursores.clone(), bajados.clone());
-        let cancel = spec.cancel.clone();
+        let (cancel, origen, cambiado) = (spec.cancel.clone(), origen.clone(), cambiado.clone());
         let fin = *fin;
         tareas.push(tokio::spawn(async move {
             let mut fallos = 0u32;
@@ -10021,12 +10033,16 @@ async fn descarga_troceada(
                 // Ok(false) sin haber llegado al final = la conexión se cortó
                 // limpiamente antes de tiempo. Se reintenta desde el cursor.
                 let fallo = match bajar_tramo(
-                    &client, &url, &cab, &arch, &cursores[idx], fin, &bajados, &cancel,
+                    &client, &url, &cab, &arch, &cursores[idx], fin, &bajados, &cancel, &origen,
                 )
                 .await
                 {
                     Ok(true) => return Ok(true),
                     Ok(false) => None,
+                    Err(e) if e.is::<Cambiado>() => {
+                        cambiado.store(true, Ordering::Relaxed);
+                        return Err(e);
+                    }
                     Err(e) => Some(e),
                 };
 
@@ -10055,6 +10071,16 @@ async fn descarga_troceada(
     let mut ultimo_guardado = Instant::now();
     loop {
         tokio::time::sleep(Duration::from_millis(150)).await;
+        if cambiado.load(Ordering::Relaxed) {
+            // Los demás tramos son del archivo de antes: no valen, ni lo bajado.
+            tareas.iter().for_each(|t| t.abort());
+            for t in tareas {
+                let _ = t.await;
+            }
+            drop(arch);
+            descartar_part(part).await;
+            return Err(Cambiado.into());
+        }
         let hecho = bajados.load(Ordering::Relaxed);
         let vel = hecho.saturating_sub(ya) as f64 / t0.elapsed().as_secs_f64().max(0.001);
         let _ = tx.send(Ev::Progress(spec.id, hecho, vel));
@@ -10197,6 +10223,18 @@ impl Origen {
     }
 }
 
+/// El servidor ha cambiado el archivo por otro mientras se bajaba.
+#[derive(Debug)]
+struct Cambiado;
+
+impl std::fmt::Display for Cambiado {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(msg_lang("el archivo ha cambiado en el servidor mientras se bajaba", "the file changed on the server while it was downloading"))
+    }
+}
+
+impl std::error::Error for Cambiado {}
+
 /// Descarta lo que haya a medias de un archivo, con sus ficheros de estado.
 async fn descartar_part(part: &std::path::Path) {
     let _ = tokio::fs::remove_file(part).await;
@@ -10208,6 +10246,12 @@ async fn descartar_part(part: &std::path::Path) {
 fn total_de_rango(resp: &reqwest::Response) -> Option<u64> {
     let v = resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
     v.rsplit_once('/')?.1.trim().parse().ok()
+}
+
+/// Dónde empieza lo que manda: el 5 de `bytes 5-9/10`.
+fn inicio_de_rango(resp: &reqwest::Response) -> Option<u64> {
+    let v = resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
+    v.trim().strip_prefix("bytes")?.split('-').next()?.trim().parse().ok()
 }
 
 /// Por debajo de esto no se anota el origen ni se reanuda sin él: volver a
@@ -10249,8 +10293,7 @@ async fn try_http(
                     descartar_part(&part).await;
                 }
                 origen.guardar(&part).await;
-                return descarga_troceada(client, spec, &url_final, total, &part, &estado, tx)
-                    .await;
+                return descarga_troceada(client, spec, &url_final, total, &part, &estado, tx, origen).await;
             }
             // Hay un `.part` pero SIN fichero de estado: viene de la ruta de una
             // sola conexión. Se respeta y se reanuda por ahí, en vez de tirar lo
