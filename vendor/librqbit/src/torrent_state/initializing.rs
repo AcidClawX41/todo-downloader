@@ -10,14 +10,14 @@ use anyhow::Context;
 
 use rand::{RngExt, seq::IteratorRandom};
 use size_format::SizeFormatterBinary as SF;
-use tracing::{info, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::{
     api::TorrentIdOrHash,
     bitv::BitV,
     bitv_factory::BitVFactory,
     chunk_tracker::{ChunkTracker, compute_selected_pieces},
-    file_ops::FileOps,
+    file_ops::{FileOps, check_files_present},
     type_aliases::{BF, FileStorage},
 };
 
@@ -83,8 +83,10 @@ impl TorrentStateInitializing {
         &self,
         bitv_factory: &dyn BitVFactory,
         have_pieces: Option<Box<dyn BitV>>,
-    ) -> Option<Box<dyn BitV>> {
-        let hp = have_pieces?;
+    ) -> anyhow::Result<Option<Box<dyn BitV>>> {
+        let Some(hp) = have_pieces else {
+            return Ok(None);
+        };
         let actual = hp.as_bytes().len();
         let expected = self.metadata.lengths().piece_bitfield_bytes();
         if actual != expected {
@@ -93,8 +95,32 @@ impl TorrentStateInitializing {
                 expected,
                 "the bitfield loaded isn't of correct length, ignoring it, will do full check"
             );
-            return None;
+            return Ok(None);
         }
+
+        // Todo Downloader: si falta un archivo, se dice. Abrir el torrent ha creado
+        // uno vacío en su sitio: también se quita.
+        let missing = self
+            .shared
+            .spawner
+            .block_in_place_with_semaphore(|| {
+                let infos = &self.metadata.file_infos;
+                let piece_length = self.metadata.lengths().default_piece_length();
+                let r = check_files_present(&self.files, infos, piece_length, hp.as_slice());
+                if let Err(m) = &r {
+                    for (idx, fi) in infos.iter().enumerate() {
+                        if m.0.contains(&fi.relative_filename)
+                            && self.files.pread_exact(idx, 0, &mut [0u8]).is_err()
+                            && let Err(e) = self.files.remove_file(idx, &fi.relative_filename)
+                        {
+                            debug!("error removing empty file: {e:#}");
+                        }
+                    }
+                }
+                r
+            })
+            .await;
+        missing?;
 
         let is_broken = self
             .shared
@@ -150,7 +176,8 @@ impl TorrentStateInitializing {
                     })
                     .enumerate()
                 {
-                    if fo.check_piece(piece_id).is_err() {
+                    // Todo Downloader: que no coincida (Ok(false)) también es estar mal.
+                    if !matches!(fo.check_piece(piece_id), Ok(true)) {
                         return true;
                     }
 
@@ -176,10 +203,10 @@ impl TorrentStateInitializing {
                 warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, "error clearing bitfield: {e:#}");
             }
             self.checked_bytes.store(0, Ordering::Relaxed);
-            return None;
+            return Ok(None);
         }
 
-        Some(hp)
+        Ok(Some(hp))
     }
 
     pub async fn check(&self) -> anyhow::Result<TorrentStatePaused> {
@@ -203,7 +230,7 @@ impl TorrentStateInitializing {
                 .context("error loading have_pieces")?
         };
 
-        let have_pieces = self.validate_fastresume(&*bitv_factory, have_pieces).await;
+        let have_pieces = self.validate_fastresume(&*bitv_factory, have_pieces).await?;
 
         let have_pieces = match have_pieces {
             Some(h) => h,

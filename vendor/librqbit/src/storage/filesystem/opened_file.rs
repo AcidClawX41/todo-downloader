@@ -24,8 +24,21 @@ impl OurFileExt for File {
         // pwrite_all goes through pwrite64 and takes the u64 as is, so past that point
         // write the two buffers one after the other instead.
         match nix::libc::off_t::try_from(offset) {
-            Ok(offset) => {
-                nix::sys::uio::pwritev(self, &bufs, offset).context("error calling pwritev")
+            Ok(at) => {
+                let n = nix::sys::uio::pwritev(self, &bufs, at).context("error calling pwritev")?;
+                // Todo Downloader: con el disco casi lleno escribe solo una parte y no
+                // da error. Lo que falta se escribe aparte, y ahí sí lo da.
+                let (first, second) = (&bufs[0][..], &bufs[1][..]);
+                let total = first.len() + second.len();
+                if n < total {
+                    if n < first.len() {
+                        self.pwrite_all(offset + n as u64, &first[n..])?;
+                    }
+                    let done = n.saturating_sub(first.len());
+                    let from = offset + (first.len() + done) as u64;
+                    self.pwrite_all(from, &second[done..])?;
+                }
+                Ok(total)
             }
             Err(_) => pwrite_all_unvectored(self, offset, bufs),
         }

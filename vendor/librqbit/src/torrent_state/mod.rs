@@ -40,7 +40,7 @@ use tracing::warn;
 use crate::Session;
 use crate::chunk_tracker::ChunkTracker;
 use crate::file_info::FileInfo;
-use crate::file_ops::CheckPaused;
+use crate::file_ops::{CheckPaused, check_files_present};
 use crate::limits::LimitsConfig;
 use crate::session::TorrentId;
 use crate::spawn_utils::BlockingSpawner;
@@ -439,6 +439,18 @@ impl ManagedTorrent {
                         return Ok(());
                     }
                     let paused = g.state.take().assert_paused();
+                    // Todo Downloader: en pausa los archivos están sueltos y se han
+                    // podido borrar. Decirlo, en vez de «compartir» lo que no hay.
+                    if let Err(e) = check_files_present(
+                        &paused.files,
+                        &paused.metadata.file_infos,
+                        paused.metadata.lengths().default_piece_length(),
+                        paused.chunk_tracker.get_have_pieces().as_slice(),
+                    ) {
+                        g.state = ManagedTorrentState::Error(e.into());
+                        t.state_change_notify.notify_waiters();
+                        return Ok(());
+                    }
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let live = TorrentStateLive::new(paused, tx, token.clone())?;
                     g.state = ManagedTorrentState::Live(live.clone());

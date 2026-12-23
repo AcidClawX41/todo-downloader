@@ -1168,6 +1168,32 @@ pub fn torrent_elegidos(n: usize, bytes: &str) -> String {
     format!("{} · {bytes}", cuantos(n, ["archivo elegido", "archivos elegidos"], ["file chosen", "files chosen"]))
 }
 
+pub fn torrent_falta(archivo: &str) -> String {
+    if lang() == Lang::Es {
+        format!("Falta «{archivo}»: se ha borrado o movido. Devuélvelo a su sitio y pulsa ▶, o pulsa ▶ para bajarlo otra vez.")
+    } else {
+        format!("“{archivo}” is missing: it was deleted or moved. Put it back and press ▶, or press ▶ to download it again.")
+    }
+}
+
+pub fn torrent_sin_borrar(donde: &str) -> String {
+    if lang() == Lang::Es {
+        format!("no se ha podido borrar {donde}. ¿Lo tiene abierto otro programa?")
+    } else {
+        format!("could not delete {donde}. Does another program have it open?")
+    }
+}
+
+/// Lo que queda en el disco, y si no llega, que no cabe.
+pub fn torrent_sitio(hace_falta: &str, libre: &str, cabe: bool) -> String {
+    match (lang() == Lang::Es, cabe) {
+        (true, true) => format!("Quedan {libre} libres en esa carpeta"),
+        (true, false) => format!("⚠ No cabe: hacen falta {hace_falta} y quedan {libre}"),
+        (false, true) => format!("{libre} free in that folder"),
+        (false, false) => format!("⚠ It does not fit: it needs {hace_falta} and there are {libre} left"),
+    }
+}
+
 /// Estado de la conexión: puerto y lista de bloqueo.
 pub fn torrent_conexion(puerto: &str, bloqueados: usize) -> String {
     let es = lang() == Lang::Es;

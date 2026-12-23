@@ -36,6 +36,17 @@ pub enum AlTerminar {
     Parar,
 }
 
+impl AlTerminar {
+    /// ¿Ya ha compartido lo que se quería, uno que está entero?
+    pub fn cumplido(self, subido: u64, total: u64) -> bool {
+        match self {
+            Self::Compartir => false,
+            Self::Parar => true,
+            Self::Hasta(r) => subido as f64 >= total as f64 * f64::from(r) / 100.0,
+        }
+    }
+}
+
 /// Cómo se conecta el cliente. Cambiarlo exige volver a abrir la sesión.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -153,7 +164,7 @@ impl Handle {
                 TorrentStatsState::Paused => State::Paused,
                 TorrentStatsState::Error => State::Error,
             },
-            error: s.error,
+            error: s.error.as_deref().map(explicar),
             progress: (s.progress_bytes as f32 / total as f32).clamp(0.0, 1.0),
             downloaded: s.progress_bytes,
             total: s.total_bytes,
@@ -240,12 +251,67 @@ fn por_nombre(v: &mut [Archivo]) {
     v.sort_by_cached_key(|a| a.nombre.to_lowercase());
 }
 
+/// El error del motor, dicho para quien lo lee: casi siempre es que falta el
+/// archivo o que no queda sitio. Lo demás, la primera línea y la causa.
+fn explicar(e: &str) -> String {
+    if let Some(n) = e.lines().next().and_then(|l| l.strip_prefix("missing file: ")) {
+        return crate::i18n::torrent_falta(n);
+    }
+    // ENOSPC y EDQUOT; ERROR_HANDLE_DISK_FULL y ERROR_DISK_FULL.
+    let lleno: &[&str] = if cfg!(windows) { &["(os error 39)", "(os error 112)"] } else { &["(os error 28)", "(os error 122)", "(os error 69)"] };
+    if lleno.iter().any(|c| e.contains(c)) {
+        return m("No queda sitio en el disco. Libera espacio y pulsa ▶ para seguir.", "The disk is full. Free some space and press ▶ to go on.").into();
+    }
+    // Lo que sigue a «Stack backtrace» no le sirve a nadie en pantalla.
+    let e = e.split("\n\nStack backtrace").next().unwrap_or(e);
+    let mut l = e.lines().map(str::trim).filter(|l| !l.is_empty() && *l != "Caused by:");
+    match (l.next(), l.last()) {
+        // Las causas vienen numeradas.
+        (Some(a), Some(b)) => format!("{a}: {}", b.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(": ")),
+        (Some(a), None) => a.into(),
+        _ => String::new(),
+    }
+}
+
+/// Bytes libres donde está (o estará) esa carpeta. `None` si no se sabe.
+pub fn libre_en(carpeta: &Path) -> Option<u64> {
+    let hay = carpeta.ancestors().find(|p| p.is_dir())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let ruta = std::ffi::CString::new(hay.as_os_str().as_bytes()).ok()?;
+        let mut s = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: la ruta acaba en cero y `s` solo se lee si la llamada ha ido bien.
+        let s = unsafe { (libc::statvfs(ruta.as_ptr(), s.as_mut_ptr()) == 0).then(|| s.assume_init())? };
+        #[allow(clippy::unnecessary_cast, clippy::useless_conversion)] // en macOS son de otro tamaño
+        Some(u64::from(s.f_bavail) * s.f_frsize as u64)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let ruta: Vec<u16> = hay.as_os_str().encode_wide().chain([0]).collect();
+        let mut libre = 0u64;
+        // SAFETY: la ruta acaba en cero y los otros dos datos son opcionales.
+        let bien = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(ruta.as_ptr(), &mut libre, std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        (bien != 0).then_some(libre)
+    }
+}
+
 /// Lo que hay dentro de un torrent que todavía no se ha añadido.
 pub struct Contenido {
     pub nombre: String,
     pub archivos: Vec<Archivo>,
     bytes: Vec<u8>,
     vistos: Vec<SocketAddr>,
+}
+
+impl Contenido {
+    /// Lo que mide lo elegido.
+    pub fn elegido(&self) -> u64 {
+        self.archivos.iter().filter(|a| a.elegido).map(|a| a.bytes).sum()
+    }
 }
 
 /// Fachada del cliente BitTorrent. Se crea de forma perezosa (la primera vez
@@ -470,9 +536,18 @@ impl Client {
         let _ = self.session.unpause(h).await;
     }
 
-    /// Elimina el torrent de la sesión. `delete_files` decide si borra lo bajado.
-    pub async fn remove(&self, h: &Arc<ManagedTorrent>, delete_files: bool) {
+    /// Elimina el torrent de la sesión. `delete_files` decide si borra lo bajado,
+    /// y entonces devuelve lo que no se ha podido borrar: en Windows, lo que
+    /// tenga abierto otro programa.
+    pub async fn remove(&self, h: &Arc<ManagedTorrent>, delete_files: bool) -> Vec<PathBuf> {
+        let rutas: Vec<PathBuf> = if delete_files {
+            let base = h.output_folder().to_path_buf();
+            h.with_metadata(|m| m.file_infos.iter().filter(|f| !f.attrs.padding).map(|f| base.join(&f.relative_filename)).collect()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let _ = self.session.delete(h.id().into(), delete_files).await;
+        rutas.into_iter().filter(|r| r.exists()).collect()
     }
 
     /// Corta toda conexión, DHT incluida. Lo recordado no cambia: al volver a
@@ -510,6 +585,10 @@ impl Compartido {
         let t = self.total.entry(hash.into()).or_default();
         *t += nuevo;
         *t
+    }
+
+    pub fn total(&self, hash: &str) -> u64 {
+        self.total.get(hash).copied().unwrap_or(0)
     }
 
     pub fn olvidar(&mut self, hash: &str) {
@@ -783,6 +862,103 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Borrado por fuera, se dice, y no se vuelve a bajar hasta que se pida:
+    /// ni al abrir la aplicación otra vez, ni al reanudar. Y si lo que hay en el
+    /// disco ya no es lo que se bajó, no se da por bueno.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lo_borrado_por_fuera_no_vuelve_solo() {
+        let dir = carpeta("borrado");
+        let origen = dir.join("o");
+        std::fs::create_dir_all(&origen).unwrap();
+        let v: Vec<u8> = (0..3_000_000u32).map(|n| (n.wrapping_mul(2654435761) >> 11) as u8).collect();
+        std::fs::write(origen.join("x.bin"), &v).unwrap();
+        let t = torrent_de(&origen, vec![]).await;
+        let a = cliente(&dir, Limits::default(), cerrado(), None).await;
+        let ha = handle(a.add(a.mirar(&t).await.unwrap(), texto(&origen)).await.unwrap());
+        hasta("la semilla", || ha.snapshot().finished).await;
+        let r = dir.join("b/x.bin");
+        let memoria = dir.join("memoria");
+        let abrir = || Client::new(dir.clone(), Limits::default(), cerrado(), None, Some(memoria.clone()));
+
+        let b = abrir().await.unwrap();
+        let mut c = b.mirar(&t).await.unwrap();
+        c.vistos = vec![local(&a)];
+        let h = handle(b.add(c, texto(&dir.join("b"))).await.unwrap());
+        hasta("bajado", || h.snapshot().finished).await;
+        b.parar().await;
+
+        // Cerrada la aplicación, se borra.
+        std::fs::remove_file(&r).unwrap();
+        let b = abrir().await.unwrap();
+        let h = handle(b.recordados().remove(0));
+        let mirado = |h: &Handle| !matches!(h.snapshot().state, State::Initializing);
+        hasta("se ha mirado", || mirado(&h)).await;
+        assert!(h.snapshot().state == State::Error && !r.exists(), "al abrir: {:?}, existe {}", h.snapshot().error, r.exists());
+        assert!(h.snapshot().error.unwrap().contains("x.bin"));
+        std::fs::write(&r, &v).unwrap();
+        b.resume(&h.inner).await;
+        hasta("devuelto a su sitio, vale", || h.snapshot().finished).await;
+
+        // En pausa, se borra; reanudar lo dice, y volver a pedirlo lo baja.
+        b.pause(&h.inner).await;
+        std::fs::remove_file(&r).unwrap();
+        b.resume(&h.inner).await;
+        assert!(h.snapshot().state == State::Error && !r.exists(), "al reanudar: existe {}", r.exists());
+        b.resume(&h.inner).await;
+        hasta("empieza de cero", || h.snapshot().state == State::Live).await;
+        assert!(!h.snapshot().finished && r.exists());
+        b.remove(&h.inner, true).await;
+
+        // Mide lo mismo, pero no es lo mismo.
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        std::fs::write(&r, &v).unwrap();
+        let h = handle(b.add(b.mirar(&t).await.unwrap(), texto(&dir.join("b"))).await.unwrap());
+        hasta("ya estaba", || h.snapshot().finished).await;
+        b.parar().await;
+        std::fs::write(&r, vec![0u8; v.len()]).unwrap();
+        let b = abrir().await.unwrap();
+        let h = handle(b.recordados().remove(0));
+        hasta("se ha mirado", || mirado(&h)).await;
+        assert!(!h.snapshot().finished, "da por bueno lo que no es");
+        a.parar().await;
+        b.parar().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Con el disco lleno se para, lo dice, y al hacer sitio ▶ lo termina.
+    /// Necesita uno pequeño: `mount -t tmpfs -o size=3m tmpfs /mnt/td`, y
+    /// `TD_DISCO=/mnt/td cargo test disco_lleno -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "necesita un disco pequeño"]
+    async fn disco_lleno() {
+        let disco = PathBuf::from(std::env::var("TD_DISCO").expect("falta TD_DISCO"));
+        let dir = carpeta("lleno");
+        let origen = dir.join("o");
+        std::fs::create_dir_all(&origen).unwrap();
+        let v: Vec<u8> = (0..2_000_000u32).map(|n| (n.wrapping_mul(2654435761) >> 11) as u8).collect();
+        std::fs::write(origen.join("x.bin"), &v).unwrap();
+        let t = torrent_de(&origen, vec![]).await;
+        let a = cliente(&dir, Limits::default(), cerrado(), None).await;
+        let b = cliente(&dir, Limits::default(), cerrado(), None).await;
+        let ha = handle(a.add(a.mirar(&t).await.unwrap(), texto(&origen)).await.unwrap());
+        hasta("la semilla", || ha.snapshot().finished).await;
+        std::fs::write(disco.join("estorbo"), vec![1u8; 2_000_000]).unwrap();
+        let mut c = b.mirar(&t).await.unwrap();
+        c.vistos = vec![local(&a)];
+        println!("libre {:?}, pide {}", libre_en(&disco), c.elegido());
+        let h = handle(b.add(c, texto(&disco)).await.unwrap());
+        hasta("se para", || h.snapshot().state == State::Error).await;
+        println!("{}", h.snapshot().error.unwrap());
+        std::fs::remove_file(disco.join("estorbo")).unwrap();
+        b.resume(&h.inner).await;
+        hasta("sigue", || h.snapshot().state == State::Live).await;
+        println!("al volver: {}", h.snapshot().progress);
+        assert!(!h.snapshot().finished);
+        a.parar().await;
+        b.parar().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Una sesión larga en poco rato: la misma sesión baja, comprueba y quita
     /// un torrent detrás de otro, con pausas por medio. Se mira a mano:
     /// `cargo test --release aguante_torrent -- --ignored --nocapture`
@@ -1022,6 +1198,29 @@ mod tests {
         c.olvidar("a");
         assert_eq!(c.sumar("a", 0), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn los_errores_del_motor_se_entienden() {
+        assert!(explicar("missing file: cosas/x.bin\n\nStack backtrace:\n   0: a").contains("«cosas/x.bin»"));
+        let lleno = if cfg!(windows) { 112 } else { 28 };
+        assert!(explicar(&format!("error writing to file 0\n\nCaused by:\n    No (os error {lleno})")).contains('▶'));
+        assert_eq!(explicar("uno\n\nCaused by:\n    0: dos\n    1: tres\n\nStack backtrace:\n 0: a"), "uno: tres");
+        assert_eq!(explicar("uno"), "uno");
+    }
+
+    #[test]
+    fn el_sitio_libre_se_mira_aunque_la_carpeta_no_exista() {
+        let t = std::env::temp_dir();
+        let l = libre_en(&t.join("no/existe")).unwrap();
+        assert!(l > 0 && libre_en(&t).is_some());
+    }
+
+    #[test]
+    fn cuando_ha_compartido_bastante() {
+        let c = |a: AlTerminar, s| a.cumplido(s, 1000);
+        assert!(!c(AlTerminar::Compartir, 9000) && c(AlTerminar::Parar, 0));
+        assert!(!c(AlTerminar::Hasta(150), 1499) && c(AlTerminar::Hasta(150), 1500));
     }
 
     #[test]

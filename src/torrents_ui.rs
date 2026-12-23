@@ -12,6 +12,8 @@ pub struct Estado {
     mirando: Option<tokio::task::AbortHandle>,
     /// Ya se sabe lo que trae: falta elegir.
     elegir: Option<Contenido>,
+    /// Bytes libres en la carpeta de destino, mirados al recibir el contenido.
+    libre: Option<u64>,
     /// El que tiene los detalles abiertos (su hash) y en qué apartado.
     abierto: Option<(String, Detalle)>,
     pares: Pares,
@@ -172,7 +174,10 @@ impl App {
 
     pub fn torrent_contenido(&mut self, c: Contenido) {
         self.torrent_ui.mirando = None;
-        if c.archivos.len() > 1 {
+        self.torrent_ui.libre = torrents::libre_en(&self.settings.torrent_folder());
+        // Si no cabe se pregunta, aunque solo haya un archivo: lleno, el disco
+        // para a medias este y todo lo demás.
+        if c.archivos.len() > 1 || self.torrent_ui.libre.is_some_and(|l| c.elegido() > l) {
             self.torrent_ui.elegir = Some(c);
         } else {
             self.anadir_contenido(c);
@@ -217,12 +222,10 @@ impl App {
             }
             let hash = h.hash();
             let subido = self.torrent_ui.compartido.sumar(&hash, s.uploaded);
-            let cumplido = match self.settings.torrent.al_terminar {
-                AlTerminar::Compartir => false,
-                AlTerminar::Parar => true,
-                AlTerminar::Hasta(r) => subido as f64 >= s.total as f64 * f64::from(r) / 100.0,
-            };
-            if s.finished && cumplido && self.torrent_ui.ya_parados.insert(hash) {
+            if !s.finished {
+                // Se le han pedido más archivos: cuando acabe, a parar otra vez.
+                self.torrent_ui.ya_parados.remove(&hash);
+            } else if self.settings.torrent.al_terminar.cumplido(subido, s.total) && self.torrent_ui.ya_parados.insert(hash) {
                 if let Some(c) = self.torrent_client.clone() {
                     let h = h.inner.clone();
                     self.rt.spawn(async move { c.pause(&h).await });
@@ -571,7 +574,11 @@ impl App {
                 Some(Detalle::Pares) => {
                     app.torrent_ui.pares.mirar(hash, || h.pares());
                     let via = msg_lang("VÍA", "VIA");
-                    tabla_pares(ui, &app.torrent_ui.pares.lista, &mut app.torrent_ui.banderas, via);
+                    if snap.state == State::Live {
+                        tabla_pares(ui, &app.torrent_ui.pares.lista, &mut app.torrent_ui.banderas, via);
+                    } else {
+                        ui.label(RichText::new(msg_lang("Parado: no está conectado con nadie.", "Stopped: not connected to anyone.")).size(12.0).color(MUTED()));
+                    }
                 }
                 Some(Detalle::Archivos) => {
                     let mut v = h.archivos();
@@ -607,7 +614,8 @@ impl App {
         if ui.small_button("📁").on_hover_text(msg_lang("Abrir la carpeta", "Open the folder")).clicked() {
             let _ = open::that(h.inner.output_folder());
         }
-        let parado = snap.state == State::Paused;
+        // Con error también está parado: sin ▶ no había forma de seguir.
+        let parado = matches!(snap.state, State::Paused | State::Error);
         let pista = match (parado, snap.finished) {
             (true, true) => msg_lang("Compartir", "Share"),
             (true, false) => t(lang, "tip.start"),
@@ -615,6 +623,12 @@ impl App {
             (false, false) => t(lang, "tip.pause"),
         };
         if ui.small_button(if parado { "▶" } else { "⏸" }).on_hover_text(pista).clicked() {
+            // Pedido a mano es querer compartir, también después de reiniciar: si
+            // no, «Parar» lo volvía a parar a los dos segundos.
+            let hash = h.hash();
+            if parado && snap.finished && self.settings.torrent.al_terminar.cumplido(self.torrent_ui.compartido.total(&hash), snap.total) {
+                self.torrent_ui.ya_parados.insert(hash);
+            }
             if let Some(c) = self.torrent_client.clone() {
                 let i = h.inner.clone();
                 self.rt.spawn(async move { if parado { c.resume(&i).await } else { c.pause(&i).await } });
@@ -634,7 +648,12 @@ impl App {
         self.torrent_ui.compartido.olvidar(&h.hash());
         self.torrent_ui.ya_parados.remove(&h.hash());
         if let Some(c) = self.torrent_client.clone() {
-            self.rt.spawn(async move { c.remove(&h.inner, borrar).await });
+            let tx = self.tx.clone();
+            self.rt.spawn(async move {
+                if let Some(r) = c.remove(&h.inner, borrar).await.first() {
+                    let _ = tx.send(Ev::TorrentError(i18n::torrent_sin_borrar(&r.to_string_lossy())));
+                }
+            });
         }
     }
 
@@ -681,6 +700,11 @@ impl App {
             let (n, bytes) = elegidos.fold((0, 0), |(n, b), a| (n + 1, b + a.bytes));
             ui.add_space(4.0);
             ui.label(RichText::new(i18n::torrent_elegidos(n, &fmt_size(bytes as f64))).size(12.0).color(MUTED()));
+            if let Some(l) = self.torrent_ui.libre {
+                let cabe = bytes <= l;
+                let texto = i18n::torrent_sitio(&fmt_size(bytes as f64), &fmt_size(l as f64), cabe);
+                ui.label(RichText::new(texto).size(12.0).color(if cabe { MUTED() } else { AMBER() }));
+            }
             ui.add_enabled_ui(n > 0, |ui| empezar = primary_button(ui, msg_lang("⬇  Descargar", "⬇  Download")).clicked());
         });
         if empezar {
