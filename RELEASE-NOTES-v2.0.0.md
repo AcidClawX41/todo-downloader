@@ -249,6 +249,8 @@ here, download it again: the app will not tell you, because the number is the sa
   while minimised.
 - **Long sessions**: eMule no longer remembers old connections for ever, and
   thumbnails keep appearing after the first 512 rows of the queue.
+- **Danbooru originals download again.** They all ended in *HTTP 403*: the site asks
+  programs to say their name, and only the search and the thumbnails did.
 - **Boorus**: the grid and its button stay in place while things download, a new
   search starts at page 1, and an empty page lets you go back.
 - **MEGA**: two links to files with the same name no longer overwrite each other,
