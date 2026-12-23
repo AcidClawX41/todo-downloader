@@ -1,0 +1,29 @@
+name: Windows files (trial)
+# Temporary: only on the work branch, deleted once it has answered.
+on:
+  push:
+    branches: ["claude/admiring-bell-6kbw9e"]
+jobs:
+  files:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Does Windows mount an ISO marked as sparse?
+        shell: pwsh
+        run: |
+          pip install --quiet pycdlib
+          python -c "import pycdlib,io; i=pycdlib.PyCdlib(); i.new(); i.add_fp(io.BytesIO(b'x'*2000000),2000000,'/A.BIN;1'); i.write('t.iso'); i.close()"
+          function Probar($que) {
+            try { Mount-DiskImage (Resolve-Path t.iso) -ErrorAction Stop | Out-Null; "$que : mounts"; Dismount-DiskImage (Resolve-Path t.iso) | Out-Null }
+            catch { "$que : REFUSED: $($_.Exception.Message)" }
+          }
+          Probar "normal"
+          fsutil sparse setflag t.iso; fsutil sparse queryflag t.iso
+          Probar "sparse"
+          fsutil sparse setflag t.iso 0; fsutil sparse queryflag t.iso
+          Probar "cleared"
+          exit 0
+      - name: Torrent tests
+        run: cargo test torrents -- --nocapture
