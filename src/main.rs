@@ -48,6 +48,7 @@ mod receiver;
 mod red;
 mod emule;
 mod emule_ui;
+mod router;
 mod scripts;
 mod threads;
 mod torrents;

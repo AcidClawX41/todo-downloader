@@ -389,6 +389,9 @@ impl App {
             ui.add(egui::DragValue::new(&mut o.puerto).range(0..=65535));
             ui.checkbox(&mut o.upnp, msg_lang("Pedir al router que lo abra (UPnP)", "Ask the router to open it (UPnP)"));
         });
+        let (pide, con_vpn) = (o.upnp && !self.settings.torrent.proxy, !self.settings.torrent.adaptador.is_empty());
+        let router = self.emule.motor.as_ref().map(|m| m.red()).and_then(|r| Some((r.router?, r.puerto)));
+        torrents_ui::estado_router(ui, pide, con_vpn, router);
         nota(
             ui,
             "0 = uno distinto cada vez. Se respetan la VPN y el proxy elegidos en Torrent; con un proxy el ID es siempre bajo.",

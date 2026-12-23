@@ -1194,6 +1194,37 @@ pub fn torrent_sitio(hace_falta: &str, libre: &str, cabe: bool) -> String {
     }
 }
 
+/// Qué ha contestado el router, y si es buena noticia (`None`: aún no se sabe).
+pub fn router(e: &crate::router::Estado, puerto: u16) -> (String, Option<bool>) {
+    use crate::router::Estado as E;
+    let es = lang() == Lang::Es;
+    let di = |a: String, b: String| if es { a } else { b };
+    match e {
+        E::Preguntando => (di("Preguntando al router…".into(), "Asking the router…".into()), None),
+        E::Abierto { directo: true } => (di(format!("✔ El router ha abierto el puerto {puerto}"), format!("✔ The router opened port {puerto}")), Some(true)),
+        E::Abierto { directo: false } => (
+            di(
+                format!("⚠ El router ha abierto el puerto {puerto}, pero tiene otro delante: tu proveedor comparte la dirección entre varios clientes (CG-NAT) o hay dos routers. Desde fuera no se llega; al proveedor puedes pedirle una dirección propia."),
+                format!("⚠ The router opened port {puerto}, but there is another one in front: your provider shares the address among customers (CG-NAT) or you have two routers. It cannot be reached from outside; you can ask your provider for an address of your own."),
+            ),
+            Some(false),
+        ),
+        E::Nadie => (
+            di("⚠ No ha contestado ningún router. Mira si tiene UPnP activado, o abre el puerto a mano.".into(), "⚠ No router answered. Check that it has UPnP turned on, or open the port by hand.".into()),
+            Some(false),
+        ),
+        E::Ocupado => (
+            di(format!("⚠ El puerto {puerto} ya lo usa otro equipo de tu red. Pon otro número."), format!("⚠ Port {puerto} is already used by another device on your network. Pick another number.")),
+            Some(false),
+        ),
+        E::No(0) => (di("⚠ El router ha dejado de contestar.".into(), "⚠ The router stopped answering.".into()), Some(false)),
+        E::No(n) => (
+            di(format!("⚠ El router no ha querido abrirlo (error {n}). Tendrás que abrirlo a mano."), format!("⚠ The router refused to open it (error {n}). You will have to open it by hand.")),
+            Some(false),
+        ),
+    }
+}
+
 /// Estado de la conexión: puerto y lista de bloqueo.
 pub fn torrent_conexion(puerto: &str, bloqueados: usize) -> String {
     let es = lang() == Lang::Es;

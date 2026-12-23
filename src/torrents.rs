@@ -23,6 +23,8 @@ use librqbit::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::router;
+
 /// Texto en el idioma activo. Estos mensajes nacen dentro de tareas async, que
 /// no tienen acceso a los ajustes, de ahí el idioma global de `i18n`.
 use crate::msg_lang as m;
@@ -34,6 +36,14 @@ pub enum AlTerminar {
     /// Hasta haber subido tantas centésimas de lo que ocupa (100 = lo mismo).
     Hasta(u32),
     Parar,
+}
+
+impl Opciones {
+    /// Con una VPN elegida no: abriría la conexión de casa, que es la que se
+    /// quiere tapar.
+    pub fn pide_router(&self) -> bool {
+        self.upnp && self.entrantes && self.adaptador.is_empty()
+    }
 }
 
 impl AlTerminar {
@@ -318,6 +328,7 @@ impl Contenido {
 /// que el usuario añade un torrent) para no arrancar DHT si no se usa.
 pub struct Client {
     session: Arc<Session>,
+    router: std::sync::Mutex<Option<router::Puerto>>,
 }
 
 /// Límites de velocidad en KiB/s (0 = sin límite), como los guarda la app.
@@ -399,7 +410,8 @@ fn opciones_de_sesion(o: &Opciones, limits: Limits, proxy: Option<String>, solo_
         listen: (o.entrantes && !con_proxy).then(|| ListenerOptions {
             mode: ListenerMode::TcpAndUtp,
             listen_addr: (comodin, o.puerto).into(),
-            enable_upnp_port_forwarding: o.upnp,
+            // Lo hace `router`, que entiende a más routers y dice cómo ha ido.
+            enable_upnp_port_forwarding: false,
             ipv4_only: solo_v4,
             ..Default::default()
         }),
@@ -446,8 +458,16 @@ impl Client {
         let mut opts = opciones_de_sesion(&o, limits, proxy, solo_v4);
         opts.fastresume = memoria.is_some();
         opts.persistence = memoria.map(|folder| SessionPersistenceConfig::Json { folder: Some(folder) });
+        let con_proxy = opts.connect.as_ref().is_some_and(|c| c.proxy_url.is_some());
         let session = Session::new_with_opts(download_dir, opts).await?;
-        Ok(Self { session })
+        let puerto = session.listen_addr().map(|a| a.port()).filter(|_| o.pide_router() && !con_proxy);
+        let router = puerto.map(|p| router::Puerto::abrir(p, &[router::Via::Tcp, router::Via::Udp]));
+        Ok(Self { session, router: std::sync::Mutex::new(router) })
+    }
+
+    /// Qué ha contestado el router. `None` si no se le ha pedido nada.
+    pub fn router(&self) -> Option<router::Estado> {
+        self.router.lock().ok()?.as_ref().map(router::Puerto::estado)
     }
 
     /// Los torrents que han vuelto de la sesión anterior, en su orden.
@@ -553,6 +573,9 @@ impl Client {
     /// Corta toda conexión, DHT incluida. Lo recordado no cambia: al volver a
     /// abrir, lo que bajaba sigue bajando.
     pub async fn parar(&self) {
+        if let Ok(mut r) = self.router.lock() {
+            *r = None;
+        }
         self.session.stop().await;
     }
 }

@@ -5715,7 +5715,6 @@ dependencies = [
  "keyring",
  "libc",
  "librqbit",
- "librqbit-upnp",
  "md4",
  "network-interface",
  "open",

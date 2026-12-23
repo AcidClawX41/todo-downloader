@@ -26,8 +26,13 @@ ver `LICENSE` en cada una), con estos cambios. En el código llevan el comentari
    liberar el espacio. Ahora lo entero se tiene solo para leer y sin la marca de
    archivo con huecos, en pausa no se tiene nada abierto, y mientras está en uso
    Windows no deja borrarlo.
+8. Un archivo que ya no está se dice (`FilesMissing`) al abrir y al reanudar.
+   Antes se volvía a crear y a bajar entero. Y al abrir, un trozo que no
+   coincide cuenta como roto: solo contaba el que no se podía leer.
+9. En Linux y macOS, con el disco casi lleno `pwritev` escribe una parte sin
+   dar error, y se daba por escrito.
 
 Se han quitado `src/http_api`, `src/tests`, los ejemplos y la interfaz web, que
 la aplicación no usa.
 
-Para actualizar: copiar la versión nueva y volver a aplicar los siete.
+Para actualizar: copiar la versión nueva y volver a aplicar los nueve.

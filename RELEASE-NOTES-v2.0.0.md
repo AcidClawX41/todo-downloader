@@ -243,6 +243,12 @@ here, download it again: the app will not tell you, because the number is the sa
   locked for as long as the torrent was on the list, so other programs could not
   open it, and deleting it from Explorer did not free the space. Now it is free
   once complete, and also while paused.
+- **Torrents say what went wrong.** A file deleted from outside is reported instead
+  of being silently downloaded again, a full disk is announced before starting and
+  explained if it happens, and after an error there is a button to go on.
+- **Opening the port on the router (UPnP) works on far more routers**, including
+  PPPoE lines and newer ones, for TCP and UDP, and the app now tells you what the
+  router answered. With "Only with this VPN" set it is not asked.
 - **A download that keeps advancing is not given up.** Three cuts of the line ended
   it in error, even with hundreds of megabytes gained each time. Now only attempts
   that gain nothing count (direct links, MEGA, file hosts, Kemono).

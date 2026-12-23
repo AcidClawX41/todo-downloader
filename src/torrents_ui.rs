@@ -448,6 +448,9 @@ impl App {
                 });
             });
         });
+        let pide = o.upnp && o.entrantes && libre;
+        let router = self.torrent_client.as_ref().and_then(|c| Some((c.router()?, c.puerto()?)));
+        estado_router(ui, pide, !o.adaptador.is_empty(), router);
         nota(
             ui,
             "Con el puerto abierto se conecta con más gente y suele ir más rápido. 0 = uno distinto cada vez.",
@@ -734,6 +737,32 @@ async fn vigilar_vpn(c: std::sync::Weak<Client>, adaptador: String, tx: Unbounde
     }
     torrents::esperar_vpn(&adaptador, true).await;
     let _ = tx.send(Ev::TorrentVpn(adaptador, true));
+}
+
+/// Debajo de la casilla del router: qué ha pasado al pedírselo. Lo usan
+/// Torrent y eMule.
+pub fn estado_router(ui: &mut egui::Ui, pide: bool, con_vpn: bool, router: Option<(crate::router::Estado, u16)>) {
+    if !pide {
+        return;
+    }
+    let (texto, bien) = match router {
+        _ if con_vpn => (
+            msg_lang(
+                "Con «Solo con esta VPN» no se le pide: abriría tu conexión de casa, no la de la VPN.",
+                "Not asked while “Only with this VPN” is set: it would open your home connection, not the VPN's.",
+            )
+            .to_string(),
+            None,
+        ),
+        Some((e, puerto)) => i18n::router(&e, puerto),
+        None => return,
+    };
+    let color = match bien {
+        Some(true) => GREEN(),
+        Some(false) => AMBER(),
+        None => MUTED(),
+    };
+    ui.label(RichText::new(texto).size(11.5).color(color));
 }
 
 /// Chip compacto (texto) con fondo tenue del color dado.

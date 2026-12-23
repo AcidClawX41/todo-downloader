@@ -36,7 +36,6 @@ network-interface = "2"
 tokio-socks = "0.5"
 flate2 = "1"
 ring = "0.17"
-librqbit-upnp = "9.1"
 # La huella de la red eD2k es MD4. No protege de nadie: solo dice si algo llegó roto.
 md4 = "0.10"
 # Solo la hora local, para el horario de descarga. Ya venía con librqbit.

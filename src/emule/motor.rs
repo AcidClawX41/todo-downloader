@@ -35,6 +35,7 @@ use super::{
     Salida, Valor, CUANTOS,
 };
 use crate::limite::Limite;
+use crate::router::{Puerto, Via};
 use crate::torrents::Par;
 
 const ED2K: u8 = 0xE3;
@@ -290,6 +291,7 @@ pub struct Motor {
     /// En las pruebas todos están en este equipo.
     solo_publicas: bool,
     tarea: Mutex<Option<tokio::task::AbortHandle>>,
+    router: Mutex<Option<Puerto>>,
 }
 
 /// Cómo va una descarga, para enseñarla.
@@ -333,6 +335,8 @@ pub struct Red {
     /// El puerto está libre y se escucha en él.
     pub oye: bool,
     pub sin_vpn: bool,
+    /// Qué ha contestado el router, si se le ha pedido abrir el puerto.
+    pub router: Option<crate::router::Estado>,
     /// Cuántos contestaron en la última consulta a Kad.
     pub kad: usize,
 }
@@ -385,6 +389,7 @@ impl Motor {
             solo_publicas,
             salida,
             tarea: Mutex::new(None),
+            router: Mutex::new(None),
         });
         m.limitar(o.baja_kbps, o.sube_kbps);
         let t = tokio::spawn(latido(m.clone(), servidores, o.upnp));
@@ -398,6 +403,13 @@ impl Motor {
         self.d.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Pide al router que abra el puerto, o lo cierra.
+    fn router(&self, abrir: bool) {
+        if let Ok(mut r) = self.router.lock() {
+            *r = abrir.then(|| Puerto::abrir(self.puerto, &[Via::Tcp]));
+        }
+    }
+
     pub fn limitar(&self, baja: u32, sube: u32) {
         self.baja.poner(baja);
         self.sube.poner(sube);
@@ -408,6 +420,7 @@ impl Motor {
         if let Some(t) = self.tarea.lock().ok().and_then(|mut t| t.take()) {
             t.abort();
         }
+        self.router(false);
         self.guardar();
     }
 
@@ -456,7 +469,7 @@ impl Motor {
 
     pub fn red(&self) -> Red {
         let d = self.d();
-        Red { servidor: d.servidor.filter(|_| d.id != 0), id_alto: !bajo(d.id), puerto: self.puerto, oye: d.oye, sin_vpn: d.sin_vpn, kad: self.kad.get().map_or(0, Kad::vivos) }
+        Red { servidor: d.servidor.filter(|_| d.id != 0), id_alto: !bajo(d.id), puerto: self.puerto, oye: d.oye, sin_vpn: d.sin_vpn, kad: self.kad.get().map_or(0, Kad::vivos), router: self.router.lock().ok().and_then(|r| r.as_ref().map(Puerto::estado)) }
     }
 
     pub fn vistas(&self) -> Vec<Vista> {
@@ -622,14 +635,8 @@ async fn latido(m: Arc<Motor>, servidores: Servidores, upnp: bool) {
         // dirección de verdad.
         if m.salida.proxy.is_none() {
             red.spawn(recibir_gente(m.clone()));
-            if upnp {
-                let p = m.puerto;
-                red.spawn(async move {
-                    if let Ok(u) = librqbit_upnp::UpnpPortForwarder::new(vec![p], None, None) {
-                        u.run_forever().await;
-                    }
-                });
-            }
+            // Con una VPN elegida abriría la conexión de casa, no la suya.
+            m.router(upnp && m.salida.adaptador.is_empty());
         }
         red.spawn(servidor_fijo(m.clone(), servidores.clone()));
         red.spawn(visitas(m.clone(), servidores.clone()));
@@ -637,6 +644,7 @@ async fn latido(m: Arc<Motor>, servidores: Servidores, upnp: bool) {
         red.spawn(por_kad(m.clone()));
         crate::torrents::esperar_vpn(&m.salida.adaptador, false).await;
         red.shutdown().await;
+        m.router(false);
         m.fuera_del_servidor();
         let mut d = m.d();
         (d.sin_vpn, d.oye) = (true, false);
