@@ -260,5 +260,8 @@ here, download it again: the app will not tell you, because the number is the sa
   parts instead of being lost in silence. TikTok brings the first page, 1080p and
   photo posts. Douyin brings the best quality, live photos and no longer runs for
   ever. A saved Threads JSON keeps the sound of its videos.
+- **Apple Silicon is back.** Its file is added a little after the others. It was opened
+  on a real Apple Silicon Mac, where the program's own tests pass too; downloading
+  there has not been tried by hand.
 - **BiliBili** photo posts and articles, Douyin links with `modal_id` and the short
   share links of Douyin and TikTok go to the engine that understands them.

@@ -570,13 +570,13 @@ Download the one for your system from [**Releases**](../../releases):
 |---|---|
 | Windows 10/11 | `todo-downloader-windows-x86_64.exe` |
 | Linux | `todo-downloader-linux-x86_64` |
+| macOS Apple Silicon | `todo-downloader-macos-aarch64` |
 | macOS Intel | `todo-downloader-macos-x86_64` |
 
 > [!NOTE]
-> **No Apple Silicon build until further notice.** It was dropped because of technical
-> problems: GitHub had no machine free to compile it, and that held back every other
-> system. On those Macs, use the Intel one through Rosetta 2 (not tested), or
-> [build it from source](#building-from-source).
+> **The Apple Silicon file arrives a little after the others**, because it is built
+> apart. If a release does not have it, GitHub had no Mac free: use the Intel one
+> through Rosetta 2 (not tested), or [build it from source](#building-from-source).
 
 On Linux and macOS, make it executable: `chmod +x todo-downloader-*`
 
