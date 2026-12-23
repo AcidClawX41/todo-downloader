@@ -1,0 +1,148 @@
+//! Servidores que se portan mal, de verdad y locales: lo que hace una descarga
+//! cuando le mienten, le cortan o la mandan a otro sitio.
+
+use super::*;
+use pruebas_reanudar::spec;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::sync::atomic::AtomicUsize;
+
+pub struct Pide {
+    /// La cabecera entera, en minúsculas.
+    cab: String,
+    rango: Option<(usize, Option<usize>)>,
+    /// Cuántas van con esta, desde cero.
+    num: usize,
+}
+
+/// Un servidor que contesta lo que diga `f`. Devuelve su dirección, sin barra.
+pub fn servir(f: impl Fn(Pide, &mut TcpStream) + Send + Sync + 'static) -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let f = Arc::new(f);
+    std::thread::spawn(move || {
+        for (num, s) in l.incoming().flatten().enumerate() {
+            let f = f.clone();
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut cab = String::new();
+                while r.read_line(&mut cab).unwrap_or(0) > 0 && !cab.ends_with("\r\n\r\n") {}
+                if cab.is_empty() {
+                    return;
+                }
+                let cab = cab.to_ascii_lowercase();
+                let rango = cab.lines().find_map(|l| l.strip_prefix("range: bytes=")).map(|v| {
+                    let (i, f) = v.trim().split_once('-').unwrap();
+                    (i.parse().unwrap(), f.parse().ok())
+                });
+                f(Pide { cab, rango, num }, &mut { s });
+            });
+        }
+    });
+    base
+}
+
+/// Como un servidor normal. `sello` va de ETag; `hasta` corta la conexión ahí.
+fn dar(s: &mut TcpStream, p: &Pide, datos: &[u8], sello: &str, hasta: usize) {
+    let n = datos.len();
+    let (cab, cuerpo): (String, &[u8]) = match p.rango {
+        Some((i, _)) if i >= n => (format!("416 X\r\nContent-Range: bytes */{n}"), &[]),
+        Some((i, f)) => {
+            let f = f.unwrap_or(n - 1).min(n - 1);
+            (format!("206 X\r\nContent-Range: bytes {i}-{f}/{n}"), &datos[i..=f])
+        }
+        None => ("200 OK".into(), datos),
+    };
+    let _ = write!(s, "HTTP/1.1 {cab}\r\nContent-Length: {}\r\nETag: \"{sello}\"\r\nConnection: close\r\n\r\n", cuerpo.len());
+    let _ = s.write_all(&cuerpo[..cuerpo.len().min(hasta)]);
+}
+
+fn datos(n: usize, semilla: u8) -> Vec<u8> {
+    (0..n).map(|i| (i as u32).wrapping_mul(2654435761).rotate_left(9) as u8 ^ semilla).collect()
+}
+
+struct Caso(PathBuf);
+
+impl Caso {
+    fn nuevo(nombre: &str) -> Self {
+        let d = std::env::temp_dir().join(format!("td-descarga-{nombre}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        Caso(d)
+    }
+}
+
+impl Drop for Caso {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn cliente() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().build().unwrap()
+}
+
+/// Insiste, como la cola, hasta que acabe o se rinda.
+async fn insistir(sp: &DlSpec, veces: usize) -> Result<Vec<u8>, String> {
+    let (tx, _rx) = unbounded_channel();
+    let mut e = String::new();
+    for _ in 0..veces {
+        match try_http(&cliente(), sp, &tx).await {
+            Ok(HttpOutcome::Done) => return Ok(std::fs::read(&sp.path).unwrap()),
+            Ok(HttpOutcome::Expired(c)) => e = format!("HTTP {c}"),
+            Ok(HttpOutcome::Cancelled) => e = "en pausa".into(),
+            Err(x) => e = x.to_string(),
+        }
+    }
+    Err(e)
+}
+
+/// La descarga entera, con sus reintentos y sus esperas. Devuelve cómo acaba.
+async fn hasta_el_final(sp: DlSpec) -> Status {
+    let (tx, mut rx) = unbounded_channel();
+    tokio::spawn(download_task(cliente(), sp, None, tx, None, None, None));
+    let mut fin = Status::Queued;
+    while let Some(ev) = rx.recv().await {
+        if let Ev::Status(_, s) = ev {
+            fin = s;
+        }
+    }
+    fin
+}
+
+/// El token de Hugging Face y las cookies son de quien se los pidió, no del CDN
+/// al que redirige. Por una conexión lo hace el propio cliente HTTP; por trozos
+/// se pide directamente la dirección final.
+#[tokio::test(flavor = "multi_thread")]
+async fn las_credenciales_no_siguen_a_otro_servidor() {
+    let c = Caso::nuevo("credenciales");
+    let d = Arc::new(datos(17 << 20, 1));
+    let vistas = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (d2, v2) = (d.clone(), vistas.clone());
+    let cdn = servir(move |p, s| {
+        v2.lock().unwrap().push(p.cab.clone());
+        dar(s, &p, &d2, "a", usize::MAX);
+    });
+    let pedidas = Arc::new(AtomicUsize::new(0));
+    let n = pedidas.clone();
+    let sitio = servir(move |p, s| {
+        if p.cab.contains("authorization: bearer secreto") && p.cab.contains("cookie: a=b") {
+            n.fetch_add(1, Ordering::Relaxed);
+        }
+        let _ = write!(s, "HTTP/1.1 302 X\r\nLocation: {cdn}/firmado\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    });
+    for conexiones in [1, 4] {
+        let sp = DlSpec { auth: "Bearer secreto".into(), cookie: "a=b".into(), ..spec(&format!("{sitio}/x.zip"), c.0.join("x.zip"), conexiones) };
+        assert!(insistir(&sp, 1).await.unwrap() == *d);
+    }
+    assert!(pedidas.load(Ordering::Relaxed) >= 2, "a quien las pidió sí se le mandan");
+    let v = vistas.lock().unwrap();
+    assert!(v.len() > 4);
+    assert!(!v.iter().any(|c| c.contains("secreto") || c.contains("a=b")), "han llegado al otro servidor");
+}
+
+const PAGINA: &str = "\n<!DOCTYPE html><html><body>Your link has expired</body></html>";
+
+fn pagina(s: &mut TcpStream) {
+    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAGINA}", PAGINA.len());
+}

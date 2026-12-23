@@ -43,6 +43,8 @@ mod novedades;
 mod nube;
 mod paises;
 #[cfg(test)]
+mod pruebas_descarga;
+#[cfg(test)]
 mod pruebas_reanudar;
 #[cfg(test)]
 mod pruebas_mega;
@@ -9639,6 +9641,18 @@ impl Cabeceras {
         }
     }
 
+    /// Para pedir directamente a donde redirigió el sitio. El token y las cookies
+    /// son de quien se pidieron, no del CDN: el cliente HTTP los quita solo al
+    /// seguir una redirección, y aquí se le pide la dirección final a mano.
+    fn hacia(mut self, spec: &DlSpec, url: &str) -> Self {
+        let quien = |u: &str| reqwest::Url::parse(u).ok().map(|u| (u.host_str().map(str::to_string), u.port_or_known_default()));
+        if quien(&spec.url) != quien(url) {
+            self.auth.clear();
+            self.cookie.clear();
+        }
+        self
+    }
+
     fn aplicar(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         // Sin compresión, y esto NO es opcional aquí. `reqwest` va compilado
         // con gzip y lo descomprime solo; si un servidor comprimiera una
@@ -9987,7 +10001,7 @@ async fn descarga_troceada(
 
     let _ = tx.send(Ev::Size(spec.id, total));
 
-    let cab = Cabeceras::de(spec);
+    let cab = Cabeceras::de(spec).hacia(spec, url);
     let mut tareas = Vec::with_capacity(tramos.len());
     for (idx, (_, _, fin)) in tramos.iter().enumerate() {
         let (client, url, cab) = (client.clone(), url.to_string(), cab.clone());
