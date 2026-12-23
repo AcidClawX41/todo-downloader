@@ -284,6 +284,17 @@ impl TorrentStateInitializing {
                         }
                     }
                 }
+                // Todo Downloader: los enteros, para leer; y todos sueltos hasta que
+                // hagan falta, que puede quedarse en pausa.
+                for (idx, fi) in self.metadata.file_infos.iter().enumerate() {
+                    if !fi.attrs.padding
+                        && chunk_tracker.is_file_finished(fi)
+                        && let Err(e) = self.files.on_file_completed(idx)
+                    {
+                        warn!(id=?self.shared.id, "error finishing file {:?}: {e:#}", fi.relative_filename);
+                    }
+                }
+                self.files.release_files();
                 Ok::<_, anyhow::Error>(())
             })
             .await?;

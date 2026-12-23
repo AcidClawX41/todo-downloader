@@ -14,7 +14,7 @@ use crate::{
 
 use crate::storage::{StorageFactory, TorrentStorage};
 
-use super::opened_file::OpenedFile;
+use super::opened_file::{OpenedFile, open_shared, share};
 
 #[derive(Default, Clone, Copy)]
 pub struct FilesystemStorageFactory {}
@@ -68,10 +68,7 @@ impl TorrentStorage for FilesystemStorage {
 
     fn pwrite_all(&self, file_id: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
         let of = self.opened_files.get(file_id).context("no such file")?;
-        #[cfg(windows)]
-        return of.try_mark_sparse()?.pwrite_all(offset, buf);
-        #[cfg(not(windows))]
-        return of.lock_read()?.pwrite_all(offset, buf);
+        of.lock_for_writing()?.pwrite_all(offset, buf)
     }
 
     fn pwrite_all_vectored(
@@ -81,21 +78,37 @@ impl TorrentStorage for FilesystemStorage {
         bufs: [IoSlice<'_>; 2],
     ) -> anyhow::Result<usize> {
         let of = self.opened_files.get(file_id).context("no such file")?;
-        #[cfg(windows)]
-        return of.try_mark_sparse()?.pwrite_all_vectored(offset, bufs);
-        #[cfg(not(windows))]
-        return of.lock_read()?.pwrite_all_vectored(offset, bufs);
+        of.lock_for_writing()?.pwrite_all_vectored(offset, bufs)
     }
 
-    fn remove_file(&self, _file_id: usize, filename: &Path) -> anyhow::Result<()> {
+    fn remove_file(&self, file_id: usize, filename: &Path) -> anyhow::Result<()> {
+        // Todo Downloader: abierto, Windows no lo deja borrar (ver open_shared).
+        if let Some(f) = self.opened_files.get(file_id) {
+            f.release();
+        }
         Ok(std::fs::remove_file(self.output_folder.join(filename))?)
     }
 
     fn ensure_file_length(&self, file_id: usize, len: u64) -> anyhow::Result<()> {
         let f = &self.opened_files.get(file_id).context("no such file")?;
-        #[cfg(windows)]
-        f.try_mark_sparse()?;
-        Ok(f.lock_read()?.set_len(len)?)
+        // Todo Downloader: uno que ya mide lo suyo no se toca, ni se marca.
+        if f.lock_read()?.metadata()?.len() == len {
+            return Ok(());
+        }
+        Ok(f.lock_for_writing()?.set_len(len)?)
+    }
+
+    fn on_file_completed(&self, file_id: usize) -> anyhow::Result<()> {
+        self.opened_files
+            .get(file_id)
+            .context("no such file")?
+            .completed()
+    }
+
+    fn release_files(&self) {
+        for f in &self.opened_files {
+            f.release();
+        }
     }
 
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
@@ -139,12 +152,10 @@ impl TorrentStorage for FilesystemStorage {
             };
             std::fs::create_dir_all(full_path.parent().context("bug: no parent")?)?;
             let f = if shared.options.allow_overwrite {
-                OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .read(true)
-                    .write(true)
-                    .open(&full_path)
+                let mut o = OpenOptions::new();
+                o.create(true).truncate(false).read(true).write(true);
+                share(&mut o);
+                o.open(&full_path)
                     .with_context(|| format!("error opening {full_path:?} in read/write mode"))?
             } else {
                 // create_new does not seem to work with read(true), so calling this twice.
@@ -158,7 +169,7 @@ impl TorrentStorage for FilesystemStorage {
                             full_path
                         )
                     })?;
-                OpenOptions::new().read(true).write(true).open(&full_path)?
+                open_shared(&full_path, true)?
             };
             files.push(OpenedFile::new(full_path.clone(), f));
         }

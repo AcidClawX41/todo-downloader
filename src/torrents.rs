@@ -705,6 +705,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Si otro programa puede abrir el archivo sin compartirlo con quien escribe,
+    /// que es como lo abren WinRAR y muchos más.
+    #[cfg(windows)]
+    fn libre_para_otros(r: &Path) -> bool {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(1).open(r).is_ok()
+    }
+
+    /// Fuera de Windows no hay ese bloqueo: se mira si se tiene abierto para escribir.
+    #[cfg(target_os = "linux")]
+    fn libre_para_otros(r: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        !abiertos(r).iter().any(|fd| std::fs::symlink_metadata(fd).is_ok_and(|m| m.mode() & 0o200 != 0))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn abiertos(r: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir("/proc/self/fd").unwrap().flatten().map(|e| e.path()).filter(|e| std::fs::read_link(e).is_ok_and(|d| d == r)).collect()
+    }
+
+    /// Terminado, lo puede abrir cualquiera aunque se siga compartiendo; en pausa
+    /// no se tiene abierto, y al volver se comparte igual.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lo_terminado_y_lo_pausado_queda_libre() {
+        let dir = carpeta("libre");
+        let origen = dir.join("o");
+        std::fs::create_dir_all(&origen).unwrap();
+        let v: Vec<u8> = (0..4_000_000u32).map(|n| (n.wrapping_mul(2654435761) >> 11) as u8).collect();
+        std::fs::write(origen.join("x.bin"), &v).unwrap();
+        let t = torrent_de(&origen, vec![]).await;
+        let a = cliente(&dir, Limits::default(), cerrado(), None).await;
+        let b = cliente(&dir, Limits { download_kbps: 1500, upload_kbps: 0 }, cerrado(), None).await;
+        let ha = handle(a.add(a.mirar(&t).await.unwrap(), texto(&origen)).await.unwrap());
+        hasta("la semilla", || ha.snapshot().finished).await;
+        let de = |mut c: Contenido, x: &Client| {
+            c.vistos = vec![local(x)];
+            c
+        };
+        let hb = handle(b.add(de(b.mirar(&t).await.unwrap(), &a), texto(&dir.join("b"))).await.unwrap());
+        let r = dir.join("b/x.bin");
+        hasta("baja algo", || hb.snapshot().progress > 0.1).await;
+        assert!(!libre_para_otros(&r), "a medias");
+
+        b.pause(&hb.inner).await;
+        assert!(!hb.snapshot().finished && libre_para_otros(&r), "a medias y en pausa");
+        b.resume(&hb.inner).await;
+        b.limitar(Limits::default());
+        hasta("bajado", || hb.snapshot().finished).await;
+        hasta("libre mientras se comparte", || libre_para_otros(&r)).await;
+        assert!(hb.snapshot().state == State::Live && std::fs::read(&r).unwrap() == v);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&r).unwrap().file_attributes() & 0x200, 0, "sigue marcado con huecos");
+            assert!(std::fs::remove_file(&r).is_err(), "se deja borrar mientras se comparte");
+        }
+
+        b.pause(&hb.inner).await;
+        #[cfg(target_os = "linux")]
+        assert!(abiertos(&r).is_empty());
+        let otro = r.with_extension("otro");
+        std::fs::rename(&r, &otro).unwrap();
+        std::fs::rename(&otro, &r).unwrap();
+        b.resume(&hb.inner).await;
+        a.parar().await;
+        let c = cliente(&dir, Limits::default(), cerrado(), None).await;
+        let hc = handle(c.add(de(c.mirar(&t).await.unwrap(), &b), texto(&dir.join("c"))).await.unwrap());
+        hasta("se comparte tras la pausa", || hc.snapshot().finished).await;
+        assert!(std::fs::read(dir.join("c/x.bin")).unwrap() == v);
+
+        b.remove(&hb.inner, true).await;
+        assert!(!r.exists());
+        b.parar().await;
+        c.parar().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Una sesión larga en poco rato: la misma sesión baja, comprueba y quita
     /// un torrent detrás de otro, con pausas por medio. Se mira a mano:
     /// `cargo test --release aguante_torrent -- --ignored --nocapture`

@@ -796,11 +796,23 @@ impl TorrentStateLive {
             .context("bug: pausing already paused torrent")?;
         // into_chunks() will requeue any in-flight pieces
         let chunk_tracker = piece_tracker.into_chunks();
+        let files = self.files.take()?;
+        // Todo Downloader: en pausa se suelta todo. Si se pausa justo al acabar, aún
+        // no se ha dicho que está entero.
+        for (idx, fi) in self.metadata.file_infos.iter().enumerate() {
+            if !fi.attrs.padding
+                && chunk_tracker.is_file_finished(fi)
+                && let Err(e) = files.on_file_completed(idx)
+            {
+                warn!(id=self.shared.id, "error finishing file {:?}: {e:#}", fi.relative_filename);
+            }
+        }
+        files.release_files();
 
         Ok(TorrentStatePaused {
             shared: self.shared.clone(),
             metadata: self.metadata.clone(),
-            files: self.files.take()?,
+            files,
             chunk_tracker,
             streams: self.streams.clone(),
         })
@@ -861,11 +873,22 @@ impl TorrentStateLive {
         if let Err(e) = self.files.on_piece_completed(id) {
             debug!(?id, "file storage errored in on_piece_completed(): {e:#}");
         }
+        // Todo Downloader: fuera del cerrojo, que abrir y cerrar puede tardar.
+        for idx in self.count_completed_piece(id)? {
+            if let Err(e) = self.files.on_file_completed(idx) {
+                warn!(id=self.shared.id, file=idx, "error finishing file: {e:#}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Los archivos que con esta pieza quedan enteros.
+    fn count_completed_piece(&self, id: ValidPieceIndex) -> anyhow::Result<Vec<usize>> {
+        let mut completed = Vec::new();
         let mut g = self.lock_write("on_piece_completed");
         let locked = &mut **g;
         let pieces = locked.get_pieces_mut()?;
 
-        // if we have all the pieces of the file, reopen it read only
         for (idx, file_info) in self
             .metadata
             .file_infos
@@ -874,7 +897,10 @@ impl TorrentStateLive {
             .skip_while(|(_, fi)| !fi.piece_range.contains(&id.get()))
             .take_while(|(_, fi)| fi.piece_range.contains(&id.get()))
         {
-            let _remaining = pieces.update_file_have_on_piece_completed(id, idx, file_info);
+            let remaining = pieces.update_file_have_on_piece_completed(id, idx, file_info);
+            if remaining == 0 && !file_info.attrs.padding {
+                completed.push(idx);
+            }
         }
 
         self.streams
@@ -901,7 +927,7 @@ impl TorrentStateLive {
                 self.disconnect_all_peers_that_have_full_torrent();
             }
         }
-        Ok(())
+        Ok(completed)
     }
 
     fn disconnect_all_peers_that_have_full_torrent(&self) {

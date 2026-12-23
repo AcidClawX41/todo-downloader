@@ -132,11 +132,36 @@ fn pwrite_all_unvectored(
 
 #[derive(Default, Debug)]
 struct OpenedFileLocked {
-    #[allow(unused)]
     path: PathBuf,
     fd: Option<File>,
+    writable: bool,
     #[cfg(windows)]
     tried_marking_sparse: bool,
+}
+
+impl OpenedFileLocked {
+    fn ready_for_writing(&self) -> bool {
+        #[cfg(windows)]
+        if !self.tried_marking_sparse {
+            return false;
+        }
+        self.fd.is_some() && self.writable
+    }
+
+    fn reopen(&mut self, write: bool) -> anyhow::Result<()> {
+        if self.fd.is_some() && (self.writable || !write) {
+            return Ok(());
+        }
+        // Sin ruta es uno de relleno, o ya se lo ha llevado take_clone().
+        if self.path.as_os_str().is_empty() {
+            return Err(Error::FsFileIsNone.into());
+        }
+        let f = open_shared(&self.path, write)
+            .with_context(|| format!("error reopening {:?}", self.path))?;
+        self.fd = Some(f);
+        self.writable = write;
+        Ok(())
+    }
 }
 
 impl Deref for OpenedFileLocked {
@@ -164,6 +189,7 @@ impl OpenedFile {
             file: RwLock::new(OpenedFileLocked {
                 path,
                 fd: Some(f),
+                writable: true,
                 #[cfg(windows)]
                 tried_marking_sparse: false,
             }),
@@ -183,10 +209,21 @@ impl OpenedFile {
         })
     }
 
-    pub fn lock_read(&self) -> crate::Result<impl Deref<Target = File>> {
-        RwLockReadGuard::try_map(self.file.read(), |f| f.as_ref())
+    /// Para leer. Todo Downloader: si estaba suelto, se vuelve a abrir.
+    pub fn lock_read(&self) -> anyhow::Result<impl Deref<Target = File>> {
+        {
+            let g = self.file.read();
+            if g.fd.is_some() {
+                return RwLockReadGuard::try_map(g, |f| f.fd.as_ref())
+                    .ok()
+                    .context(Error::FsFileIsNone);
+            }
+        }
+        let mut g = self.file.write();
+        g.reopen(false)?;
+        RwLockReadGuard::try_map(RwLockWriteGuard::downgrade(g), |f| f.fd.as_ref())
             .ok()
-            .ok_or(Error::FsFileIsNone)
+            .context(Error::FsFileIsNone)
     }
 
     #[allow(dead_code)]
@@ -196,25 +233,88 @@ impl OpenedFile {
             .ok_or(Error::FsFileIsNone)
     }
 
-    #[cfg(windows)]
-    pub fn try_mark_sparse(&self) -> crate::Result<impl Deref<Target = File>> {
+    /// Para escribir. Todo Downloader: si estaba suelto o solo para leer, se
+    /// vuelve a abrir. En Windows además se marca, para que los huecos no ocupen.
+    pub fn lock_for_writing(&self) -> anyhow::Result<impl Deref<Target = File>> {
         {
             let g = self.file.read();
-            if g.tried_marking_sparse {
+            if g.ready_for_writing() {
                 return RwLockReadGuard::try_map(g, |f| f.fd.as_ref())
                     .ok()
-                    .ok_or(Error::FsFileIsNone);
+                    .context(Error::FsFileIsNone);
             }
         }
         let mut g = self.file.write();
+        g.reopen(true)?;
+        #[cfg(windows)]
         if !g.tried_marking_sparse {
             g.tried_marking_sparse = true;
             let f = g.fd.as_ref().ok_or(Error::FsFileIsNone)?;
             let marked = super::sparse::mark_file_sparse(f);
             tracing::debug!(path=?g.path, marked, "marking sparse");
         }
-        let g = parking_lot::RwLockWriteGuard::downgrade(g);
-        Ok(RwLockReadGuard::try_map(g, |f| f.fd.as_ref()).ok().unwrap())
+        RwLockReadGuard::try_map(RwLockWriteGuard::downgrade(g), |f| f.fd.as_ref())
+            .ok()
+            .context(Error::FsFileIsNone)
+    }
+
+    /// Todo Downloader: el archivo está entero. Abierto para escribir, en Windows
+    /// no lo podía abrir ningún otro programa mientras se compartía.
+    pub fn completed(&self) -> anyhow::Result<()> {
+        let path = {
+            let g = self.file.read();
+            if g.fd.is_none() || !g.writable {
+                return Ok(());
+            }
+            #[cfg(windows)]
+            if let Some(f) = g.fd.as_ref() {
+                let unmarked = super::sparse::unmark_file_sparse(f);
+                tracing::debug!(path=?g.path, unmarked, "file completed");
+            }
+            g.path.clone()
+        };
+        let new = open_shared(&path, false)?;
+        let mut g = self.file.write();
+        // Mientras tanto se puede haber soltado.
+        let old = if g.fd.is_some() {
+            g.writable = false;
+            g.fd.replace(new)
+        } else {
+            None
+        };
+        drop(g);
+        // Cerrar puede tardar si lo mira un antivirus: ya sin nadie esperando.
+        drop(old);
+        Ok(())
+    }
+
+    /// Todo Downloader: cierra el archivo hasta que haga falta otra vez.
+    pub fn release(&self) {
+        let mut g = self.file.write();
+        let old = g.fd.take();
+        g.writable = false;
+        drop(g);
+        drop(old);
+    }
+}
+
+/// Todo Downloader: abre un archivo que ya existe. En Windows, sin permitir que lo
+/// borren mientras está abierto: el Explorador lo quitaba de la vista, el espacio
+/// seguía ocupado y se seguía bajando a un archivo sin nombre.
+pub(crate) fn open_shared(path: &std::path::Path, write: bool) -> std::io::Result<File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true).write(write);
+    share(&mut o);
+    o.open(path)
+}
+
+pub(crate) fn share(_o: &mut std::fs::OpenOptions) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+        _o.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
     }
 }
 
@@ -264,6 +364,46 @@ mod tests {
                 assert_eq!(&tmp_buf[..bufsize], buf);
             }
         }
+    }
+
+    #[test]
+    fn released_and_completed_files_reopen_when_needed() {
+        let td = TempDir::with_prefix("reopen").unwrap();
+        let path = td.path().join("f");
+        std::fs::write(&path, b"hello").unwrap();
+        let f = super::OpenedFile::new(path.clone(), super::open_shared(&path, true).unwrap());
+        let state = |f: &super::OpenedFile| {
+            let g = f.file.read();
+            (g.fd.is_some(), g.writable)
+        };
+        let mut buf = [0u8; 5];
+
+        f.completed().unwrap();
+        assert_eq!(state(&f), (true, false));
+        f.lock_read().unwrap().pread_exact(0, &mut buf).unwrap();
+        assert_eq!(&buf, b"hello");
+
+        f.lock_for_writing().unwrap().pwrite_all(0, b"H").unwrap();
+        assert_eq!(state(&f), (true, true));
+
+        f.release();
+        assert_eq!(state(&f), (false, false));
+        // Nada que hacer con uno suelto: no se vuelve a abrir.
+        f.completed().unwrap();
+        assert_eq!(state(&f), (false, false));
+        f.lock_read().unwrap().pread_exact(0, &mut buf).unwrap();
+        assert_eq!((&buf, state(&f)), (b"Hello", (true, false)));
+
+        f.release();
+        let taken = f.take_clone().unwrap();
+        assert!(f.lock_read().is_err() && f.lock_for_writing().is_err());
+        taken.lock_for_writing().unwrap().pwrite_all(4, b"0").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"Hell0");
+
+        taken.release();
+        std::fs::remove_file(&path).unwrap();
+        assert!(taken.lock_read().is_err() && taken.lock_for_writing().is_err());
+        assert!(super::OpenedFile::new_dummy().lock_read().is_err());
     }
 
     #[test]

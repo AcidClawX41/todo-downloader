@@ -239,6 +239,10 @@ here, download it again: the app will not tell you, because the number is the sa
 - **Torrents no longer get stuck at 99 %.** Pausing while a piece was being checked
   could lose it for good. Speed shows from the start, the percentage has a decimal
   and countries are no longer cut in half.
+- **A finished torrent can be opened right away.** On Windows the app kept the file
+  locked for as long as the torrent was on the list, so other programs could not
+  open it, and deleting it from Explorer did not free the space. Now it is free
+  once complete, and also while paused.
 - **A download that keeps advancing is not given up.** Three cuts of the line ended
   it in error, even with hundreds of megabytes gained each time. Now only attempts
   that gain nothing count (direct links, MEGA, file hosts, Kemono).

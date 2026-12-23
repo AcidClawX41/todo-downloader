@@ -20,8 +20,14 @@ ver `LICENSE` en cada una), con estos cambios. En el código llevan el comentari
 6. Una pieza recién bajada no está ni pedida ni hecha mientras se comprueba.
    Si se pausaba entonces, o no se podía leer, no la pedía nadie más y el
    torrent se quedaba al 99 % con semillas conectadas.
+7. El motor tenía cada archivo abierto para escribir mientras el torrent
+   estuviera en la lista, aun entero y en pausa. En Windows casi ningún otro
+   programa podía abrirlo, y al borrarlo desde el Explorador desaparecía sin
+   liberar el espacio. Ahora lo entero se tiene solo para leer y sin la marca de
+   archivo con huecos, en pausa no se tiene nada abierto, y mientras está en uso
+   Windows no deja borrarlo.
 
 Se han quitado `src/http_api`, `src/tests`, los ejemplos y la interfaz web, que
 la aplicación no usa.
 
-Para actualizar: copiar la versión nueva y volver a aplicar los seis.
+Para actualizar: copiar la versión nueva y volver a aplicar los siete.
