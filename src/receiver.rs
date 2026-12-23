@@ -169,13 +169,31 @@ fn handle(mut stream: TcpStream) -> Option<Recibido> {
     }
 
     // Leer el cuerpo completo según Content-Length
-    let want = content_length(&head).unwrap_or(0).min(MAX_BODY);
+    let want = content_length(&head).unwrap_or(0);
+    // Cortarlo y contestar que bien perdía la captura entera sin decir nada: un
+    // JSON a medias no es ninguno. Se lee y se tira hasta un tope, porque a
+    // quien se le cierra la puerta mientras escribe no le llega la respuesta.
+    if want > MAX_BODY {
+        let mut quedan = want.min(MAX_BODY * 8).saturating_sub(buf.len() - head_len);
+        while quedan > 0 {
+            match stream.read(&mut chunk) {
+                Ok(n) if n > 0 => quedan = quedan.saturating_sub(n),
+                _ => break,
+            }
+        }
+        let _ = respond(stream, 413, "too big: send it in parts");
+        return None;
+    }
     while buf.len() < head_len + want {
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
             Err(_) => break,
         }
+    }
+    if buf.len() < head_len + want {
+        let _ = respond(stream, 400, "incomplete");
+        return None;
     }
     let body = String::from_utf8_lossy(&buf[head_len..]).to_string();
 
@@ -270,57 +288,67 @@ fn content_length(head: &str) -> Option<usize> {
         .and_then(|v| v.trim().parse().ok())
 }
 
+/// Un elemento del script: lo mismo si llega por aquí que en el JSON guardado
+/// (`url` va aparte porque allí se llama de otra manera).
+pub fn leer_uno(it: &serde_json::Value, url: &str) -> Option<Incoming> {
+    if !is_http(url) {
+        return None;
+    }
+    let g = |k: &str| it.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    // La miniatura también debe ser http(s); si no, se descarta
+    let thumb = {
+        let t = g("thumb");
+        if is_http(&t) { t } else { String::new() }
+    };
+    // Y el audio, igual, y nunca un magnet: es un archivo que se baja.
+    let audio = {
+        let a = g("audio");
+        if a.starts_with("https://") || a.starts_with("http://") { a } else { String::new() }
+    };
+    // Ausentes en los scripts antiguos y en el texto plano: cero y
+    // falso son exactamente lo que la aplicación ya sabía manejar.
+    let n = |k: &str| {
+        it.get(k)
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32
+    };
+    Some(Incoming {
+        url: url.to_string(),
+        author: g("author"),
+        title: g("title"),
+        page_url: g("pageUrl"),
+        id: g("id"),
+        thumb,
+        w: n("w"),
+        h: n("h"),
+        is_video: it.get("video").and_then(|x| x.as_bool()).unwrap_or(false),
+        num: n("num"),
+        count: n("count"),
+        audio,
+    })
+}
+
+/// A dónde van los de un envío, según su `mode`.
+pub fn destino_de(v: &serde_json::Value) -> Destino {
+    match v.get("mode").and_then(|x| x.as_str()) {
+        Some("post") => Destino::Post,
+        Some("select") => Destino::Seleccion,
+        Some("queue") => Destino::Cola,
+        _ => Destino::Auto,
+    }
+}
+
 /// Acepta JSON `{items:[{url,author,title,pageUrl,id}], mode:"select"|"queue"}`
 /// o texto plano con una URL por línea.
 fn parse_body(body: &str) -> (Vec<Incoming>, Destino) {
     let mut out = Vec::new();
 
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
-        let destino = match v.get("mode").and_then(|x| x.as_str()) {
-            Some("post") => Destino::Post,
-            Some("select") => Destino::Seleccion,
-            Some("queue") => Destino::Cola,
-            _ => Destino::Auto,
-        };
+        let destino = destino_de(&v);
         if let Some(arr) = v.get("items").and_then(|x| x.as_array()) {
             for it in arr {
-                let g = |k: &str| it.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-                let url = g("url");
-                if !is_http(&url) {
-                    continue;
-                }
-                // La miniatura también debe ser http(s); si no, se descarta
-                let thumb = {
-                    let t = g("thumb");
-                    if is_http(&t) { t } else { String::new() }
-                };
-                // Y el audio, igual, y nunca un magnet: es un archivo que se baja.
-                let audio = {
-                    let a = g("audio");
-                    if a.starts_with("https://") || a.starts_with("http://") { a } else { String::new() }
-                };
-                // Ausentes en los scripts antiguos y en el texto plano: cero y
-                // falso son exactamente lo que la aplicación ya sabía manejar.
-                let n = |k: &str| {
-                    it.get(k)
-                        .and_then(|x| x.as_u64())
-                        .unwrap_or(0)
-                        .min(u32::MAX as u64) as u32
-                };
-                out.push(Incoming {
-                    url,
-                    author: g("author"),
-                    title: g("title"),
-                    page_url: g("pageUrl"),
-                    id: g("id"),
-                    thumb,
-                    w: n("w"),
-                    h: n("h"),
-                    is_video: it.get("video").and_then(|x| x.as_bool()).unwrap_or(false),
-                    num: n("num"),
-                    count: n("count"),
-                    audio,
-                });
+                out.extend(leer_uno(it, it["url"].as_str().unwrap_or("")));
             }
             return (out, destino);
         }
@@ -360,6 +388,8 @@ fn respond(mut stream: TcpStream, code: u16, body: &str) -> std::io::Result<()> 
     let reason = match code {
         200 => "OK",
         204 => "No Content",
+        400 => "Bad Request",
+        413 => "Payload Too Large",
         503 => "Service Unavailable",
         _ => "OK",
     };
@@ -403,6 +433,29 @@ mod tests {
         for mala in [r"\\servidor\x.torrent", "//servidor/x.torrent", "x.torrent", "/etc/passwd"] {
             assert_eq!(torrent_local(programa, &cuerpo(mala)), None, "{mala}");
         }
+    }
+
+    /// Una captura demasiado grande se cortaba y se contestaba «0 accepted» con
+    /// un 200: el script decía «Enviado» y no llegaba ni un archivo.
+    #[test]
+    fn lo_que_no_cabe_o_llega_a_medias_no_se_da_por_recibido() {
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let en = l.local_addr().unwrap();
+        let pide = |dice: usize, manda: usize| {
+            let h = std::thread::spawn(move || {
+                let mut s = TcpStream::connect(en).unwrap();
+                s.write_all(format!("POST /add HTTP/1.1\r\nContent-Length: {dice}\r\n\r\n").as_bytes()).unwrap();
+                s.write_all(&vec![b' '; manda]).unwrap();
+                s.shutdown(std::net::Shutdown::Write).unwrap();
+                let mut r = String::new();
+                s.read_to_string(&mut r).unwrap();
+                r
+            });
+            assert!(handle(l.accept().unwrap().0).is_none());
+            h.join().unwrap()
+        };
+        assert!(pide(MAX_BODY + 9, MAX_BODY + 9).starts_with("HTTP/1.1 413"));
+        assert!(pide(1000, 10).starts_with("HTTP/1.1 400"));
     }
 
     #[test]

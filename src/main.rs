@@ -284,6 +284,8 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport,
+        #[cfg(windows)]
+        event_loop_builder: Some(Box::new(ventana::cerrar_minimizada)),
         ..Default::default()
     };
     eframe::run_native(
@@ -837,7 +839,7 @@ enum Ev {
     ProfileEntries(Vec<ProfileEntry>),
     ProfileError(String),
     /// Miniatura descargada y decodificada, lista para subir a la GPU
-    Thumb(u64, egui::ColorImage),
+    Thumb(u64, Option<egui::ColorImage>),
     /// Un hoster resolvió su URL en estos archivos directos: se expande la fila
     FileHostResolved(u64, Vec<HostItem>),
     Cyberdrop(Option<String>),
@@ -979,6 +981,10 @@ const KNOWN_SITES: &[&str] = &[
     "facebook.com", "bilibili.com", "b23.tv", "soundcloud.com", "dailymotion.com",
     "bunkr.", "cyberdrop.",
     "saint.to", "saint2.su", "pixl.li",
+    // Donde guardan los archivos TikTok, Douyin, Instagram, Threads y Facebook:
+    // es lo que copian los scripts de captura cuando no pueden llamar aquí.
+    "tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com", "douyinpic.com", "douyinvod.com",
+    "cdninstagram.com", "fbcdn.net",
     // Álbumes resueltos de forma nativa (src/v2ph.rs)
     "v2ph.com",
 ];
@@ -1332,10 +1338,53 @@ fn fallback_engine(page_url: &str) -> Option<Engine> {
     if u.contains("/photo/") {
         return Some(Engine::GalleryDl);
     }
-    if is_gallery_site(&u) {
+    if is_gallery_site(&u) || es_bilibili_de_fotos(&u) {
         return Some(Engine::GalleryDl);
     }
     Some(Engine::YtDlp)
+}
+
+/// Una publicación o los artículos de BiliBili: fotos, que yt-dlp no baja. Los
+/// vídeos, sí, y se quedan con él.
+fn es_bilibili_de_fotos(url: &str) -> bool {
+    if !host_of(url).is_some_and(|h| host_matches(&h, "bilibili.com")) {
+        return false;
+    }
+    let ruta = url.split_once("://").and_then(|(_, r)| r.split_once('/')).map_or("", |(_, r)| r);
+    let ruta = ruta.split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
+    ruta.starts_with("opus/") || ruta.ends_with("/article") || ruta.ends_with("/upload/opus")
+}
+
+/// Un vídeo de Douyin abierto encima de otra página (`?modal_id=…`) o compartido
+/// desde el móvil (`iesdouyin.com/share/video/…`), con la dirección de siempre,
+/// que es la única que entiende yt-dlp.
+fn douyin_a_video(url: &str) -> Option<String> {
+    let h = host_of(url)?;
+    if !host_matches(&h, "douyin.com") && !host_matches(&h, "iesdouyin.com") {
+        return None;
+    }
+    let (ruta, consulta) = url.split_once("://")?.1.split_once('/')?.1.split_once('?').unwrap_or((url.split_once("://")?.1.split_once('/')?.1, ""));
+    let id = consulta
+        .split(['&', '#'])
+        .find_map(|p| p.strip_prefix("modal_id="))
+        .or_else(|| ruta.strip_prefix("share/video/").map(|r| r.trim_end_matches('/')))?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then(|| format!("https://www.douyin.com/video/{id}"))
+}
+
+/// Los enlaces cortos de compartir de Douyin y TikTok: hasta abrirlos no se sabe
+/// si llevan a un vídeo o a unas fotos, y cada cosa la baja un motor.
+fn es_enlace_corto(url: &str) -> bool {
+    host_of(url).is_some_and(|h| {
+        matches!(h.as_str(), "v.douyin.com" | "vm.tiktok.com" | "vt.tiktok.com")
+            || (host_matches(&h, "tiktok.com") && url.contains(".com/t/"))
+    })
+}
+
+/// A dónde lleva un enlace corto. `None` si no contesta: que lo intente el motor.
+async fn abrir_enlace_corto(client: &reqwest::Client, url: &str) -> Option<String> {
+    let r = client.get(url).timeout(Duration::from_secs(20)).send().await.ok()?;
+    let fin = r.url().to_string();
+    (!es_enlace_corto(&fin)).then(|| douyin_a_video(&fin).unwrap_or(fin))
 }
 
 /// `--range` para el respaldo por página: baja SOLO el archivo que falló, no
@@ -1463,7 +1512,7 @@ fn engine_for_url(url: &str) -> Engine {
     if es_medio_weibo(url) {
         return Engine::Http;
     }
-    if is_gallery_site(url) {
+    if is_gallery_site(url) || es_bilibili_de_fotos(url) {
         return Engine::GalleryDl;
     }
     // Hugging Face antes que nada: sus URLs de `/resolve/` acaban en el nombre
@@ -2149,7 +2198,7 @@ async fn run_kemono_archivo(client: &reqwest::Client, spec: DlSpec, tx: &Unbound
     }
 
     let _ = tx.send(Ev::Status(spec.id, Status::Resolving));
-    let mut ultimo_error = String::new();
+    let mut ultimo_error: String;
     // PAUSAR TIENE QUE PARAR AQUÍ TAMBIÉN. `try_http` solo mira la bandera
     // mientras recibe datos, y con la avería no llega a recibir nada: la
     // fila pausada seguía resolviendo, reintentando y durmiendo, y acababa
@@ -2180,7 +2229,10 @@ async fn run_kemono_archivo(client: &reqwest::Client, spec: DlSpec, tx: &Unbound
         }
         si_pausada!();
         let _ = tx.send(Ev::Status(spec.id, Status::Downloading));
-        for intento in 1..=2u64 {
+        // Dos fallos seguidos sin avanzar, y no dos en total: detrás se tira lo
+        // que haya a medias, y podían ser gigas.
+        let mut intentos = Intentos::de(&s.path);
+        loop {
             si_pausada!();
             match try_http(client, &s, tx).await {
                 Ok(HttpOutcome::Done) => {
@@ -2199,10 +2251,11 @@ async fn run_kemono_archivo(client: &reqwest::Client, spec: DlSpec, tx: &Unbound
                 }
                 Err(e) => {
                     ultimo_error = e.to_string();
-                    if intento < 2 {
-                        let ms = if ultimo_error.contains("429") { 8000 } else { 3000 };
-                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                    if intentos.otro() != Some(1) {
+                        break;
                     }
+                    let ms = if ultimo_error.contains("429") { 8000 } else { 3000 };
+                    mega::sleep_cancellable(Duration::from_millis(ms), &spec.cancel).await;
                 }
             }
         }
@@ -3032,6 +3085,8 @@ struct App {
     thumbs: std::collections::HashMap<u64, egui::TextureHandle>,
     /// Ids con descarga de miniatura en curso (o fallida: no se reintenta)
     thumbs_pending: std::collections::HashSet<u64>,
+    /// Las que no se han podido traer, para no pedirlas en cada fotograma.
+    thumbs_malas: std::collections::HashSet<u64>,
     // ---- BitTorrent ----
     torrent_client: Option<Arc<torrents::Client>>,
     /// La sesión se crea UNA vez aunque la pidan dos a la vez: la que recupera
@@ -3386,6 +3441,7 @@ impl App {
             toast_until: None,
             thumbs: std::collections::HashMap::new(),
             thumbs_pending: std::collections::HashSet::new(),
+            thumbs_malas: std::collections::HashSet::new(),
             torrent_client: None,
             torrent_celda: Arc::new(tokio::sync::OnceCell::new()),
             torrents: Vec::new(),
@@ -3568,12 +3624,12 @@ impl App {
     /// Los duplicados se descartan por URL, que es lo que de verdad identifica
     /// un archivo: el mismo post capturado dos veces no debe aparecer doble.
     fn recibir_en_galeria(&mut self, items: Vec<receiver::Incoming>) {
-        let ya: std::collections::HashSet<String> =
+        let mut ya: std::collections::HashSet<String> =
             self.gallery_items.iter().map(|g| g.url.clone()).collect();
 
         let mut nuevos = 0usize;
         for it in items {
-            if it.url.is_empty() || ya.contains(&it.url) {
+            if it.url.is_empty() || !ya.insert(it.url.clone()) {
                 continue;
             }
             let (ext, es_video) = tipo_capturado(&it.url, it.is_video);
@@ -4435,6 +4491,11 @@ impl App {
             Some(u) => { fb_url = u; &fb_url }
             None => url,
         };
+        let dy_url;
+        let url: &str = match douyin_a_video(url) {
+            Some(u) => { dy_url = u; &dy_url }
+            None => url,
+        };
         // Un repositorio no es un archivo: son shards, configuración y
         // tokenizador. Encolarlo bajaría el HTML de la página con nombre de
         // modelo —un fallo que parece un acierto hasta que intentas cargarlo—,
@@ -4721,6 +4782,11 @@ impl App {
             }
         };
         if let Some(ruta) = apartada {
+            // Lo que estaba a medias se aparta con ella: sin sus filas parecería
+            // de nadie, y se borraría.
+            let mut aparte = ruta.clone().into_os_string();
+            aparte.push("-en-curso");
+            let _ = std::fs::rename(dir_datos().join("en-curso"), aparte);
             self.cola_aviso = i18n::cola_danada(lang, &ruta.display().to_string());
         }
         let en_marcha: std::collections::HashSet<u64> =
@@ -4850,6 +4916,16 @@ impl App {
         n
     }
 
+    /// El script dice QUÉ capturó, no a dónde va. Para un post suelto manda el
+    /// ajuste, que así se puede cambiar sin reinstalar nada en el navegador.
+    fn va_a_rejilla(&self, destino: receiver::Destino) -> bool {
+        match destino {
+            receiver::Destino::Seleccion => true,
+            receiver::Destino::Post => self.settings.post_to_grid,
+            receiver::Destino::Cola | receiver::Destino::Auto => false,
+        }
+    }
+
     fn import_path(&mut self, path: &std::path::Path) {
         let lang = self.settings.lang;
         let Ok(content) = std::fs::read_to_string(path) else {
@@ -4860,6 +4936,8 @@ impl App {
             match serde_json::from_str::<serde_json::Value>(&content) {
                 Ok(v) => {
                     let mut n = 0;
+                    let a_rejilla = self.va_a_rejilla(receiver::destino_de(&v));
+                    let mut elegir = Vec::new();
                     if let Some(videos) = v.get("videos").and_then(|x| x.as_array()) {
                         for vd in videos {
                             let g = |k: &str| vd.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -4870,9 +4948,17 @@ impl App {
                             if url.is_empty() {
                                 continue;
                             }
-                            self.add_url(&url, &g("author"), &g("title"), &g("pageUrl"), &g("id"), &g("thumb"));
                             n += 1;
+                            if a_rejilla {
+                                elegir.extend(receiver::leer_uno(vd, &url));
+                                continue;
+                            }
+                            self.add_url(&url, &g("author"), &g("title"), &g("pageUrl"), &g("id"), &g("thumb"));
                         }
+                    }
+                    // Lo mismo que si el script hubiera podido mandarlo.
+                    if !elegir.is_empty() {
+                        self.recibir_en_galeria(elegir);
                     }
                     self.toast(i18n::imported_json(lang, n));
                 }
@@ -4918,7 +5004,8 @@ impl App {
         // el hilo de la interfaz. Con una fila suelta no se nota; al expandir
         // una carpeta de MEGA se llama 100+ veces seguidas y, con un antivirus
         // inspeccionando cada acceso, la ventana se queda «No responde».
-        // La carpeta se crea ahora dentro de la tarea asíncrona.
+        // La carpeta se crea dentro de la tarea asíncrona, y al llegarle el turno:
+        // «Iniciar todo» con miles de filas lanzaba cientos de hilos a la vez.
 
         // Lo que va a una carpeta de la nube se baja aparte (ver `nube.rs`).
         // Las galerías no: gallery-dl mira en el destino qué tiene ya.
@@ -4977,11 +5064,9 @@ impl App {
         let cyberdrop = self.cyberdrop_cmd.clone();
         self.rt.spawn(async move {
             let Some(aparte) = aparte else {
-                let _ = tokio::fs::create_dir_all(&dir).await;
                 download_task(client, spec, turno, tx, ytdlp, galdl, cyberdrop).await;
                 return;
             };
-            let _ = tokio::fs::create_dir_all(&aparte).await;
             let id = spec.id;
             // «Hecho» no se dice hasta que está en su sitio. El motor no sabe
             // nada de esto: sus avisos pasan por aquí, y ese se retiene.
@@ -5087,14 +5172,13 @@ impl App {
                                 self.rows[i].dir = None;
                             }
                         }
-                        if matches!(self.rows[i].status, Status::Cupo(_)) {
+                        // Parada, con error o comprobándose, ya no baja nada:
+                        // si no, el total de arriba la seguía contando.
+                        if self.rows[i].status != Status::Downloading {
                             self.rows[i].speed = 0.0;
                         }
-                        if self.rows[i].status == Status::Done {
-                            self.rows[i].speed = 0.0;
-                            if self.rows[i].size > 0 {
-                                self.rows[i].downloaded = self.rows[i].size;
-                            }
+                        if self.rows[i].status == Status::Done && self.rows[i].size > 0 {
+                            self.rows[i].downloaded = self.rows[i].size;
                         }
                         if matches!(self.rows[i].status, Status::Done | Status::Error(_)) {
                             self.fila_acabada(i);
@@ -5134,16 +5218,7 @@ impl App {
                     }
                     let items = links;
 
-                    // El script dice QUÉ capturó, no a dónde va. Para un post
-                    // suelto manda el ajuste, que así se puede cambiar sin
-                    // reinstalar nada en el navegador.
-                    let a_rejilla = match destino {
-                        receiver::Destino::Seleccion => true,
-                        receiver::Destino::Post => self.settings.post_to_grid,
-                        receiver::Destino::Cola | receiver::Destino::Auto => false,
-                    };
-
-                    if a_rejilla && !items.is_empty() {
+                    if self.va_a_rejilla(destino) && !items.is_empty() {
                         self.recibir_en_galeria(items);
                     } else {
                         let before = self.rows.len();
@@ -5298,7 +5373,11 @@ impl App {
                     let msg = i18n::profile_error(self.settings.lang, &e);
                     self.toast(msg);
                 }
-                Ev::Thumb(id, img) => {
+                Ev::Thumb(id, None) => {
+                    self.thumbs_pending.remove(&id);
+                    self.thumbs_malas.insert(id);
+                }
+                Ev::Thumb(id, Some(img)) => {
                     self.thumbs_pending.remove(&id);
                     let tex = ctx.load_texture(
                         format!("thumb_{id}"),
@@ -5330,7 +5409,7 @@ impl App {
                         if self.rows.iter().any(|r| r.url == it.url) {
                             continue;
                         }
-                        let name = sanitize(&it.filename, 150);
+                        let name = sanitize_conservando_ext(&it.filename, 150);
                         let va = en.join(&it.carpeta);
                         let name = (1..).map(|n| numerado(&name, n)).find(|n| hay.insert(clave(va.clone(), n))).unwrap_or(name);
                         self.push_row(&it.url, &page_url, &author, it.engine, name, "", &it.cookie);
@@ -5777,7 +5856,51 @@ async fn reservar_hueco(turno: Option<control::Turno>, spec: &DlSpec, tx: &Unbou
         let _ = tx.send(Ev::Status(spec.id, Status::Paused));
         return None;
     }
+    if let Some(dir) = spec.path.parent() {
+        let _ = tokio::fs::create_dir_all(dir).await;
+    }
     Some(hueco)
+}
+
+/// `esperar`, hasta que se pulse Pausa: `None`. Sin esto, con un servidor que
+/// se queda callado no se miraba la pausa hasta que volvía a decir algo.
+async fn o_pausa<F: std::future::Future>(cancel: &AtomicBool, esperar: F) -> Option<F::Output> {
+    let pausada = async {
+        while !cancel.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        r = esperar => Some(r),
+        () = pausada => None,
+    }
+}
+
+/// Lleva la cuenta de los intentos de una descarga. Los que han avanzado no
+/// gastan: un archivo de horas por una línea que se corta cada poco acababa en
+/// error a la tercera, aunque cada vez bajara cientos de megas.
+struct Intentos {
+    part: PathBuf,
+    mayor: u64,
+    fallos: u32,
+}
+
+impl Intentos {
+    fn de(ruta: &std::path::Path) -> Self {
+        let part = PathBuf::from(format!("{}.part", ruta.display()));
+        Intentos { mayor: std::fs::metadata(&part).map_or(0, |m| m.len()), part, fallos: 0 }
+    }
+
+    /// Ha fallado otra vez: cuántas van seguidas sin avanzar, o `None` si ya son
+    /// demasiadas. Contra el MÁXIMO visto: quien no sabe reanudar empieza de cero
+    /// cada vez, y bajar siempre lo mismo no es avanzar.
+    fn otro(&mut self) -> Option<u32> {
+        let van = std::fs::metadata(&self.part).map_or(0, |m| m.len());
+        self.fallos = if van > self.mayor { 1 } else { self.fallos + 1 };
+        self.mayor = self.mayor.max(van);
+        (self.fallos < MAX_RETRIES).then_some(self.fallos)
+    }
 }
 
 /// Espera a que MEGA vuelva a dar datos, si no los da. `false` = el usuario ha
@@ -5806,7 +5929,7 @@ async fn esperar_cupo(spec: &DlSpec, tx: &UnboundedSender<Ev>) -> bool {
 #[allow(clippy::too_many_arguments)]
 async fn download_task(
     client: reqwest::Client,
-    spec: DlSpec,
+    mut spec: DlSpec,
     // Pedido al iniciarla. Pedirlo aquí daría el primer hueco a la que antes
     // arranque, no a la primera de la lista. `None` = se pide ahora.
     mut turno: Option<control::Turno>,
@@ -5824,13 +5947,37 @@ async fn download_task(
         while esperar_cupo(&spec, &tx).await {
             let Some(_hueco) = reservar_hueco(turno.take(), &spec, &tx).await else { return };
             // Puede haberse agotado mientras se esperaba el hueco.
-            if mega::cupo_hasta().is_none() && !run_mega(&red::vigente(&client), &spec, &tx).await {
+            if mega::cupo_hasta().is_none() && !run_mega(&red::vigente(&client), &mut spec, &tx).await {
                 return;
             }
         }
         return;
     }
+    // 1fichier solo da un archivo a la vez. Se espera ANTES de pedir el hueco:
+    // con él en la mano, tres de estos paraban la cola entera.
+    let mut _uno = None;
+    if spec.engine == Engine::FileHost && hosters::de_uno_en_uno(&spec.url) {
+        _uno = hosters::turno_libre();
+        if _uno.is_none() {
+            turno = None;
+            let Some(t) = o_pausa(&spec.cancel, hosters::turno()).await else {
+                let _ = tx.send(Ev::Status(spec.id, Status::Paused));
+                return;
+            };
+            _uno = t;
+        }
+    }
     let Some(_permit) = reservar_hueco(turno, &spec, &tx).await else { return };
+
+    if spec.engine == Engine::YtDlp && es_enlace_corto(&spec.url) {
+        let _ = tx.send(Ev::Status(spec.id, Status::Resolving));
+        if let Some(Some(u)) = o_pausa(&spec.cancel, abrir_enlace_corto(&client, &spec.url)).await {
+            if engine_for_url(&u) == Engine::GalleryDl {
+                spec.engine = Engine::GalleryDl;
+            }
+            spec.url = u;
+        }
+    }
 
     match spec.engine {
         Engine::YtDlp => {
@@ -5878,7 +6025,8 @@ async fn download_task(
         let is_last = vi + 1 == variants.len();
         let vspec = DlSpec { url: variant.clone(), ..spec.clone() };
 
-        for attempt in 1..=MAX_RETRIES {
+        let mut intentos = Intentos::de(&spec.path);
+        loop {
             match try_http(&client, &vspec, &tx).await {
                 Ok(HttpOutcome::Done) => {
                     // Vídeo a máxima calidad en dos pistas: falta el audio.
@@ -5903,12 +6051,14 @@ async fn download_task(
                 }
                 Err(e) => {
                     last_err = e.to_string();
-                    if attempt < MAX_RETRIES {
-                        // Un 429 es «vuelve más tarde», y 1,2 s no es más
-                        // tarde para un servidor de ficheros que cuenta las
-                        // conexiones por dirección, como los de Kemono.
-                        let ms = if last_err.contains("429") { 8000 } else { 1200 };
-                        tokio::time::sleep(Duration::from_millis(ms * attempt as u64)).await;
+                    let Some(van) = intentos.otro() else { break };
+                    // Un 429 es «vuelve más tarde», y 1,2 s no es más
+                    // tarde para un servidor de ficheros que cuenta las
+                    // conexiones por dirección, como los de Kemono.
+                    let ms = if last_err.contains("429") { 8000 } else { 1200 };
+                    if mega::sleep_cancellable(Duration::from_millis(ms * van as u64), &spec.cancel).await {
+                        let _ = tx.send(Ev::Status(spec.id, Status::Paused));
+                        return;
                     }
                 }
             }
@@ -9332,7 +9482,7 @@ async fn fetch_booru_thumb(
 
 /// Descarga y decodifica una miniatura. Silenciosa ante cualquier fallo: una
 /// portada caída jamás debe generar ruido; la fila simplemente queda sin imagen.
-async fn fetch_thumb(client: reqwest::Client, id: u64, url: String, tx: UnboundedSender<Ev>) {
+async fn fetch_thumb(client: reqwest::Client, url: String) -> Option<egui::ColorImage> {
     const MAX_THUMB: usize = 6 * 1024 * 1024;
 
     // Mismo límite global que las miniaturas de booru: una cola de 300 posts
@@ -9349,18 +9499,18 @@ async fn fetch_thumb(client: reqwest::Client, id: u64, url: String, tx: Unbounde
     if !referer.is_empty() {
         req = req.header(reqwest::header::REFERER, referer);
     }
-    let Ok(resp) = req.send().await else { return };
+    let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
-        return;
+        return None;
     }
-    let Ok(bytes) = resp.bytes().await else { return };
+    let bytes = resp.bytes().await.ok()?;
     // Una respuesta HTML es una página de bloqueo, no una imagen
     if bytes.is_empty() || bytes.len() > MAX_THUMB || bytes.starts_with(b"<") {
-        return;
+        return None;
     }
 
     // Decodificar y reescalar fuera del pool async (trabajo de CPU)
-    let img = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let im = image::load_from_memory(&bytes).ok()?;
         // 96 px de lado mayor: nítido en la tabla y ligero en la GPU (~37 KB)
         let im = im.thumbnail(96, 96);
@@ -9373,11 +9523,7 @@ async fn fetch_thumb(client: reqwest::Client, id: u64, url: String, tx: Unbounde
     })
     .await
     .ok()
-    .flatten();
-
-    if let Some(img) = img {
-        let _ = tx.send(Ev::Thumb(id, img));
-    }
+    .flatten()
 }
 
 // ===================== DESCARGA POR TROZOS (multiconexión) =====================
@@ -9703,11 +9849,9 @@ async fn bajar_tramo(
     cancel: &Arc<AtomicBool>,
 ) -> anyhow::Result<bool> {
     let inicio = cursor.load(Ordering::Relaxed);
-    let resp = cab
-        .aplicar(client.get(url))
-        .header(reqwest::header::RANGE, format!("bytes={inicio}-{fin}"))
-        .send()
-        .await?;
+    let pedido = cab.aplicar(client.get(url)).header(reqwest::header::RANGE, format!("bytes={inicio}-{fin}")).send();
+    let Some(resp) = o_pausa(cancel, pedido).await else { return Ok(true) };
+    let resp = resp?;
 
     // Si el servidor deja de honrar rangos a mitad de la descarga, lo que viene
     // detrás es el archivo entero desde el byte 0. Escribirlo dentro de este
@@ -9721,11 +9865,20 @@ async fn bajar_tramo(
     let mut buf: Vec<u8> = Vec::with_capacity(BUFER_ESCRITURA);
     let mut pos = inicio;
 
-    while let Some(trozo) = resp.chunk().await? {
-        if cancel.load(Ordering::Relaxed) {
-            volcar(arch, &mut pos, &mut buf, cursor, bajados).await?;
-            return Ok(true);
-        }
+    loop {
+        let trozo = match o_pausa(cancel, resp.chunk()).await {
+            Some(Ok(Some(t))) if !cancel.load(Ordering::Relaxed) => t,
+            Some(Ok(None)) => break,
+            Some(Ok(Some(_))) | None => {
+                volcar(arch, &mut pos, &mut buf, cursor, bajados).await?;
+                return Ok(true);
+            }
+            // Lo que ya había llegado vale: se guarda antes de contar el corte.
+            Some(Err(e)) => {
+                volcar(arch, &mut pos, &mut buf, cursor, bajados).await?;
+                return Err(e.into());
+            }
+        };
         buf.extend_from_slice(&trozo);
         tokio::time::sleep_until(limite::COLA.cobrar(trozo.len())).await;
         if buf.len() >= BUFER_ESCRITURA {
@@ -9838,7 +9991,7 @@ async fn descarga_troceada(
                             .unwrap_or_else(|| anyhow::anyhow!("el tramo {idx} no avanza")));
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(800 * fallos.max(1) as u64)).await;
+                mega::sleep_cancellable(Duration::from_millis(800 * fallos.max(1) as u64), &cancel).await;
             }
         }));
     }
@@ -10030,7 +10183,10 @@ async fn try_http(
     let a_medias = part.exists() && estado.exists();
 
     if a_medias || (spec.conexiones > 1 && vale_la_pena_trocear(&spec.url)) {
-        match sondear(client, spec).await {
+        let Some(sondeo) = o_pausa(&spec.cancel, sondear(client, spec)).await else {
+            return Ok(HttpOutcome::Cancelled);
+        };
+        match sondeo {
             Ok(Sondeo::Caducado(code)) => return Ok(HttpOutcome::Expired(code)),
 
             Ok(Sondeo::Trozos { url_final, total, origen }) if a_medias || !part.exists() => {
@@ -10093,7 +10249,10 @@ async fn try_http(
         if offset > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
         }
-        let resp = req.send().await?;
+        let Some(resp) = o_pausa(&spec.cancel, req.send()).await else {
+            return Ok(HttpOutcome::Cancelled);
+        };
+        let resp = resp?;
         let code = resp.status().as_u16();
 
         if code == 403 || code == 404 || code == 410 {
@@ -10162,11 +10321,22 @@ async fn try_http(
     let mut session_bytes: u64 = 0;
     let mut last_emit = Instant::now();
 
-    while let Some(chunk) = resp.chunk().await? {
-        if spec.cancel.load(Ordering::Relaxed) {
-            file.flush().await.ok();
-            return Ok(HttpOutcome::Cancelled); // se conserva el .part para reanudar
-        }
+    loop {
+        let trozo = o_pausa(&spec.cancel, resp.chunk()).await;
+        let chunk = match trozo {
+            Some(Ok(Some(c))) if !spec.cancel.load(Ordering::Relaxed) => c,
+            Some(Ok(None)) => break,
+            // Se conserva el .part para reanudar, y entero: lo que quedara por
+            // escribir se perdería al soltar el archivo.
+            Some(Ok(Some(_))) | None => {
+                file.flush().await.ok();
+                return Ok(HttpOutcome::Cancelled);
+            }
+            Some(Err(e)) => {
+                file.flush().await.ok();
+                return Err(e.into());
+            }
+        };
         file.write_all(&chunk).await?;
         downloaded += chunk.len() as u64;
         session_bytes += chunk.len() as u64;
@@ -10844,7 +11014,7 @@ fn pista_ytdlp(url: &str, err: &str) -> Option<&'static str> {
 /// usan los hosters nativos: así cada archivo tiene su propio progreso, su
 /// pausa y su error, en vez de una barra única y opaca.
 /// Devuelve `true` si se ha quedado sin cupo: hay que esperar y repetir.
-async fn run_mega(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSender<Ev>) -> bool {
+async fn run_mega(client: &reqwest::Client, spec: &mut DlSpec, tx: &UnboundedSender<Ev>) -> bool {
     // Pausar mientras 100 filas están resolviendo debe notarse YA. Sin esta
     // comprobación, cada tarea encolada seguía haciendo su petición aunque el
     // usuario ya hubiera pulsado Pausa.
@@ -10873,14 +11043,20 @@ async fn run_mega(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSender<
     fn detail(link: &mega::MegaLink, e: &mega::MegaError) -> String {
         format!("{e}\n\nenlace: {}\nid: {}", link.redacted(), link.handle())
     }
+    let id = spec.id;
+    let cancel = spec.cancel.clone();
+    let pausada = || {
+        let _ = tx.send(Ev::Status(id, Status::Paused));
+        false
+    };
     // Todo error de MEGA pasa por aquí: el de cupo no es un fallo, es esperar.
     let fallo = |link: &mega::MegaLink, e: &mega::MegaError| -> bool {
         if let mega::MegaError::TransferQuotaExceeded(segundos) = e {
             mega::agotar_cupo(*segundos);
             return true;
         }
-        let _ = tx.send(Ev::ErrorDetail(spec.id, detail(link, e)));
-        let _ = tx.send(Ev::Status(spec.id, Status::Error(e.to_string())));
+        let _ = tx.send(Ev::ErrorDetail(id, detail(link, e)));
+        let _ = tx.send(Ev::Status(id, Status::Error(e.to_string())));
         false
     };
 
@@ -10893,9 +11069,12 @@ async fn run_mega(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSender<
     // carpeta no se expande, y al expandir solo se encolan archivos.
     let (query_link, folder) = match &link {
         mega::MegaLink::Folder(d) => {
-            let entries = match mega::folder::list_cached(client, d).await {
-                Ok(e) => e,
-                Err(e) => return fallo(&link, &e),
+            // Una carpeta grande tarda, y sus filas empiezan a bajar al llegar.
+            let entries = match o_pausa(&cancel, mega::folder::list_cached(client, d)).await {
+                Some(_) if cancel.load(Ordering::Relaxed) => return pausada(),
+                None => return pausada(),
+                Some(Ok(e)) => e,
+                Some(Err(e)) => return fallo(&link, &e),
             };
             let nodo = d.node.as_deref().map(|n| entries.iter().find(|e| e.handle == n));
             match nodo {
@@ -10940,29 +11119,34 @@ async fn run_mega(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSender<
     // en los que la aplicación parece colgada. El comando `g` de MEGA es barato,
     // el listado ya está cacheado, y el límite real lo imponen el semáforo de
     // concurrencia y el backoff ante los errores -3/-4.
-    mega::gate().await;
-
-    let info = match mega::resolve_file(client, &query_link, folder.as_deref()).await {
-        Ok(i) => i,
-        Err(e) => {
-            return fallo(&link, &e);
-        }
+    let mirar = async {
+        mega::gate().await;
+        mega::resolve_file(client, &query_link, folder.as_deref()).await
     };
-
-    if spec.cancel.load(Ordering::Relaxed) {
-        let _ = tx.send(Ev::Status(spec.id, Status::Paused));
-        return false;
-    }
+    let info = match o_pausa(&cancel, mirar).await {
+        Some(_) if cancel.load(Ordering::Relaxed) => return pausada(),
+        None => return pausada(),
+        Some(Ok(i)) => i,
+        Some(Err(e)) => return fallo(&link, &e),
+    };
 
     // El tamaño real llega con los metadatos: nunca se muestra un 0 % inventado
     let _ = tx.send(Ev::Size(spec.id, info.size));
 
     // El nombre viene cifrado en los atributos: se sanea antes de tocar el disco
-    let dir = spec.path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    let final_path = dir.join(sanitize(&info.name, 150));
+    //
+    // Solo la primera vez: la fila de una carpeta ya trae el suyo, numerado si
+    // hacía falta, y la de un enlace suelto lo guarda al saberlo. Dos enlaces con
+    // el mismo nombre escribían en el mismo `.part`.
+    let provisional = spec.path.file_name().is_none_or(|n| n.to_string_lossy().ends_with("(MEGA)"));
+    if provisional {
+        let nombre = nombre_sin_usar(&spec.path.with_file_name(""), &sanitize_conservando_ext(&info.name, 150));
+        spec.path = spec.path.with_file_name(&nombre);
+        let _ = tx.send(Ev::Renamed(id, nombre));
+    }
+    let final_path = spec.path.clone();
     let part_path = PathBuf::from(format!("{}.part", final_path.display()));
 
-    let id = spec.id;
     let tx_p = tx.clone();
     let tx_f = tx.clone();
     let cb = mega::Callbacks {
@@ -10974,7 +11158,9 @@ async fn run_mega(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSender<
                 mega::MegaPhase::FetchingMetadata => Status::Resolving,
                 mega::MegaPhase::Downloading => Status::Downloading,
                 mega::MegaPhase::VerifyingIntegrity => Status::Verifying,
-                mega::MegaPhase::Completed => Status::Done,
+                // Lo dice quien lo ha llamado: dicho dos veces, contaba dos
+                // descargas en el aviso y descomprimía dos veces.
+                mega::MegaPhase::Completed => return,
             };
             let _ = tx_f.send(Ev::Status(id, st));
         },
@@ -13036,11 +13222,12 @@ async fn run_gallerydl(
 async fn run_filehost(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSender<Ev>, galdl: Option<&str>) {
     let sitio = hosters::host_name(&spec.url);
     let _ = tx.send(Ev::Status(spec.id, Status::Resolving));
-    let _turno = hosters::turno(&spec.url).await;
     let mut nombre = spec.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut fallo = String::new();
-    for intento in 1..=MAX_RETRIES as u64 {
-        let d = match hosters::mirar(client, &spec.url, &spec.cancel).await {
+    let mut fallo;
+    let mut intentos: Option<Intentos> = None;
+    loop {
+        let hallado = o_pausa(&spec.cancel, hosters::mirar(client, &spec.url, &spec.cancel)).await;
+        let d = match hallado.unwrap_or(Ok(hosters::Hallado::GalleryDl)) {
             _ if spec.cancel.load(Ordering::Relaxed) => {
                 let _ = tx.send(Ev::Status(spec.id, Status::Paused));
                 return;
@@ -13063,10 +13250,17 @@ async fn run_filehost(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSen
                 run_gallerydl(spec, &spec.url, tx, galdl, None).await;
                 return;
             }
-            // Lo que contesta el sitio no cambia por insistir.
+            // Lo que contesta el sitio no cambia por insistir. Que no conteste,
+            // cuando ya se estaba bajando, es la línea.
             Err(e) => {
                 fallo = e.to_string();
-                break;
+                let red = e.chain().any(|c| c.is::<reqwest::Error>());
+                let Some(van) = intentos.as_mut().filter(|_| red).and_then(|i| i.otro()) else { break };
+                if mega::sleep_cancellable(Duration::from_millis(1500 * van as u64), &spec.cancel).await {
+                    let _ = tx.send(Ev::Status(spec.id, Status::Paused));
+                    return;
+                }
+                continue;
             }
         };
         // Pegado suelto, la fila no sabía cómo se llama.
@@ -13083,6 +13277,7 @@ async fn run_filehost(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSen
             conexiones: if hosters::una_conexion(&spec.url) { 1 } else { spec.conexiones },
             ..spec.clone()
         };
+        let intentos = intentos.get_or_insert_with(|| Intentos::de(&s.path));
         let _ = tx.send(Ev::Status(spec.id, Status::Downloading));
         match try_http(client, &s, tx).await {
             Ok(HttpOutcome::Done) => {
@@ -13096,7 +13291,11 @@ async fn run_filehost(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSen
             Ok(HttpOutcome::Expired(codigo)) => fallo = format!("HTTP {codigo}"),
             Err(e) => fallo = e.to_string(),
         }
-        tokio::time::sleep(Duration::from_millis(1500 * intento)).await;
+        let Some(van) = intentos.otro() else { break };
+        if mega::sleep_cancellable(Duration::from_millis(1500 * van as u64), &spec.cancel).await {
+            let _ = tx.send(Ev::Status(spec.id, Status::Paused));
+            return;
+        }
     }
     let fallo = format!("{sitio}: {fallo}");
     let _ = tx.send(Ev::ErrorDetail(spec.id, fallo.clone()));
@@ -14566,7 +14765,10 @@ fn indicador(ui: &mut egui::Ui, texto: &str, color: Color32, lleno: bool) -> egu
 }
 
 fn nav_item(ui: &mut egui::Ui, selected: bool, icon: &str, label: &str, badge: usize) -> bool {
-    let text = if badge > 0 {
+    let text = if badge > 999 {
+        // Con cuatro cifras no cabía en una línea y descolocaba el menú.
+        format!("{icon}   {label} ·{badge}")
+    } else if badge > 0 {
         format!("{icon}   {label}   ·{badge}")
     } else {
         format!("{icon}   {label}")
@@ -14577,6 +14779,7 @@ fn nav_item(ui: &mut egui::Ui, selected: bool, icon: &str, label: &str, badge: u
         RichText::new(text).color(MUTED())
     };
     let btn = egui::Button::new(rt)
+        .wrap_mode(egui::TextWrapMode::Truncate)
         .fill(if selected { ACCENT().gamma_multiply(0.25) } else { Color32::TRANSPARENT })
         .rounding(Rounding::same(8.0))
         .min_size(egui::vec2(176.0, 34.0));
@@ -15116,6 +15319,7 @@ impl App {
         // de pendientes dentro del closure de la tabla sin pelear con el borrow
         // checker (self queda prestado inmutablemente por rows/thumbs).
         let mut thumbs_pending = std::mem::take(&mut self.thumbs_pending);
+        let mut a_la_vista = std::collections::HashSet::new();
         let thumb_client = self.client.clone();
         let thumb_tx = self.tx.clone();
         let rt_handle = self.rt.handle().clone();
@@ -15179,17 +15383,15 @@ impl App {
                                         .rounding(Rounding::same(5.0)),
                                     );
                                 } else if !r.thumb_url.is_empty()
+                                    && !self.thumbs_malas.contains(&r.id)
                                     && !thumbs_pending.contains(&r.id)
-                                    && self.thumbs.len() + thumbs_pending.len() < 512
                                 {
                                     thumbs_pending.insert(r.id);
-                                    rt_handle.spawn(fetch_thumb(
-                                        thumb_client.clone(),
-                                        r.id,
-                                        r.thumb_url.clone(),
-                                        thumb_tx.clone(),
-                                    ));
+                                    let (id, tx) = (r.id, thumb_tx.clone());
+                                    let pide = fetch_thumb(thumb_client.clone(), r.thumb_url.clone());
+                                    rt_handle.spawn(async move { tx.send(Ev::Thumb(id, pide.await)) });
                                 }
+                                a_la_vista.insert(r.id);
                                 if r.engine == Engine::YtDlp {
                                     if let Some(c) = anadir::boton_calidad(ui, r) {
                                         actions.push((i, RowAction::Calidad(c)));
@@ -15343,6 +15545,13 @@ impl App {
 
         // Devolver el set de pendientes (se sacó como local para el closure)
         self.thumbs_pending = thumbs_pending;
+        // Tope de memoria: al llegar se sueltan las que no se ven, y al volver a
+        // ellas se piden otra vez. Antes, a partir de la 512 no salía ninguna más.
+        if self.thumbs.len() > 512 {
+            self.thumbs.retain(|id, _| a_la_vista.contains(id));
+            let hay: std::collections::HashSet<u64> = self.rows.iter().map(|r| r.id).collect();
+            self.thumbs_malas.retain(|id| hay.contains(id));
+        }
 
         // Aplicar acciones fuera del préstamo de la tabla
         let mut to_remove: Vec<usize> = Vec::new();
@@ -17309,6 +17518,9 @@ impl App {
 
         if do_search && !self.booru_searching {
             if let Some(prog) = self.galdl_cmd.clone() {
+                // Buscar otra cosa es empezar: en la página 7 de lo nuevo puede
+                // no haber nada.
+                self.booru_page = 1;
                 self.booru_searching = true;
                 self.booru_posts.clear();
                 self.booru_error.clear();
@@ -17332,7 +17544,8 @@ impl App {
             }
         }
 
-        if self.booru_posts.is_empty() {
+        // Vacía pero no la primera: hace falta poder volver.
+        if self.booru_posts.is_empty() && (self.booru_page < 2 || self.booru_searching) {
             return;
         }
         ui.add_space(12.0);
@@ -18944,6 +19157,155 @@ mod tests {
         // Impostores por subcadena.
         assert!(!is_gallery_site("https://kemono.cr.atacante.example/patreon/user/1"));
         assert!(!is_gallery_site("https://ejemplo.com/kemono.cr/patreon/user/1"));
+    }
+
+    fn spec_http(id: u64, url: String, path: PathBuf) -> DlSpec {
+        DlSpec {
+            id,
+            url,
+            page_url: String::new(),
+            path,
+            entrega: PathBuf::new(),
+            calidad: Calidad::default(),
+            js: None,
+            engine: Engine::Http,
+            extra_args: Vec::new(),
+            ffmpeg: None,
+            prefer_bitrate: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            lang: Lang::Es,
+            cookie: String::new(),
+            auth: String::new(),
+            conexiones: 1,
+            kemono_preview: false,
+            num_en_post: 0,
+            audio_url: String::new(),
+            orden: Arc::new(AtomicI64::new(0)),
+            historial: false,
+        }
+    }
+
+    /// Un servidor que manda `da` bytes de lo que se le pide y corta. `da` = 0:
+    /// contesta las cabeceras y se queda callado. `reanuda`: si entiende `Range`.
+    fn servidor_que_corta(datos: Arc<Vec<u8>>, da: usize, reanuda: bool) -> (String, Arc<std::sync::atomic::AtomicU64>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a.bin", l.local_addr().unwrap());
+        let veces = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let v = veces.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                let (datos, v) = (datos.clone(), v.clone());
+                std::thread::spawn(move || {
+                    let mut b = [0u8; 4096];
+                    let n = s.read(&mut b).unwrap_or(0);
+                    v.fetch_add(1, Ordering::Relaxed);
+                    let pide = String::from_utf8_lossy(&b[..n]).to_ascii_lowercase();
+                    let de = pide
+                        .split_once("range: bytes=")
+                        .filter(|_| reanuda)
+                        .and_then(|(_, r)| r.split(['-', '\r']).next()?.parse::<usize>().ok());
+                    let t = datos.len();
+                    let cab = match de {
+                        Some(d) => format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {d}-{}/{t}\r\nContent-Length: {}\r\n", t - 1, t - d),
+                        None => format!("HTTP/1.1 200 OK\r\nContent-Length: {t}\r\n"),
+                    };
+                    let _ = s.write_all(format!("{cab}ETag: \"x\"\r\nConnection: close\r\n\r\n").as_bytes());
+                    if da == 0 {
+                        std::thread::sleep(Duration::from_secs(30));
+                    }
+                    let d = de.unwrap_or(0);
+                    let _ = s.write_all(&datos[d..(d + da).min(t)]);
+                    let _ = s.flush();
+                    // Que llegue lo escrito antes del corte.
+                    std::thread::sleep(Duration::from_millis(100));
+                });
+            }
+        });
+        (url, veces)
+    }
+
+    fn acabar(spec: DlSpec) -> Vec<Status> {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.block_on(download_task(reqwest::Client::builder().no_proxy().build().unwrap(), spec, None, tx, None, None, None));
+        std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|e| if let Ev::Status(_, s) = e { Some(s) } else { None }).collect()
+    }
+
+    /// Con una línea que se corta, a la tercera vez acababa en error aunque
+    /// cada intento avanzara. Y quien no sabe reanudar no puede dar vueltas.
+    #[test]
+    fn una_descarga_que_avanza_no_se_da_por_perdida() {
+        let dir = tempfile_dir("corta");
+        let datos: Arc<Vec<u8>> = Arc::new((0..6_000_000u32).map(|i| (i % 251) as u8).collect());
+        let (url, veces) = servidor_que_corta(datos.clone(), 1_100_000, true);
+        let fin = acabar(spec_http(1, url, dir.join("a.bin")));
+        assert!(fin.last() == Some(&Status::Done));
+        assert!(*datos == std::fs::read(dir.join("a.bin")).unwrap(), "idéntico");
+        assert!(veces.load(Ordering::Relaxed) >= 6);
+
+        let (url, veces) = servidor_que_corta(datos, 1_100_000, false);
+        let fin = acabar(spec_http(2, url, dir.join("b.bin")));
+        assert!(matches!(fin.last(), Some(Status::Error(_))));
+        assert!(veces.load(Ordering::Relaxed) <= 4, "sin reanudar no se insiste siempre");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// La pausa solo se miraba al llegar datos: con el servidor callado, el
+    /// botón no hacía nada.
+    #[test]
+    fn se_puede_pausar_aunque_el_servidor_se_calle() {
+        let dir = tempfile_dir("callado");
+        for conexiones in [1, 4] {
+            let (url, _) = servidor_que_corta(Arc::new(vec![7; 9_000_000]), 0, true);
+            let mut spec = spec_http(1, url, dir.join(format!("a{conexiones}.bin")));
+            spec.conexiones = conexiones;
+            let cancel = spec.cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            let t = Instant::now();
+            assert!(acabar(spec).last() == Some(&Status::Paused));
+            assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn tempfile_dir(n: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("td-{n}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Cada enlace, al motor que lo entiende.
+    #[test]
+    fn douyin_y_bilibili_van_a_quien_sabe_bajarlos() {
+        let v = Some("https://www.douyin.com/video/7395513031184190774".to_string());
+        for u in [
+            "https://www.douyin.com/user/MS4wLjAB?modal_id=7395513031184190774",
+            "https://www.douyin.com/user/MS4wLjAB?from=x&modal_id=7395513031184190774&a=b",
+            "https://www.iesdouyin.com/share/video/7395513031184190774/?region=CN",
+        ] {
+            assert_eq!(douyin_a_video(u), v, "{u}");
+        }
+        for u in ["https://www.douyin.com/video/7395513031184190774", "https://www.douyin.com/user/X", "https://ejemplo.com/?modal_id=1", "https://www.douyin.com"] {
+            assert_eq!(douyin_a_video(u), None, "{u}");
+        }
+        for u in ["https://www.bilibili.com/opus/12345?spm=1", "https://space.bilibili.com/9/article", "https://space.bilibili.com/9/upload/opus/"] {
+            assert_eq!(engine_for_url(u), Engine::GalleryDl, "{u}");
+        }
+        for u in ["https://www.bilibili.com/video/BV1xx411c7mD", "https://space.bilibili.com/9/video", "https://t.bilibili.com/9"] {
+            assert_eq!(engine_for_url(u), Engine::YtDlp, "{u}");
+        }
+        for u in ["https://v.douyin.com/abc/", "https://vm.tiktok.com/x", "https://www.tiktok.com/t/x/"] {
+            assert!(es_enlace_corto(u), "{u}");
+        }
+        assert!(!es_enlace_corto("https://www.tiktok.com/@ana/video/1"));
+        assert!(se_recoge("https://p16-common-sign.tiktokcdn-eu.com/a~noop.jpeg?x=1"));
+        assert!(se_recoge("https://scontent-mad1-1.cdninstagram.com/v/a.jpg"));
     }
 
     /// La máxima calidad de Threads de punta a punta, con el código de la

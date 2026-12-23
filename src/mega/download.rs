@@ -99,7 +99,8 @@ pub async fn stream_to_part(
     if offset > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
     }
-    let resp = req.send().await.map_err(|e| MegaError::Http(e.to_string()))?;
+    let Some(resp) = crate::o_pausa(cancel, req.send()).await else { return Err(MegaError::Cancelled) };
+    let resp = resp.map_err(|e| MegaError::Http(e.to_string()))?;
     let status = resp.status().as_u16();
 
     match status {
@@ -161,10 +162,11 @@ pub async fn stream_to_part(
             file.flush().await.ok();
             return Err(MegaError::Cancelled);
         }
-        let chunk = match resp.chunk().await {
-            Ok(Some(c)) => c,
-            Ok(None) => break,
-            Err(e) => {
+        let chunk = match crate::o_pausa(cancel, resp.chunk()).await {
+            None => continue, // pausada: se atiende arriba
+            Some(Ok(Some(c))) => c,
+            Some(Ok(None)) => break,
+            Some(Err(e)) => {
                 file.flush().await.ok();
                 return Err(MegaError::Http(e.to_string()));
             }
