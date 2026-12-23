@@ -204,12 +204,17 @@ pub async fn download_file(
     };
 
     let mut refreshes = 0u32;
+    let mide = || std::fs::metadata(part_path).map_or(0, |m| m.len());
+    let mut mayor = mide();
     loop {
         match download::stream_to_part(client, &current, part_path, cancel, cb).await {
             Ok(()) => break,
             Err(MegaError::Cancelled) => return Err(MegaError::Cancelled),
-            Err(e) if e.is_retryable() && refreshes < MAX_TRANSFER_REFRESH => {
-                refreshes += 1;
+            // El intento que ha avanzado no gasta: si no, un archivo grande por
+            // una línea que se corta acababa en error por la mitad.
+            Err(e) if e.is_retryable() && (refreshes < MAX_TRANSFER_REFRESH || mide() > mayor) => {
+                refreshes = if mide() > mayor { 1 } else { refreshes + 1 };
+                mayor = mayor.max(mide());
                 // Backoff exponencial con algo de dispersión, para no sincronizar
                 // varios reintentos a la vez contra el mismo servidor.
                 let jitter = Duration::from_millis((refreshes as u64 * 137) % 400);

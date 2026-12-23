@@ -14,6 +14,8 @@ pub struct Control {
     /// Lo acabado desde que la cola se puso en marcha: bien y mal.
     lote: (usize, usize),
     en_marcha: bool,
+    /// Trabaja el hilo de fondo: la ventana no se está pintando (ver `ventana`).
+    sin_ver: bool,
 }
 
 pub enum Mover {
@@ -76,6 +78,10 @@ impl App {
         self.avisar_al_acabar(ctx);
     }
 
+    pub fn sin_ver(&mut self, si: bool) {
+        self.control.sin_ver = si;
+    }
+
     fn avisar_al_acabar(&mut self, ctx: &egui::Context) {
         let activas = self.rows.iter().any(|r| r.status.is_active());
         if activas {
@@ -91,7 +97,9 @@ impl App {
             return;
         }
         let texto = i18n::cola_acabada(self.settings.lang, bien, mal);
-        if !ctx.input(|i| i.focused) {
+        // Minimizada, egui no se entera de que ha perdido el foco: lo sabría al
+        // pintar.
+        if self.control.sin_ver || !ctx.input(|i| i.focused) {
             avisos::enviar(msg_lang("Descargas terminadas", "Downloads finished"), &texto);
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
         }

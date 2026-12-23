@@ -180,53 +180,68 @@ function tdHud() {{
     }};
 }}
 
-async function tdSend(items, hud, mode) {{
-    if (!items.length) return false;
-    const cuerpo = JSON.stringify({{ source: location.hostname, items, mode: mode || '' }});
-
-    // Chrome y Vivaldi bloquean que una PÁGINA hable con 127.0.0.1 (Private
-    // Network Access). GM_xmlhttpRequest corre en el contexto de la extensión
-    // del gestor de userscripts, que no tiene esa restricción. Si no existe
-    // —bookmarklet, o consola pelada— se cae a fetch, que en Firefox va bien.
+/** Un lote al receptor: cuántos enlaces ha aceptado, o -1 si no llega.
+ *
+ *  Chrome y Vivaldi bloquean que una PÁGINA hable con 127.0.0.1 (Private
+ *  Network Access). GM_xmlhttpRequest corre en el contexto de la extensión
+ *  del gestor de userscripts, que no tiene esa restricción. Si no existe
+ *  —bookmarklet, o consola pelada— se cae a fetch, y ahí se prueba también
+ *  `localhost`: la política de TikTok deja pasar ese nombre y no el número. */
+async function tdPost(cuerpo, hud) {{
+    const cuantos = t => {{ const x = /^(\d+) accepted/.exec(t || ''); return x ? +x[1] : 1; }};
     if (typeof GM_xmlhttpRequest === 'function') {{
-        const ok = await new Promise(res => GM_xmlhttpRequest({{
+        return new Promise(res => GM_xmlhttpRequest({{
             method: 'POST',
             url: `http://127.0.0.1:${{TD_PORT}}/add`,
             headers: {{ 'Content-Type': 'application/json' }},
             data: cuerpo,
-            onload: r => res(r.status >= 200 && r.status < 300),
-            onerror: () => res(false),
-            ontimeout: () => res(false)
+            onload: r => res(r.status >= 200 && r.status < 300 ? cuantos(r.responseText) : -1),
+            onerror: () => res(-1),
+            ontimeout: () => res(-1)
         }}));
-        if (ok) {{
-            hud && hud.done(items.length, true, T.enCola);
-            return true;
-        }}
-        hud && hud.msg(T.noApp);
-        return false;
     }}
+    for (const h of [window.__tdHost || '127.0.0.1', 'localhost']) {{
+        try {{
+            const res = await fetch(`http://${{h}}:${{TD_PORT}}/add`, {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json' }},
+                body: cuerpo
+            }});
+            window.__tdHost = h;
+            if (res.ok) return cuantos(await res.text());
+            hud && hud.msg(T.respondio + res.status);
+            return -1;
+        }} catch (e) {{
+            console.warn('[TD]', T.noRecep, h, e.message);
+        }}
+    }}
+    return -1;
+}}
 
-    try {{
-        const res = await fetch(`http://127.0.0.1:${{TD_PORT}}/add`, {{
-            method: 'POST',
-            headers: {{ 'Content-Type': 'application/json' }},
-            body: cuerpo
-        }});
-        if (res.ok) {{
-            hud && hud.done(items.length, true, T.enCola);
-            console.log(`[TD] ✅ ${{items.length}} ${{T.enviadosLog}}`);
-            return true;
+/** Por lotes: la aplicación no admite más de 8 MB de una vez, y un perfil
+ *  grande con sus enlaces firmados los pasa. */
+async function tdSend(items, hud, mode) {{
+    if (!items.length) return false;
+    window.__tdMode = mode || '';
+    const LOTE = 500;
+    for (let i = 0; i < items.length; i += LOTE) {{
+        const lote = items.slice(i, i + LOTE);
+        const n = await tdPost(JSON.stringify({{ source: location.hostname, items: lote, mode: mode || '' }}), hud);
+        if (n <= 0) {{
+            hud && hud.msg(T.noApp);
+            return false;
         }}
-        hud && hud.msg(T.respondio + res.status);
-    }} catch (e) {{
-        hud && hud.msg(T.noApp);
-        console.warn('[TD]', T.noRecep, e.message);
+        hud && items.length > LOTE && hud.msg(`${{Math.min(i + LOTE, items.length)}} / ${{items.length}}`);
     }}
-    return false;
+    hud && hud.done(items.length, true, T.enCola);
+    console.log(`[TD] ✅ ${{items.length}} ${{T.enviadosLog}}`);
+    return true;
 }}
 
 function tdFallbackCopy(items, hud) {{
-    const txt = items.map(i => i.url).join('\n');
+    // `alt`: el mismo vídeo en un solo archivo. En el portapapeles no cabe decir
+    // que el sonido va en otro enlace, y se bajaría mudo.
+    const txt = items.map(i => i.alt || i.url).join('\n');
     navigator.clipboard.writeText(txt).then(
         () => {{
             hud && hud.done(items.length, false, T.copiados);
@@ -248,9 +263,11 @@ function tdFallbackCopy(items, hud) {{
  *  siempre funciona. */
 function tdSaveFile(items) {{
     if (!items || !items.length) return;
-    const data = {{ videos: items.map(i => ({{
+    const data = {{ mode: window.__tdMode || '', videos: items.map(i => ({{
         id: i.id, author: i.author, title: i.title,
-        hqUrl: i.url, pageUrl: i.pageUrl, thumb: i.thumb || ''
+        hqUrl: i.url, pageUrl: i.pageUrl, thumb: i.thumb || '',
+        w: i.w || 0, h: i.h || 0, video: !!i.video, audio: i.audio || '',
+        num: i.num || 0, count: i.count || 0
     }})) }};
     const blob = new Blob([JSON.stringify(data, null, 2)], {{ type: 'application/json' }});
     const a = document.createElement('a');
@@ -275,27 +292,36 @@ pub fn tiktok(port: u16) -> String {
    {donde} https://www.tiktok.com/@usuario (F12 → {consola}) */
 (() => {{
 {sender}
-const items = new Map();
+// De la PESTAÑA y no de esta ejecución: pegarlo otra vez sigue con lo que ya
+// se vio. Cada uno lleva el perfil en el que estaba la página (`en`).
+const items = window.__td_tt = window.__td_tt || new Map();
+const perfil = () => ((location.pathname.match(/@([^/]+)/) || [])[1] || '').toLowerCase();
 // Muy amplio a propósito: TikTok cambia rutas con frecuencia. Antes solo se
 // miraban 3 endpoints exactos y bastaba un renombrado suyo para no capturar nada.
 const API = /item_list|\/api\/(post|repost|favorite|item|search)|aweme|\/feed/;
+// Lo que TikTok recomienda al lado de un perfil no es de ese perfil.
+const AJENO = /recommend|\/related/;
 const diag = {{ hits: 0, scanned: 0, added: 0, noUrl: 0 }};
+// Leyendo SUS publicaciones: lo que llegue tarde del perfil anterior, fuera.
+// En las pestañas de republicados y favoritos los autores sí son otros.
+let soloSuyo = false;
 
 /** Saca la primera URL utilizable de un campo que puede venir en varias formas:
- *  string suelto, {{url_list:[…]}}, {{urlList:[…]}} o un array de strings. */
+ *  string suelto, {{url_list:[…]}}, {{urlList:[…]}}, {{UrlList:[…]}} o un array de strings. */
 function firstUrl(x) {{
     if (!x) return '';
     if (typeof x === 'string') return x.startsWith('http') ? x : '';
     if (Array.isArray(x)) return firstUrl(x[0]);
-    return firstUrl(x.url_list || x.urlList || x.url || x.playAddr || '');
+    return firstUrl(x.url_list || x.urlList || x.UrlList || x.url || x.playAddr || '');
 }}
 
 function add(it) {{
     diag.scanned++;
-    if (!it || !it.id || items.has(it.id)) return;
+    if (!it || !it.id || (items.has(it.id) && !items.get(it.id).pag)) return;
     const v = it.video || {{}};
     const author = (it.author && (it.author.uniqueId || it.author.unique_id))
                 || (location.pathname.match(/@([^/]+)/) || [])[1] || '';
+    if (soloSuyo && author.toLowerCase() !== perfil()) return;
 
     // Máxima calidad: mayor bitrate de bitrateInfo; si no, playAddr/downloadAddr
     const q = (v.bitrateInfo || v.bitrate_info || [])
@@ -315,7 +341,8 @@ function add(it) {{
             if (!iu) return;
             const key = it.id + '_' + n;
             if (items.has(key)) return;
-            items.set(key, {{ id: key, author, title: it.desc || '', url: iu, thumb: iu,
+            items.delete(it.id);
+            items.set(key, {{ id: key, en: perfil(), author, title: it.desc || '', url: iu, thumb: iu,
                 pageUrl: `https://www.tiktok.com/@${{author}}/photo/${{it.id}}` }});
             diag.added++;
         }});
@@ -325,7 +352,7 @@ function add(it) {{
     if (!url) {{ diag.noUrl++; return; }}
     if (url.startsWith('http://')) url = 'https://' + url.slice(7);
     const thumb = firstUrl(v.cover) || firstUrl(v.originCover) || firstUrl(v.origin_cover) || firstUrl(v.dynamicCover);
-    items.set(it.id, {{ id: it.id, author, title: it.desc || '', url, thumb,
+    items.set(it.id, {{ id: it.id, en: perfil(), video: true, author, title: it.desc || '', url, thumb,
         pageUrl: `https://www.tiktok.com/@${{author}}/video/${{it.id}}` }});
     diag.added++;
 }}
@@ -354,6 +381,31 @@ function ingest(d) {{
     else harvest(d, 0);   // formato desconocido: búsqueda por forma
 }}
 
+/** Las publicaciones que la página ya tiene pintadas. Las primeras se pidieron
+ *  antes de pegar esto y su respuesta no la hemos visto: se apunta su página,
+ *  que la resuelve la aplicación. */
+function pintadas() {{
+    const p = perfil();
+    if (!p) return;
+    for (const a of document.querySelectorAll('a[href*="/video/"], a[href*="/photo/"]')) {{
+        const m = a.href.match(/\/@([^/?#]+)\/(video|photo)\/(\d+)/);
+        if (!m || decodeURIComponent(m[1]).toLowerCase() !== decodeURIComponent(p)) continue;
+        if (items.has(m[3]) || items.has(m[3] + '_0')) continue;
+        const img = a.querySelector('img');
+        const pagina = `https://www.tiktok.com/@${{m[1]}}/${{m[2]}}/${{m[3]}}`;
+        items.set(m[3], {{ id: m[3], en: p, pag: true, author: decodeURIComponent(m[1]),
+            title: (img && img.alt) || '', url: pagina, pageUrl: pagina, thumb: (img && img.src) || '' }});
+    }}
+}}
+
+// El gancho se pone una vez por pestaña, pero llama a la función de la ÚLTIMA
+// ejecución: con la de la primera, pegar el script otra vez no capturaba nada.
+window.__td_ingest = (d, u) => {{
+    if (perfil() && AJENO.test(u)) return;
+    soloSuyo = !!perfil() && /\/post\/item_list/.test(u);
+    ingest(d);
+    soloSuyo = false;
+}};
 // Interceptar fetch y XHR
 if (!window.__td_hooked) {{
     window.__td_hooked = true;
@@ -362,7 +414,7 @@ if (!window.__td_hooked) {{
         const r = await of.apply(this, a);
         try {{
             const u = typeof a[0] === 'string' ? a[0] : (a[0] && a[0].url) || '';
-            if (API.test(u)) r.clone().json().then(ingest).catch(() => {{}});
+            if (API.test(u)) r.clone().json().then(d => window.__td_ingest(d, u)).catch(() => {{}});
         }} catch (e) {{}}
         return r;
     }};
@@ -371,7 +423,7 @@ if (!window.__td_hooked) {{
     const os = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.send = function (...a) {{
         this.addEventListener('load', () => {{
-            try {{ if (API.test(this.__u || '')) ingest(JSON.parse(this.responseText)); }} catch (e) {{}}
+            try {{ const u = String(this.__u || ''); if (API.test(u)) window.__td_ingest(JSON.parse(this.responseText), u); }} catch (e) {{}}
         }});
         return os.apply(this, a);
     }};
@@ -392,12 +444,18 @@ try {{
     const hud = tdHud();
     hud.sub(T.desplazando);
     console.log('[TD]', T.iniciada);
-    let idle = 0, last = 0;
+    const aqui = perfil();
+    const mios = () => [...items.values()].filter(i => i.en === aqui);
+    pintadas();
+    let idle = 0, last = mios().length;
+    hud.n(last);
     window.__tdStop = false;
     while (!window.__tdStop && idle < 8) {{
         window.scrollTo(0, document.body.scrollHeight);
         await new Promise(r => setTimeout(r, 1400));
-        if (items.size === last) {{
+        pintadas();
+        const van = mios().length;
+        if (van === last) {{
             idle++;
             // Diagnóstico: distingue «no llegan respuestas» de «llegan pero no
             // se extrae nada». Sin esto era imposible saber qué falla.
@@ -406,12 +464,12 @@ try {{
                 : `API: ${{diag.hits}} · ${{T.analizados}}: ${{diag.scanned}} · ${{T.sinUrl}}: ${{diag.noUrl}} (${{idle}}/8)`);
         }} else {{
             idle = 0;
-            last = items.size;
-            hud.msg(`API: ${{diag.hits}} · ${{T.capturados}}: ${{diag.added}}`);
+            last = van;
+            hud.msg(`API: ${{diag.hits}} · ${{T.capturados}}: ${{van}}`);
         }}
-        hud.n(items.size);
+        hud.n(van);
     }}
-    const arr = [...items.values()];
+    const arr = mios();
     window.__tdItems = arr;   // lo usa el botón «💾 Guardar JSON»
     console.log('[TD]', T.diagnostico, diag);
     if (!arr.length) {{
@@ -440,7 +498,14 @@ pub fn douyin(port: u16) -> String {
    {donde} https://www.douyin.com/user/... (F12 → {consola}) */
 (() => {{
 {sender}
-const SEC = location.pathname.replace('/user/', '').split('?')[0];
+let SEC = location.pathname.replace('/user/', '').split('?')[0].replace(/\/+$/, '');
+// `/user/self` es el perfil propio: la API quiere su identificador de verdad.
+if (SEC === 'self') {{
+    try {{
+        const d = JSON.parse(decodeURIComponent(document.getElementById('RENDER_DATA').textContent));
+        SEC = d.app.user.info.secUid || '';
+    }} catch (e) {{ SEC = ''; }}
+}}
 const Q = 100;                 // calidad de imagen (q100 = máxima)
 const WANT_VIDEOS = true;
 const WANT_IMAGES = true;
@@ -463,12 +528,28 @@ async function api(cursor) {{
 // Cubre las tres variantes que usa su CDN: ":q75" en la ruta, "&quality=75"
 // y el parámetro suelto "?q=75" / "&q=75".
 // NO se tocan los parámetros de tamaño (w/h): poner 0 no devuelve el original,
-// hace que el CDN rechace la petición.
+// hace que el CDN rechace la petición. Y una URL FIRMADA no se toca: la firma
+// cubre la ruta, y la aplicación ya prueba las variantes sin procesar.
 function hq(url) {{
+    if (/[?&]x-signature=/.test(url)) return url;
     return url
         .replace(/:q\d+/g, ':q' + Q)
         .replace(/([?&])quality=\d+/g, '$1quality=' + Q)
         .replace(/([?&])q=\d+/g, '$1q=' + Q);
+}}
+
+/** El enlace de mayor calidad de un vídeo: `play_addr` se queda en 720p y los
+ *  demás tamaños están en `bit_rate`. Los que no son `mp4` van sin sonido. */
+function mejorVideo(v) {{
+    const lado = p => Math.max(p.width || 0, p.height || 0);
+    const q = (v.bit_rate || [])
+        .filter(b => b.play_addr && (b.play_addr.url_list || []).length && (!b.format || b.format === 'mp4'))
+        .sort((a, b) => lado(b.play_addr) - lado(a.play_addr) || (b.bit_rate || 0) - (a.bit_rate || 0));
+    const list = (q.length && q[0].play_addr.url_list)
+              || (v.play_addr && v.play_addr.url_list)
+              || (v.download_addr && v.download_addr.url_list) || [];
+    const u = list[list.length - 1] || '';
+    return u.startsWith('http://') ? 'https://' + u.slice(7) : u;
 }}
 
 function collect(aw) {{
@@ -481,32 +562,34 @@ function collect(aw) {{
     // Post de imágenes (carrusel: cada foto es un archivo aparte)
     if (WANT_IMAGES && Array.isArray(aw.images) && aw.images.length) {{
         aw.images.forEach((img, n) => {{
-            let u = (img.download_url_list && img.download_url_list[0])
-                 || (img.url_list && img.url_list[0]) || '';
+            // `url_list` primero: `download_url_list` es la copia CON marca de agua.
+            let u = (img.url_list && img.url_list[0])
+                 || (img.download_url_list && img.download_url_list[0]) || '';
             if (!u) return;
             u = hq(u);
             const key = id + '_' + n;
             if (seen.has(key)) return;
             seen.add(key);
-            // Miniatura: la última entrada de url_list suele ser la vista previa
-            // webp ligera (la original iría por download_url_list)
             const thumb = (img.url_list && img.url_list[img.url_list.length - 1]) || '';
             items.push({{ id: key, author, title, url: u, thumb, pageUrl: `https://www.douyin.com/note/${{id}}` }});
             imgs++;
+            // Una foto «viva» trae además su vídeo corto.
+            const vivo = img.video ? mejorVideo(img.video) : '';
+            if (vivo) {{
+                items.push({{ id: key + '_v', author, title, url: vivo, thumb, video: true, pageUrl: `https://www.douyin.com/note/${{id}}` }});
+                vids++;
+            }}
         }});
         return;
     }}
 
     // Vídeo
     if (WANT_VIDEOS && aw.video) {{
-        const list = (aw.video.play_addr && aw.video.play_addr.url_list)
-                  || (aw.video.download_addr && aw.video.download_addr.url_list) || [];
-        let u = list[list.length - 1] || '';
+        const u = mejorVideo(aw.video);
         if (!u || seen.has(id)) return;
         seen.add(id);
-        if (u.startsWith('http://')) u = 'https://' + u.slice(7);
         const thumb = (aw.video.cover && aw.video.cover.url_list && aw.video.cover.url_list[0]) || '';
-        items.push({{ id, author, title, url: u, thumb, pageUrl: `https://www.douyin.com/video/${{id}}` }});
+        items.push({{ id, author, title, url: u, thumb, video: true, pageUrl: `https://www.douyin.com/video/${{id}}` }});
         vids++;
     }}
 }}
@@ -520,7 +603,7 @@ function collect(aw) {{
     hud.sub(T.leyendo);
     console.log('[TD]', T.iniciada);
 
-    let cursor = 0, more = true, fails = 0, pages = 0;
+    let cursor = 0, more = true, fails = 0, vacias = 0;
     window.__tdStop = false;
     while (more && !window.__tdStop && fails < 5) {{
         try {{
@@ -532,9 +615,11 @@ function collect(aw) {{
                 continue;
             }}
             fails = 0;
-            pages++;
             d.aweme_list.forEach(collect);
-            more = d.has_more === 1;
+            // Hay perfiles que dicen «hay más» para siempre: si no se mueve, o
+            // llegan varias páginas vacías seguidas, se ha acabado.
+            vacias = d.aweme_list.length ? 0 : vacias + 1;
+            more = !!d.has_more && d.max_cursor !== cursor && vacias < 5;
             cursor = d.max_cursor;
             hud.n(items.length);
             hud.lbl(T.archivos);
@@ -546,8 +631,12 @@ function collect(aw) {{
             await new Promise(r => setTimeout(r, 3000));
         }}
     }}
-    hud.sub(T.enviando);
     window.__tdItems = items;   // lo usa el botón «💾 Guardar JSON»
+    if (!items.length) {{
+        hud.done(0, false, T.apiNoResp);
+        return;
+    }}
+    hud.sub(T.enviando);
     const resumen = `${{posts.size}} ${{T.publicaciones}} → ${{vids}} ${{T.videos}} + ${{imgs}} ${{T.imagenes}}`;
     if (await tdSend(items, hud)) {{
         hud.msg(resumen);
@@ -780,8 +869,9 @@ pub fn v2ph(port: u16) -> String {
 fn threads_core() -> &'static str {
     r#"
 // Estado global: el interceptor puede llevar puesto desde que cargó la página
-// y la captura empezar mucho después.
-const TD_TH = { items: new Map(), diag: { hits: 0, nodes: 0, sinUrl: 0 }, hooked: false };
+// y la captura empezar mucho después. En la ventana, para que pegar el script
+// otra vez siga con lo que ya se vio en vez de empezar de cero.
+const TD_TH = window.__td_th = window.__td_th || { items: new Map(), diag: { hits: 0, nodes: 0, sinUrl: 0 }, hooked: false };
 
 // Threads pagina contra /graphql/query con sesión y contra /api/graphql sin
 // ella (medido el 24/10/2026: un post abierto sin sesión pide sus medios por
@@ -882,6 +972,8 @@ function tdThAdd(n, code, autor, texto, idx, total) {
         video: !!vid,
         // La pista de audio aparte del DASH; vacía con el MP4 progresivo.
         audio: usarDash ? dash.audio : '',
+        // El mismo vídeo con sonido en un solo archivo, para el portapapeles.
+        alt: usarDash && dash.audio ? mejor.url : '',
         // Posición dentro del carrusel (1-based) y total: la rejilla lo pinta
         // como «2/5». En una publicación de un solo archivo, cero.
         num: total > 1 ? idx + 1 : 0,
@@ -994,8 +1086,11 @@ async function tdCapturarThreads() {
     // con cuatro publicaciones llegaron OCHENTA Y UN bloques de medios, porque
     // Threads mezcla recomendaciones de otras cuentas. Sin esto la rejilla se
     // llenaba de archivos que nadie había pedido.
+    // Y en la página de UN post, solo ese.
+    const uno = (location.pathname.match(/\/post\/([^/?#]+)/) || [])[1];
     const mios = () => [...TD_TH.items.values()].filter(
-        i => !handle || String(i.author).toLowerCase() === handle);
+        i => (!handle || String(i.author).toLowerCase() === handle)
+            && (!uno || i.pageUrl.split('/post/')[1] === uno));
 
     const hud = tdHud();
     hud.sub(T.thLeyendo);
@@ -1060,7 +1155,7 @@ tdCapturarThreads();
 
 fn post_core() -> &'static str {
     r#"
-const TD_IMG = /(douyinpic|byteimg|ibyteimg|tiktokcdn|bytecdn)\.com\//i;
+const TD_IMG = /(douyinpic|byteimg|ibyteimg|tiktokcdn[\w-]*|bytecdn)\.com\//i;
 
 // Post id, from the URL.
 function tdPostId() {
@@ -1082,13 +1177,19 @@ function tdBase(u) {
 // one you see) and full width behind it, blurred. Slides of one post share
 // `top` and differ in `left`; different posts differ in `top`. `~noop` is the
 // unprocessed original and is preferred when present.
+// Where nothing is that wide (TikTok), a good part of the window is enough.
 function tdSlides() {
+    const r = tdSlidesDe(0.85);
+    return r.urls.length ? r : tdSlidesDe(0.4);
+}
+
+function tdSlidesDe(parte) {
     const anchos = [];
     for (const img of document.querySelectorAll('img')) {
         const u = img.currentSrc || img.src || '';
         if (!u || !TD_IMG.test(u)) continue;
         const r = img.getBoundingClientRect();
-        if (r.width < innerWidth * 0.85) continue;
+        if (r.width < innerWidth * parte) continue;
         anchos.push({ u, top: r.top, alto: r.height });
     }
     if (!anchos.length) return { urls: [] };
@@ -1113,6 +1214,16 @@ function tdSlides() {
     return { urls: [...porFoto.values()] };
 }
 
+// TikTok puts the whole photo post in the page data: every photo, in order.
+function tdFotosTikTok(id) {
+    try {
+        const t = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__').textContent;
+        const it = JSON.parse(t).__DEFAULT_SCOPE__['webapp.video-detail'].itemInfo.itemStruct;
+        if (String(it.id) !== id || !it.imagePost) return [];
+        return it.imagePost.images.map(im => im.imageURL.urlList[0]).filter(u => /^https?:/.test(u));
+    } catch (e) { return []; }
+}
+
 // Is the centre of the window a video player?
 function tdEsVideo() {
     const el = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
@@ -1129,7 +1240,9 @@ function tdEsVideo() {
 function tdMeta() {
     const t = (document.title || '').replace(/\s*[-|]\s*(抖音|TikTok).*$/, '').trim();
     const a = document.querySelector('[class*="account-name"],[data-e2e="user-title"],h1');
-    return { autor: (a && a.textContent.trim()) || location.hostname.replace(/^www\./, ''),
+    // On TikTok the address says who it is; its <h1> is the description.
+    const u = location.pathname.match(/\/@([^/]+)/);
+    return { autor: (u && decodeURIComponent(u[1])) || (a && a.textContent.trim()) || location.hostname.replace(/^www\./, ''),
              titulo: t.slice(0, 80) };
 }
 
@@ -1149,7 +1262,8 @@ async function tdCapturarPost(modo) {
     // Video post: the player exposes only a `blob:`, unusable outside this tab.
     // The post URL goes to the application and yt-dlp resolves it. The blurred
     // backdrop is the poster and serves as the thumbnail.
-    if (tdEsVideo()) {
+    const suyas = tdFotosTikTok(id);
+    if (!suyas.length && !/\/photo\//.test(location.pathname) && tdEsVideo()) {
         const portadas = tdSlides().urls || [];
         const item = [{ id: id, author: meta.autor, title: meta.titulo,
                         url: canon('video'), pageUrl: canon('video'), thumb: portadas[0] || '' }];
@@ -1167,10 +1281,10 @@ async function tdCapturarPost(modo) {
         return;
     }
 
-    const r = tdSlides();
+    const r = suyas.length ? { urls: suyas } : tdSlides();
     if (!r.urls.length) { hud.done(0, false, T.postNada); return; }
 
-    const pagina = canon('note');
+    const pagina = canon(location.hostname.indexOf('tiktok') >= 0 ? 'photo' : 'note');
     const items = r.urls.map((u, i) => ({
         id: id + '_' + String(i + 1).padStart(2, '0'),
         author: meta.autor,
@@ -1210,7 +1324,7 @@ pub fn userscript(port: u16) -> String {
         r#"// ==UserScript==
 // @name         Todo Downloader — {rotulo}
 // @namespace    https://github.com/AcidClawX41/todo-downloader
-// @version      1.2
+// @version      1.3
 // @description  {descripcion}
 // @match        https://www.douyin.com/*
 // @match        https://www.tiktok.com/*

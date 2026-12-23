@@ -607,8 +607,8 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
             "USERSCRIPT — necesita Tampermonkey o Violentmonkey. Es la opción recomendada en Chrome y Vivaldi: usa GM_xmlhttpRequest, que llega a la aplicación sin tropezar con el bloqueo de red privada del navegador.",
             "USERSCRIPT — needs Tampermonkey or Violentmonkey. This is the recommended option on Chrome and Vivaldi: it uses GM_xmlhttpRequest, which reaches the application without hitting the browser's private-network block."),
         "cap.post_bm_note" => entry!(
-            "BOOKMARKLET — sin instalar nada: pega el texto copiado como DIRECCIÓN de un marcador nuevo y arrástralo a la barra. Ojo: al correr dentro de la página, en Chrome y Vivaldi no puede hablar con la aplicación y cae al respaldo de guardar JSON. En Firefox llega directo.",
-            "BOOKMARKLET — nothing to install: paste the copied text as the ADDRESS of a new bookmark and drag it to the bar. Careful: running inside the page, on Chrome and Vivaldi it cannot reach the application and falls back to saving a JSON. On Firefox it arrives directly."),
+            "BOOKMARKLET — sin instalar nada: pega el texto copiado como DIRECCIÓN de un marcador nuevo y arrástralo a la barra. Ojo: corre dentro de la página, y hay sitios (Threads) y navegadores que no la dejan hablar con la aplicación. Entonces cae al respaldo de guardar JSON.",
+            "BOOKMARKLET — nothing to install: paste the copied text as the ADDRESS of a new bookmark and drag it to the bar. Careful: it runs inside the page, and some sites (Threads) and browsers will not let it reach the application. It then falls back to saving a JSON."),
         "cap.post_copied" => entry!("Copiado. Ahora pégalo donde toque.", "Copied. Now paste it where it belongs."),
         "set.post_grid" => entry!(
             "Los posts sueltos van a la rejilla de selección",

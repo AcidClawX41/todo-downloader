@@ -121,9 +121,21 @@ pub fn una_conexion(url: &str) -> bool {
 }
 
 /// 1fichier, además, solo un archivo a la vez: el segundo lo rechaza.
-pub async fn turno(url: &str) -> Option<tokio::sync::SemaphorePermit<'static>> {
-    static UNO: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-    if sitio(url) == Some(Sitio::UnFichier) { UNO.acquire().await.ok() } else { None }
+pub fn de_uno_en_uno(url: &str) -> bool {
+    sitio(url) == Some(Sitio::UnFichier)
+}
+
+type Turno = Option<tokio::sync::SemaphorePermit<'static>>;
+static UNO: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// El turno de uno de esos, si no hay otro bajando.
+pub fn turno_libre() -> Turno {
+    UNO.try_acquire().ok()
+}
+
+/// El mismo, esperando.
+pub async fn turno() -> Turno {
+    UNO.acquire().await.ok()
 }
 
 /// Qué hay detrás de una página.

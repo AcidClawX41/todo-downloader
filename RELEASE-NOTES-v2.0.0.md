@@ -230,3 +230,33 @@ size. Tick the photos you want and queue them. No torrent involved.
   downloaded.
 
 ExHentai is not covered.
+
+## Corrections to v2.0.0
+
+Same version, files replaced. If you downloaded v2.0.0 before this section was
+here, download it again: the app will not tell you, because the number is the same.
+
+- **Torrents no longer get stuck at 99 %.** Pausing while a piece was being checked
+  could lose it for good. Speed shows from the start, the percentage has a decimal
+  and countries are no longer cut in half.
+- **A download that keeps advancing is not given up.** Three cuts of the line ended
+  it in error, even with hundreds of megabytes gained each time. Now only attempts
+  that gain nothing count (direct links, MEGA, file hosts, Kemono).
+- **Pause answers at once**, also when the server goes silent, between retries and
+  while a MEGA folder is being listed.
+- **Minimised, the app keeps working**: it saves the queue, follows the schedule and
+  tells you when it has finished. On Windows it can also be closed from the taskbar
+  while minimised.
+- **Long sessions**: eMule no longer remembers old connections for ever, and
+  thumbnails keep appearing after the first 512 rows of the queue.
+- **Boorus**: the grid and its button stay in place while things download, a new
+  search starts at page 1, and an empty page lets you go back.
+- **MEGA**: two links to files with the same name no longer overwrite each other,
+  and a finished ZIP is extracted once. A 1fichier waiting its turn no longer holds
+  up the rest of the queue.
+- **Capture scripts** (copy them again from *Capture*): large profiles are sent in
+  parts instead of being lost in silence. TikTok brings the first page, 1080p and
+  photo posts. Douyin brings the best quality, live photos and no longer runs for
+  ever. A saved Threads JSON keeps the sound of its videos.
+- **BiliBili** photo posts and articles, Douyin links with `modal_id` and the short
+  share links of Douyin and TikTok go to the engine that understands them.
