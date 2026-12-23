@@ -9374,6 +9374,18 @@ fn ua_cdn_booru(url: &str) -> Option<String> {
         .map(|_| ua_identificado(""))
 }
 
+/// Pone nuestro nombre en la petición si el sitio del archivo lo pide.
+///
+/// Va en TODO lo que se le pide a ese CDN, no solo en las miniaturas: con el
+/// User-Agent de navegador, Danbooru enseñaba la rejilla y contestaba 403 a
+/// cada original.
+fn identificarse(req: reqwest::RequestBuilder, url: &str) -> reqwest::RequestBuilder {
+    match ua_cdn_booru(url) {
+        Some(ua) => req.header(reqwest::header::USER_AGENT, ua),
+        None => req,
+    }
+}
+
 /// Los dos últimos trozos de un dominio: `cdn.donmai.us` → `donmai.us`.
 fn raiz(host: &str) -> String {
     let p: Vec<&str> = host.rsplitn(3, '.').collect();
@@ -9414,10 +9426,7 @@ async fn fetch_booru_thumb(
         if !referer.is_empty() {
             req = req.header(reqwest::header::REFERER, referer);
         }
-        // Sustituye al del cliente, que imita a un navegador.
-        if let Some(ua) = ua_cdn_booru(&url) {
-            req = req.header(reqwest::header::USER_AGENT, ua);
-        }
+        req = identificarse(req, &url);
         // Plazo propio y corto. Sin él, un destino que no contesta se lleva
         // los quince segundos del cliente por intento, y con la cola de
         // miniaturas en serie eso deja la rejilla entera en blanco.
@@ -9489,7 +9498,7 @@ async fn fetch_thumb(client: reqwest::Client, url: String) -> Option<egui::Color
     // no debe lanzar 300 peticiones simultáneas al CDN.
     let _permit = thumb_gate().acquire().await.ok();
 
-    let mut req = client.get(&url);
+    let mut req = identificarse(client.get(&url), &url);
     // Referer del sitio de origen; si no es un dominio conocido, se prueba
     // con el del booru correspondiente.
     let referer = {
@@ -9589,6 +9598,8 @@ struct Cabeceras {
     referer: &'static str,
     auth: String,
     cookie: String,
+    /// Nuestro nombre, donde el sitio lo pide: ver `identificarse`.
+    ua: Option<String>,
 }
 
 impl Cabeceras {
@@ -9599,6 +9610,7 @@ impl Cabeceras {
             referer: referer_for(&spec.url),
             auth: spec.auth.clone(),
             cookie: spec.cookie.clone(),
+            ua: ua_cdn_booru(&spec.url),
         }
     }
 
@@ -9611,6 +9623,9 @@ impl Cabeceras {
         req = req.header(reqwest::header::ACCEPT_ENCODING, "identity");
         if !self.referer.is_empty() {
             req = req.header(reqwest::header::REFERER, self.referer);
+        }
+        if let Some(ua) = &self.ua {
+            req = req.header(reqwest::header::USER_AGENT, ua);
         }
         if !self.auth.is_empty() {
             req = req.header(reqwest::header::AUTHORIZATION, &self.auth);
@@ -10233,7 +10248,7 @@ async fn try_http(
     // Dos vueltas como mucho: si lo que hay a medias resulta ser de otro
     // archivo, se pide entero desde el principio.
     let mut resp = loop {
-        let mut req = client.get(&spec.url);
+        let mut req = identificarse(client.get(&spec.url), &spec.url);
         // Referer correspondiente al CDN de destino (anti-hotlink)
         let referer = referer_for(&spec.url);
         if !referer.is_empty() {
@@ -19231,6 +19246,67 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         rt.block_on(download_task(reqwest::Client::builder().no_proxy().build().unwrap(), spec, None, tx, None, None, None));
         std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|e| if let Ev::Status(_, s) = e { Some(s) } else { None }).collect()
+    }
+
+    /// Danbooru enseñaba la rejilla y contestaba 403 a cada original: solo las
+    /// miniaturas decían nuestro nombre. Con foto (una conexión) y con vídeo
+    /// (sondeo y trozos), que van por caminos distintos.
+    #[test]
+    fn a_danbooru_se_le_dice_quienes_somos_tambien_al_descargar() {
+        use std::io::{BufRead, Write};
+        let dir = tempfile_dir("danbooru");
+        let oyente = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir_srv = oyente.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for c in oyente.incoming() {
+                let mut c = c.unwrap();
+                let (mut ua, mut linea) = (String::new(), String::new());
+                let mut l = std::io::BufReader::new(c.try_clone().unwrap());
+                while l.read_line(&mut linea).unwrap_or(0) > 2 {
+                    if linea.to_lowercase().starts_with("user-agent:") {
+                        ua.push_str(linea.trim());
+                    }
+                    linea.clear();
+                }
+                let r = if ua.contains("TodoDownloader/") && !ua.contains("Mozilla") { "200 OK" } else { "403 Forbidden" };
+                let _ = write!(c, "HTTP/1.1 {r}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfoto");
+            }
+        });
+        let baja = |host: &str, nombre: &str, conexiones| {
+            let cliente = reqwest::Client::builder().no_proxy().user_agent(UA).resolve(host, dir_srv).build().unwrap();
+            let mut spec = spec_http(1, format!("http://{host}:{}/original/{nombre}", dir_srv.port()), dir.join(nombre));
+            spec.conexiones = conexiones;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            tokio::runtime::Runtime::new().unwrap().block_on(download_task(cliente, spec, None, tx, None, None, None));
+            std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|e| if let Ev::Status(_, s) = e { Some(s) } else { None }).last()
+        };
+        assert!(baja("cdn.donmai.us", "a.jpg", 1) == Some(Status::Done));
+        assert!(baja("cdn.donmai.us", "b.mp4", 4) == Some(Status::Done));
+        assert!(baja("static1.e621.net", "c.jpg", 1) == Some(Status::Done));
+        // A los demás se les sigue hablando como siempre.
+        assert!(matches!(baja("files.yande.re", "d.jpg", 1), Some(Status::Error(_))));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Un original de verdad: `cargo test danbooru_en_vivo -- --ignored`.
+    #[test]
+    #[ignore = "usa la red"]
+    fn danbooru_en_vivo() {
+        let dir = tempfile_dir("danbooru-vivo");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let c = reqwest::Client::builder().user_agent(UA).build().unwrap();
+            let api = "https://danbooru.donmai.us/posts.json?limit=10&tags=rating:general";
+            let v: serde_json::Value = identificarse(c.get(api), api).send().await.unwrap().json().await.unwrap();
+            let url = v.as_array().unwrap().iter().find_map(|p| p["file_url"].as_str()).unwrap().to_string();
+            println!("{url}");
+            download_task(c, spec_http(1, url, dir.join("foto")), None, tx, None, None, None).await;
+        });
+        let fin = std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|e| if let Ev::Status(_, s) = e { Some(s) } else { None }).last();
+        assert!(fin == Some(Status::Done));
+        println!("{} bytes", std::fs::metadata(dir.join("foto")).unwrap().len());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Con una línea que se corta, a la tercera vez acababa en error aunque
