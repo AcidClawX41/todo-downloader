@@ -1,97 +1,40 @@
 name: macOS Apple Silicon (trial)
 
-# Apart from build.yml on purpose: when GitHub has no free arm64 Mac it cancels
-# the job after 15 minutes, and there that left the release without any binary.
-# Here it can fail without holding anything up. It publishes nothing: the binary
-# stays as an artifact of the run.
+# Opens on a real Apple Silicon Mac the binary built on an Intel one.
 on:
-  workflow_dispatch:
   push:
     paths: [".github/workflows/macos-silicon.yml"]
 
 permissions:
   contents: read
-
-env:
-  CARGO_TERM_COLOR: always
-  TARGET: aarch64-apple-darwin
+  actions: read
 
 jobs:
-  build:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: On an Apple Silicon Mac
-            os: macos-15
-            id: native
-          # The same compiler and SDK, producing arm64 code. It cannot run it.
-          - name: Cross-built on an Intel Mac
-            os: macos-15-intel
-            id: cross
-
+  open:
+    name: Open it on an Apple Silicon Mac
+    runs-on: macos-15
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
         with:
-          targets: aarch64-apple-darwin
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: silicon-${{ matrix.id }}
-
-      - name: Build in release mode
-        run: cargo build --release --locked --target "$TARGET"
-
-      - name: Prepare and check the binary
-        run: |
-          mkdir -p dist
-          BIN=dist/todo-downloader-macos-aarch64
-          cp "target/$TARGET/release/todo-downloader" "$BIN"
-          [ "$(lipo -archs "$BIN")" = arm64 ] || { echo "::error::not an arm64 binary"; exit 1; }
-          # An arm64 Mac refuses to start a program with no signature at all;
-          # the linker leaves an ad-hoc one.
-          codesign --verify --verbose "$BIN"
-          # Only libraries that every Mac has.
-          otool -L "$BIN"
-          if otool -L "$BIN" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
-            echo "::error::it needs a library that is not part of macOS"; exit 1
-          fi
-          (cd dist && shasum -a 256 todo-downloader-macos-aarch64 > todo-downloader-macos-aarch64.sha256)
-          ls -lh dist
-
-      - name: Unit tests
-        if: matrix.id == 'native'
-        run: cargo test --locked
-
+          name: todo-downloader-macos-aarch64-cross
+          run-id: 51403337104
+          github-token: ${{ github.token }}
       - name: Open it and see that it stays open
-        if: matrix.id == 'native'
         run: |
-          ./dist/todo-downloader-macos-aarch64 > open.log 2>&1 &
+          uname -m
+          shasum -a 256 -c todo-downloader-macos-aarch64.sha256
+          chmod +x todo-downloader-macos-aarch64
+          ./todo-downloader-macos-aarch64 > open.log 2>&1 &
           P=$!
-          sleep 15
+          sleep 20
           screencapture -x screen.png || true
-          if ! kill -0 "$P" 2>/dev/null; then
-            cat open.log; echo "::error::it closed by itself"; exit 1
-          fi
-          echo "still open after 15 s"
+          cat open.log
+          kill -0 "$P" || { echo "::error::it closed by itself"; exit 1; }
+          echo "still open after 20 s"
           kill "$P"
-
-      - name: Upload the binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: todo-downloader-macos-aarch64-${{ matrix.id }}
-          path: dist/*
-          if-no-files-found: error
-
-      - name: Upload the screenshot
-        if: always() && matrix.id == 'native'
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: screenshot
           path: screen.png
