@@ -1941,7 +1941,14 @@ impl PeerHandler {
             match state
                 .file_ops()
                 .check_piece(chunk_info.piece_index)
-                .with_context(|| format!("error checking piece={index}"))?
+                .with_context(|| format!("error checking piece={index}"))
+                // Todo Downloader: si no se ha podido leer, se vuelve a pedir.
+                .inspect_err(|_| {
+                    if let Ok(p) = state.lock_write("mark_piece_unchecked").get_pieces_mut() {
+                        p.mark_piece_hash_failed(chunk_info.piece_index);
+                    }
+                    state.new_pieces_notify.notify_waiters();
+                })?
             {
                 true => {
                     {

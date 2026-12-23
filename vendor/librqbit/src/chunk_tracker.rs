@@ -269,6 +269,27 @@ impl ChunkTracker {
         }
     }
 
+    /// Todo Downloader: vuelve a pedir lo elegido que ni se tiene ni está pedido.
+    /// Una pieza recién bajada está así mientras se comprueba, y si se pausaba
+    /// en ese momento no la pedía nadie más: el torrent se quedaba al 99 %.
+    /// Solo vale cuando ya no hay nada en camino.
+    pub fn requeue_forgotten(&mut self) {
+        let forgotten: Vec<_> = self
+            .selected
+            .iter_ones()
+            .filter(|i| !self.have.as_slice()[*i] && !self.queue_pieces[*i])
+            .filter_map(|i| self.lengths.validate_piece_index(u32::try_from(i).ok()?))
+            .collect();
+        for piece in forgotten {
+            self.mark_piece_broken_if_not_have(piece);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_queued(&self, idx: ValidPieceIndex) -> bool {
+        self.queue_pieces[idx.get() as usize]
+    }
+
     pub fn mark_piece_downloaded(&mut self, idx: ValidPieceIndex) {
         let id = idx.get() as usize;
         // While its hash was being checked the piece was neither in-flight nor have, and

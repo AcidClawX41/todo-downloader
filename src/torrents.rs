@@ -103,7 +103,9 @@ pub struct Snapshot {
     /// Conectados ahora: los que lo tienen entero y los que no.
     pub semillas: usize,
     pub clientes: usize,
-    /// Bytes por segundo.
+    /// Bytes por segundo, contando lo que llega y no los trozos ya comprobados:
+    /// en un torrent grande pasan muchos segundos entre uno y otro.
+    pub baja: f64,
     pub sube: f64,
 }
 
@@ -159,6 +161,7 @@ impl Handle {
             finished: s.finished,
             semillas,
             clientes: pares.len() - semillas,
+            baja: s.live.as_ref().map_or(0.0, |l| l.download_speed.mbps * 1024.0 * 1024.0),
             sube: s.live.as_ref().map_or(0.0, |l| l.upload_speed.mbps * 1024.0 * 1024.0),
         }
     }
@@ -556,6 +559,15 @@ pub fn preparar_memoria(carpeta: &Path, en_pausa: bool) -> usize {
     n
 }
 
+/// Memoria, hilos y archivos abiertos de este programa, para las de aguante.
+#[cfg(all(test, target_os = "linux"))]
+pub fn gasto() -> String {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let n = |k: &str| s.lines().find_map(|l| l.strip_prefix(k)?.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0);
+    let abiertos = std::fs::read_dir("/proc/self/fd").map_or(0, Iterator::count);
+    format!("{:.1} MB · {} hilos · {abiertos} abiertos", n("VmRSS:") as f64 / 1024.0, n("Threads:"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,6 +652,95 @@ mod tests {
         std::fs::write(memoria.join("session.json"), "{\"torr").unwrap();
         assert_eq!(preparar_memoria(&memoria, true), 0);
         assert!(!memoria.join("session.json").exists() && memoria.join("session.json.danada").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pausar y reanudar mientras se comprueba lo que ya hay en el disco, en
+    /// cualquier momento: se queda como se ha pedido lo último, y baja.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pausar_y_reanudar_durante_la_comprobacion() {
+        let dir = carpeta("comprobacion");
+        let origen = dir.join("o");
+        std::fs::create_dir_all(&origen).unwrap();
+        let v: Vec<u8> = (0..6_000_000u32).map(|n| (n.wrapping_mul(2654435761) >> 11) as u8).collect();
+        std::fs::write(origen.join("x.bin"), &v).unwrap();
+        let t = torrent_de(&origen, vec![]).await;
+        let a = cliente(&dir, Limits::default(), cerrado(), None).await;
+        let b = cliente(&dir, Limits::default(), cerrado(), None).await;
+        let ha = handle(a.add(a.mirar(&t).await.unwrap(), texto(&origen)).await.unwrap());
+        hasta("la semilla", || ha.snapshot().finished).await;
+        for i in 0..40u64 {
+            // La mitad ya está: así la comprobación dura algo.
+            let d = dir.join("b");
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("x.bin"), &v[..3_000_000]).unwrap();
+            let mut c = b.mirar(&t).await.unwrap();
+            c.vistos = vec![local(&a)];
+            let h = handle(b.add(c, texto(&d)).await.unwrap());
+            let rato = || tokio::time::sleep(Duration::from_micros(i * 700));
+            rato().await;
+            b.pause(&h.inner).await;
+            if i % 2 == 0 {
+                rato().await;
+            }
+            if i % 4 == 3 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let s = h.inner.stats();
+                assert!(h.inner.is_paused() && s.live.is_none() && s.error.is_none(), "{i}: {:?}", s.error);
+            }
+            b.resume(&h.inner).await;
+            // Si se corta la conexión, el motor tarda hasta 20 s en repetir.
+            for _ in 0..600 {
+                if h.snapshot().finished || h.inner.stats().error.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let s = h.inner.stats();
+            assert!(s.finished, "{i}: en pausa {}, {s:?}", h.inner.is_paused());
+            b.remove(&h.inner, true).await;
+        }
+        a.parar().await;
+        b.parar().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Una sesión larga en poco rato: la misma sesión baja, comprueba y quita
+    /// un torrent detrás de otro, con pausas por medio. Se mira a mano:
+    /// `cargo test --release aguante_torrent -- --ignored --nocapture`
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "de aguante"]
+    async fn aguante_torrent() {
+        let dir = carpeta("aguante");
+        let a = cliente(&dir, Limits::default(), cerrado(), None).await;
+        let b = cliente(&dir, Limits::default(), cerrado(), None).await;
+        let vueltas = std::env::var("TD_VUELTAS").ok().and_then(|v| v.parse().ok()).unwrap_or(120u32);
+        for i in 0..vueltas {
+            let origen = dir.join("o");
+            std::fs::create_dir_all(&origen).unwrap();
+            let v: Vec<u8> = (0..4_000_000u32).map(|n| ((n ^ i).wrapping_mul(2654435761) >> 11) as u8).collect();
+            std::fs::write(origen.join("x.bin"), &v).unwrap();
+            let t = torrent_de(&origen, vec![]).await;
+            let ha = handle(a.add(a.mirar(&t).await.unwrap(), texto(&origen)).await.unwrap());
+            hasta("la semilla", || ha.snapshot().finished).await;
+            let mut c = b.mirar(&t).await.unwrap();
+            c.vistos = vec![local(&a)];
+            let hb = handle(b.add(c, texto(&dir.join("b"))).await.unwrap());
+            if i % 3 == 0 {
+                b.pause(&hb.inner).await;
+                b.resume(&hb.inner).await;
+            }
+            hasta("bajado", || hb.snapshot().finished).await;
+            assert!(std::fs::read(dir.join("b/x.bin")).unwrap() == v, "{i}");
+            b.remove(&hb.inner, true).await;
+            a.remove(&ha.inner, false).await;
+            if i % (vueltas / 12).max(1) == 0 || i + 1 == vueltas {
+                println!("vuelta {i}: {}", gasto());
+            }
+        }
+        a.parar().await;
+        b.parar().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

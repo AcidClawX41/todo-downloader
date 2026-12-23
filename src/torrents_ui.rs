@@ -18,7 +18,6 @@ pub struct Estado {
     banderas: paises::Banderas,
     /// Se ha pedido borrar también los archivos y falta confirmarlo.
     borrar: Option<u64>,
-    velocidad: std::collections::HashMap<u64, (u64, Instant, f64)>,
     pub compartido: torrents::Compartido,
     guardar_en: Option<Instant>,
     /// Los que ya se pararon por estar enteros: si el usuario los vuelve a
@@ -498,15 +497,6 @@ impl App {
         let lang = self.settings.lang;
         let snap = h.snapshot();
         let hash = h.hash();
-        let baja = {
-            let now = Instant::now();
-            let e = self.torrent_ui.velocidad.entry(h.id).or_insert((snap.downloaded, now, 0.0));
-            let dt = now.duration_since(e.1).as_secs_f64();
-            if dt >= 1.0 {
-                *e = (snap.downloaded, now, snap.downloaded.saturating_sub(e.0) as f64 / dt);
-            }
-            if snap.state == State::Live { e.2 } else { 0.0 }
-        };
         let compartido = self.torrent_ui.compartido.sumar(&hash, if snap.state == State::Live { snap.uploaded } else { 0 });
 
         self.cristal(ui, Margin::symmetric(16.0, 12.0), |app, ui| {
@@ -538,9 +528,9 @@ impl App {
                     chip(ui, i18n::semillas(snap.semillas), if snap.semillas > 0 { GREEN() } else { MUTED() });
                     chip(ui, i18n::clientes(snap.clientes), if snap.clientes > 0 { CYAN() } else { MUTED() });
                     if !snap.finished {
-                        chip(ui, format!("↓ {}/s", fmt_size(baja)), CYAN());
+                        chip(ui, format!("↓ {}/s", fmt_size(snap.baja)), CYAN());
                         let falta = snap.total.saturating_sub(snap.downloaded) as f64;
-                        chip(ui, format!("⏱ {}", if baja > 1.0 { fmt_eta(falta / baja) } else { "—".into() }), MUTED());
+                        chip(ui, format!("⏱ {}", if snap.baja > 1.0 { fmt_eta(falta / snap.baja) } else { "—".into() }), MUTED());
                     }
                     if snap.sube > 0.0 {
                         chip(ui, format!("↑ {}/s", fmt_size(snap.sube)), MUTED());
@@ -631,7 +621,7 @@ impl App {
             }
         }
         ui.label(
-            RichText::new(format!("{:.0}%", (snap.progress * 100.0).floor()))
+            RichText::new(porciento(snap.progress))
                 .size(13.0)
                 .strong()
                 .color(if snap.finished { GREEN() } else { CYAN() }),
@@ -643,7 +633,6 @@ impl App {
         let h = self.torrents.remove(i);
         self.torrent_ui.compartido.olvidar(&h.hash());
         self.torrent_ui.ya_parados.remove(&h.hash());
-        self.torrent_ui.velocidad.remove(&id);
         if let Some(c) = self.torrent_client.clone() {
             self.rt.spawn(async move { c.remove(&h.inner, borrar).await });
         }
@@ -734,6 +723,17 @@ pub fn chip(ui: &mut egui::Ui, text: String, color: Color32) {
         });
 }
 
+/// Al principio con un decimal: en 50 GB, el primer 1 % son 500 MB y parecería
+/// que no baja nada. Siempre hacia abajo, que un 100 % sea que está entero.
+fn porciento(p: f32) -> String {
+    let p = p * 100.0;
+    if p > 0.0 && p < 10.0 {
+        format!("{:.1}%", (p * 10.0).floor() / 10.0)
+    } else {
+        format!("{:.0}%", p.floor())
+    }
+}
+
 /// El país de cada conectado. `None` si es de la red de casa o no se sabe.
 fn pais_de(p: &Par) -> Option<paises::Pais> {
     let a: std::net::SocketAddr = p.direccion.parse().ok()?;
@@ -756,9 +756,8 @@ fn por_paises(ui: &mut egui::Ui, pares: &[(Par, f64, f64)], banderas: &mut paise
     }
     v.sort_by(|a, b| (b.2 + b.3).total_cmp(&(a.2 + a.3)).then(b.1.cmp(&a.1)).then(a.0.nombre().cmp(b.0.nombre())));
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.spacing_mut().item_spacing = egui::vec2(5.0, 6.0);
         for (pais, n, baja, sube) in v {
-            banderas.pintar(ui, pais);
             let mut t = format!("{} {n}", pais.nombre());
             if baja > 0.0 {
                 t += &format!("  ↓ {}/s", fmt_size(baja));
@@ -766,7 +765,14 @@ fn por_paises(ui: &mut egui::Ui, pares: &[(Par, f64, f64)], banderas: &mut paise
             if sube > 0.0 {
                 t += &format!("  ↑ {}/s", fmt_size(sube));
             }
-            ui.label(RichText::new(t).size(11.5).color(TEXT()));
+            // La bandera y su texto van juntos: partidos entre dos líneas no se
+            // sabía de quién era cada velocidad.
+            let ancho = ui.fonts(|f| f.layout_no_wrap(t.clone(), egui::FontId::proportional(11.5), TEXT()).size().x);
+            if ui.available_size_before_wrap().x < ancho + 25.0 {
+                ui.end_row();
+            }
+            banderas.pintar(ui, pais);
+            ui.add(egui::Label::new(RichText::new(t).size(11.5).color(TEXT())).extend());
             ui.add_space(10.0);
         }
     });
@@ -783,7 +789,8 @@ pub fn tabla_pares(ui: &mut egui::Ui, pares: &[(Par, f64, f64)], banderas: &mut 
     por_paises(ui, pares, banderas);
     let semillas: Vec<_> = pares.iter().filter(|(p, _, _)| p.tiene >= 1.0).collect();
     let clientes: Vec<_> = pares.iter().filter(|(p, _, _)| p.tiene < 1.0).collect();
-    egui::ScrollArea::vertical().id_source("pares").max_height(320.0).show(ui, |ui| {
+    // A lo ancho: encogida, la barra caía encima de la última columna.
+    egui::ScrollArea::vertical().id_source("pares").max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
         for (titulo, lista, color) in [
             (i18n::semillas_titulo(semillas.len()), semillas, GREEN()),
             (i18n::clientes_titulo(clientes.len()), clientes, CYAN()),
@@ -864,4 +871,60 @@ fn lista_archivos(ui: &mut egui::Ui, v: &mut [Archivo], con_progreso: bool) -> b
         }
     });
     cambiado
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Se pinta de verdad, a varios anchos, y se mira dónde ha caído cada cosa.
+    #[test]
+    fn cada_pais_va_en_su_linea_y_sin_pisar_a_otro() {
+        let par = |ip: &str| Par { direccion: format!("{ip}:1"), programa: String::new(), tiene: 1.0, bajado: 0, subido: 0, via: String::new() };
+        // Los de la captura que lo enseñó: Reino Unido, Sudáfrica, Alemania…
+        let ips = ["128.232.0.1", "137.158.0.1", "141.20.1.1", "143.248.0.1", "130.206.0.1", "130.89.0.1", "128.250.0.1", "166.111.0.1", "131.114.0.1"];
+        let pares: Vec<_> = ips.iter().map(|i| (par(i), 681.3 * 1024.0, 6.7 * 1024.0 * 1024.0)).collect();
+        for ancho in [320.0, 500.0, 640.0, 853.0, 1100.0] {
+            let ctx = egui::Context::default();
+            let mut banderas = paises::Banderas::default();
+            let mut sale = Vec::new();
+            for _ in 0..3 {
+                let entrada = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(ancho, 900.0))), ..Default::default() };
+                let o = ctx.run(entrada, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| por_paises(ui, &pares, &mut banderas));
+                });
+                sale = o.shapes;
+            }
+            let (mut textos, mut dibujos) = (Vec::new(), Vec::new());
+            for s in &sale {
+                match &s.shape {
+                    egui::Shape::Text(t) => {
+                        assert_eq!(t.galley.rows.len(), 1, "partido a {ancho}: {}", t.galley.text());
+                        textos.push(t.visual_bounding_rect());
+                    }
+                    egui::Shape::Rect(r) if r.fill_texture_id != egui::TextureId::default() => dibujos.push(r.rect),
+                    egui::Shape::Mesh(m) => dibujos.push(m.calc_bounds()),
+                    _ => {}
+                }
+            }
+            assert_eq!((textos.len(), dibujos.len()), (ips.len(), ips.len()), "a {ancho}");
+            for (t, b) in textos.iter().zip(&dibujos) {
+                assert!((t.center().y - b.center().y).abs() < 6.0 && b.right() <= t.left(), "a {ancho}: {b:?} {t:?}");
+                assert!(t.right() <= ancho, "se sale a {ancho}: {t:?}");
+            }
+            let todo: Vec<_> = textos.iter().chain(&dibujos).collect();
+            for (i, a) in todo.iter().enumerate() {
+                assert!(todo[i + 1..].iter().all(|b| !a.shrink(0.5).intersects(b.shrink(0.5))), "se pisan a {ancho}");
+            }
+        }
+    }
+
+    #[test]
+    fn el_porcentaje_no_dice_cero_si_algo_hay_ni_cien_si_algo_falta() {
+        let p = |b: f64, de: f64| porciento((b / de) as f32);
+        // 241 MB de 50,1 GB.
+        assert_eq!(p(241.4, 51302.0), "0.4%");
+        assert_eq!((p(0.0, 1.0), p(9.99, 100.0), p(10.0, 100.0)), ("0%".into(), "9.9%".into(), "10%".into()));
+        assert_eq!((p(99.99, 100.0), p(1.0, 1.0)), ("99%".into(), "100%".into()));
+    }
 }

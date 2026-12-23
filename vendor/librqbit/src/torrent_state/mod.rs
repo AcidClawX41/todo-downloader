@@ -40,6 +40,7 @@ use tracing::warn;
 use crate::Session;
 use crate::chunk_tracker::ChunkTracker;
 use crate::file_info::FileInfo;
+use crate::file_ops::CheckPaused;
 use crate::limits::LimitsConfig;
 use crate::session::TorrentId;
 use crate::spawn_utils::BlockingSpawner;
@@ -377,12 +378,24 @@ impl ManagedTorrent {
                                 .await
                                 .context("bug: concurrent init semaphore was closed")?;
 
-                            let check_result = init.check().await;
-                            init.finish_check();
+                            // Todo Downloader: qué hacer se decide con el candado que
+                            // también cogen `start` y `pause`. Sin él, reanudar mientras
+                            // la comprobación se estaba parando dejaba el torrent en
+                            // error, y pausar justo al acabar no hacía nada.
+                            let (check_result, mut g) = loop {
+                                init.checked_bytes.store(0, Ordering::Relaxed);
+                                let r = init.check().await;
+                                let g = t.locked.write();
+                                let stopped = r.as_ref().is_err_and(|e| e.is::<CheckPaused>());
+                                if stopped && !g.paused {
+                                    continue;
+                                }
+                                init.finish_check();
+                                break (r, g);
+                            };
 
                             match check_result {
                                 Ok(paused) => {
-                                    let mut g = t.locked.write();
                                     if let ManagedTorrentState::Initializing(_) = &g.state {
                                     } else {
                                         debug!(
@@ -391,19 +404,28 @@ impl ManagedTorrent {
                                         return Ok(());
                                     }
 
+                                    // Lo último que se haya pedido, no lo que se pidió al
+                                    // empezar. Y si se añadió en pausa y ya no lo está,
+                                    // todavía no hay de dónde sacar a los demás.
+                                    let start_paused = g.paused;
+                                    let peer_rx = if start_paused {
+                                        None
+                                    } else {
+                                        peer_rx.or_else(|| session.make_peer_rx_managed_torrent(&t, true))
+                                    };
                                     g.state = ManagedTorrentState::Paused(paused);
                                     t.state_change_notify.notify_waiters();
                                     _start(&t, peer_rx, start_paused, session, Some(g), token)
                                 }
                                 Err(err) => {
-                                    if init.is_pause_requested() {
+                                    if err.is::<CheckPaused>() {
                                         debug!("initial check paused");
                                         t.state_change_notify.notify_waiters();
                                         return Ok(());
                                     }
 
                                     let result = anyhow::anyhow!("{:?}", err);
-                                    t.locked.write().state = ManagedTorrentState::Error(err);
+                                    g.state = ManagedTorrentState::Error(err);
                                     t.state_change_notify.notify_waiters();
                                     Err(result)
                                 }

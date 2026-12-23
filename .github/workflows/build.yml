@@ -254,16 +254,20 @@ jobs:
           fetch-depth: 0
 
       # From the button there is no tag in the ref, so it comes from Cargo.toml.
-      # If that tag exists already, the program must be the same one: a release
-      # never gets binaries of different code from the one its tag shows.
+      # If that tag exists already and the program is not the same, this is a
+      # correction of that version: the tag moves to the new code, so a release
+      # never has binaries of different code from the one its tag shows. It goes
+      # before touching any file: if it fails, the release stays as it was.
       - name: Which release
         id: rel
         run: |
           TAG="v$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
           if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null &&
              ! git diff --quiet "refs/tags/$TAG" HEAD -- src vendor assets installer build.rs Cargo.toml Cargo.lock; then
-            echo "::error::The program changed since $TAG: raise the version in Cargo.toml"
-            exit 1
+            echo "::notice::$TAG was already published: correcting it with the current code"
+            echo "before=$(git rev-parse "refs/tags/$TAG^{commit}")" >> "$GITHUB_OUTPUT"
+            git tag -f "$TAG" HEAD
+            git push -f origin "refs/tags/$TAG"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
@@ -288,6 +292,20 @@ jobs:
           target_commitish: ${{ github.sha }}
           files: artifacts/*
           draft: false
+
+      # The files are not the ones of the first day, nor their checksums.
+      - name: Say that the version was corrected
+        if: steps.rel.outputs.before != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.rel.outputs.tag }}
+          BEFORE: ${{ steps.rel.outputs.before }}
+        run: |
+          gh release view "$TAG" --json body --jq .body > notes.md
+          printf '\n> **Corrected on %s.** Same version, new files and checksums: download it again to get the [fixes](%s/%s/compare/%s...%s).\n' \
+            "$(date -u +%F)" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$BEFORE" "$GITHUB_SHA" >> notes.md
+          gh release edit "$TAG" --notes-file notes.md
 
       # The notes must not offer a file that is not there.
       - name: Say that Apple Silicon is missing

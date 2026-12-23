@@ -442,8 +442,8 @@ mod tests {
         // aes = mitad1 XOR mitad2, iv = bytes 16..24, mac = bytes 24..32
         let raw: Vec<u8> = (0u8..32).collect();
         let k = FileKey::unpack(&raw).unwrap();
-        for i in 0..16 {
-            assert_eq!(k.aes_key[i], (i as u8) ^ (i as u8 + 16));
+        for (i, b) in (0u8..).zip(k.aes_key) {
+            assert_eq!(b, i ^ (i + 16));
         }
         assert_eq!(k.iv, [16, 17, 18, 19, 20, 21, 22, 23]);
         assert_eq!(k.mac, [24, 25, 26, 27, 28, 29, 30, 31]);

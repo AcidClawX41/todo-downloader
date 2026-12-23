@@ -53,6 +53,7 @@ mod threads;
 mod torrents;
 mod torrents_ui;
 mod v2ph;
+mod ventana;
 mod ytdlp_plugins;
 use calidad::Calidad;
 use i18n::{t, Lang};
@@ -288,7 +289,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         ID_AJUSTES,
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, cli_link)))),
+        Box::new(move |cc| Ok(Box::new(ventana::Ventana::nueva(App::new(cc, cli_link), &cc.egui_ctx)))),
     )
 }
 
@@ -5063,6 +5064,16 @@ impl App {
     }
 
     // -------------------- Eventos --------------------
+
+    /// Lo que hay que hacer se vea o no la ventana (ver `ventana`).
+    fn trabajar(&mut self, ctx: &egui::Context) {
+        self.drain_events(ctx);
+        self.guardar_cola();
+        self.seguir_cola();
+        self.atender_torrents();
+        self.atender_emule();
+        self.atender_control(ctx);
+    }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
         let mut clip_batch: Vec<String> = Vec::new();
@@ -14449,6 +14460,13 @@ fn rejilla_booru(ancho: f32) -> (usize, f32) {
     (cols, ((ancho + 10.0) / cols as f32 - APARTE).floor().max(60.0))
 }
 
+/// Alto de la rejilla para que ella y el botón de añadir quepan justos en la
+/// ventana. En una ventana baja manda el mínimo, y la página se desplaza.
+fn alto_rejilla_booru(ventana: f32, gastado: f32) -> f32 {
+    const BOTON: f32 = 56.0; // el botón, su separación y un respiro
+    (ventana - gastado - BOTON).max(340.0)
+}
+
 fn card_frame() -> egui::Frame {
     egui::Frame::none()
         .fill(CARD())
@@ -14581,12 +14599,7 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_events(ctx);
-        self.guardar_cola();
-        self.seguir_cola();
-        self.atender_torrents();
-        self.atender_emule();
-        self.atender_control(ctx);
+        self.trabajar(ctx);
         // Halos difuminados de fondo (solo en los temas que los usan)
         paint_bg_glow(ctx, self.settings.theme);
 
@@ -16953,6 +16966,8 @@ impl App {
 
     fn booru_ui(&mut self, ui: &mut egui::Ui) {
         let lang = self.settings.lang;
+        // El hueco que da la ventana, medido antes de pintar nada: ver `alto`.
+        let alto_ventana = ui.available_height();
         self.titulo(ui, t(lang, "booru.title"), RichText::new(t(lang, "booru.subtitle")));
         ui.add_space(14.0);
 
@@ -17339,6 +17354,10 @@ impl App {
         // Barra de acciones (aplicadas tras pintar, para no romper índices)
         let mut set_all: Option<bool> = None;
         let mut page_delta: i32 = 0;
+        // Al pasar de página se sigue viendo la de antes hasta que llega la
+        // nueva, y con la línea ocupada tarda. Lo que se marcara mientras se
+        // perdía: apagada, se ve que aún no es la que se ha pedido.
+        let cargando = self.booru_searching;
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -17369,12 +17388,14 @@ impl App {
                         page_delta = -1;
                     }
                     ui.add_space(10.0);
-                    if soft_button(ui, t(lang, "btn.none")).clicked() {
-                        set_all = Some(false);
-                    }
-                    if soft_button(ui, t(lang, "btn.all")).clicked() {
-                        set_all = Some(true);
-                    }
+                    ui.add_enabled_ui(!cargando, |ui| {
+                        if soft_button(ui, t(lang, "btn.none")).clicked() {
+                            set_all = Some(false);
+                        }
+                        if soft_button(ui, t(lang, "btn.all")).clicked() {
+                            set_all = Some(true);
+                        }
+                    });
                 });
             });
         });
@@ -17386,8 +17407,14 @@ impl App {
         // Lo que quede de ventana, menos el botón de abajo. Se mide desde el
         // principio de la página y no desde el cursor: al bajar la página, el
         // cursor sube, y la rejilla crecería sin fin.
+        //
+        // NO con `clip_rect()`: egui lo recorta solo cuando la página ya no
+        // cabe, así que la rejilla crecía, dejaba de caber, encogía y volvía a
+        // caber, un fotograma sí y otro no. Con descargas en marcha se repinta
+        // sin parar y el botón de añadir saltaba: el clic caía en la foto de
+        // debajo y la desmarcaba.
         let gastado = ui.cursor().top() - ui.min_rect().top();
-        let alto = (ui.clip_rect().height() - gastado - 82.0).max(340.0);
+        let alto = alto_rejilla_booru(alto_ventana, gastado);
         let client = self.client.clone();
         let tx = self.tx.clone();
         let rt = self.rt.handle().clone();
@@ -17399,6 +17426,9 @@ impl App {
             .max_height(alto)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if cargando {
+                    ui.disable();
+                }
                 egui::Grid::new("booru_grid").spacing([10.0, 10.0]).show(ui, |ui| {
                     for (n, &i) in visible.iter().enumerate() {
                         let p = &self.booru_posts[i];
@@ -17548,6 +17578,8 @@ impl App {
                 let author = if artist.is_empty() { site_name.clone() } else { artist };
                 self.add_url(&url, &author, "", "", &id, &thumb);
             }
+            // Ya están en la cola: al volver a por más, se empieza de cero.
+            self.booru_posts.iter_mut().for_each(|p| p.selected = false);
             self.toast(i18n::added_to_queue(lang, n));
             self.view = View::Downloads;
         }
@@ -18470,6 +18502,13 @@ mod tests {
     /// carruseles de la rejilla, 🧹 en dos botones y ✓ en siete textos. Lo
     /// chino y japonés queda fuera: para eso se carga una fuente CJK del
     /// sistema (`load_cjk_font`).
+    #[test]
+    fn la_rejilla_de_boorus_y_su_boton_caben_en_la_ventana() {
+        assert_eq!(alto_rejilla_booru(1200.0, 400.0), 744.0);
+        // En una ventana baja, un mínimo que se pueda usar.
+        assert_eq!(alto_rejilla_booru(500.0, 400.0), 340.0);
+    }
+
     #[test]
     fn la_rejilla_de_boorus_llena_el_ancho_sin_pasarse() {
         for ancho in [300.0f32, 700.0, 1030.0, 1750.0, 3400.0] {
