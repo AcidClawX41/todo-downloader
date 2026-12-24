@@ -1,6 +1,6 @@
 //! Un tope de velocidad, compartido por todo lo que pase por él.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -53,12 +53,42 @@ impl Limite {
         *h = Some(fin);
         fin
     }
+
+    /// Lo mismo, esperando. Con un tope bajo son muchos segundos, y entre medias
+    /// se puede pulsar Pausa o quitar el tope: entonces no se espera más.
+    pub async fn pasar(&self, n: usize, cancel: &AtomicBool) {
+        let fin = self.cobrar(n);
+        let tope = self.kbps.load(Ordering::Relaxed);
+        while Instant::now() < fin && !cancel.load(Ordering::Relaxed) && self.kbps.load(Ordering::Relaxed) == tope {
+            tokio::time::sleep_until(fin.min(Instant::now() + Duration::from_millis(150))).await;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// 64 KiB a 1 KiB/s es un minuto sin hacer caso.
+    #[tokio::test]
+    async fn la_pausa_y_el_cambio_de_tope_se_notan_enseguida() {
+        let (l, pausa) = (Arc::new(Limite::nuevo()), Arc::new(AtomicBool::new(false)));
+        for que in ["pausa", "sin tope"] {
+            pausa.store(false, Ordering::Relaxed);
+            l.poner(0);
+            l.poner(1);
+            let (l2, p2) = (l.clone(), pausa.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                if que == "pausa" { p2.store(true, Ordering::Relaxed) } else { l2.poner(0) }
+            });
+            let t = Instant::now();
+            l.pasar(64 << 10, &pausa).await;
+            let s = t.elapsed().as_secs_f64();
+            assert!((0.35..3.0).contains(&s), "{que}: {s}");
+        }
+    }
 
     #[tokio::test]
     async fn entre_todos_no_pasan_del_tope() {

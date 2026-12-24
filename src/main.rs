@@ -9953,7 +9953,7 @@ async fn bajar_tramo(
             }
         };
         buf.extend_from_slice(&trozo);
-        tokio::time::sleep_until(limite::COLA.cobrar(trozo.len())).await;
+        limite::COLA.pasar(trozo.len(), cancel).await;
         if buf.len() >= BUFER_ESCRITURA {
             volcar(arch, &mut pos, &mut buf, cursor, bajados).await?;
         }
@@ -10546,7 +10546,7 @@ async fn try_http(
         file.write_all(&chunk).await?;
         downloaded += chunk.len() as u64;
         session_bytes += chunk.len() as u64;
-        tokio::time::sleep_until(limite::COLA.cobrar(chunk.len())).await;
+        limite::COLA.pasar(chunk.len(), &spec.cancel).await;
 
         if last_emit.elapsed() >= Duration::from_millis(150) {
             let speed = session_bytes as f64 / t0.elapsed().as_secs_f64().max(0.001);
