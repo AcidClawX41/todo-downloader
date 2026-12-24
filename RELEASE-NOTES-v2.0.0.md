@@ -253,6 +253,21 @@ here, download it again: the app will not tell you, because the number is the sa
   ones too) and the total by type, for a drive or a folder. What you tick goes to the
   Recycle Bin; Windows, installed programs and your main folders are protected. On
   Windows, a deep scan reads the drive's index and sees what is normally out of reach.
+- **Torrents are not lost any more**: not with a full disk, not when adding several at
+  once, and not when their external drive is unplugged. Closing halfway no longer
+  downloads the last part again, very low speed limits work, and names Windows does
+  not allow are adapted. New: copy the magnet link, and add several `.torrent` files
+  at once or by dropping them on the window.
+- **eMule** can carry on after an error or a sudden close at the very end, and does not
+  forget what it had when its drive is missing.
+- **Two downloads with the same name no longer write to the same file**, and a file that
+  changes on the server halfway is not mixed with the old one. An error page is no
+  longer saved as if it were the file.
+- **Tokens and cookies stay with the site they belong to**: with several connections per
+  file they were also sent to the server it redirected to.
+- **The queue waits for as long as the server asks** (`Retry-After`), copes with sites that
+  allow fewer connections, and says in plain words that the disk is full. A speed limit
+  written as "2 MB/s" is understood.
 - **A download that keeps advancing is not given up.** Three cuts of the line ended
   it in error, even with hundreds of megabytes gained each time. Now only attempts
   that gain nothing count (direct links, MEGA, file hosts, Kemono).

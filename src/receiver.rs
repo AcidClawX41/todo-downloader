@@ -208,7 +208,7 @@ fn handle(mut stream: TcpStream) -> Option<Recibido> {
     let (mut items, destino) = parse_body(&body);
     // Lo mismo que con el archivo: un torrent puede empezar sin preguntar.
     if cabecera(&head, "origin").is_some() {
-        items.retain(|i| !i.url.starts_with("magnet:"));
+        items.retain(|i| !i.url.trim_start().to_ascii_lowercase().starts_with("magnet:"));
     }
     let _ = respond(stream, 200, &format!("{} accepted", items.len()));
     Some(Recibido::Enlaces(items, destino))
@@ -490,10 +490,10 @@ mod tests {
     #[test]
     fn una_pagina_no_puede_meter_un_torrent() {
         let (puerto, rx) = arrancado();
-        let cuerpo = r#"{"items":[{"url":"magnet:?xt=urn:btih:aa"},{"url":"https://a.com/x.jpg"}]}"#;
+        let cuerpo = r#"{"items":[{"url":"magnet:?xt=urn:btih:aa"},{"url":"MAGNET:?xt=urn:btih:bb"},{"url":"https://a.com/x.jpg"}]}"#;
         assert!(manda(puerto, "Origin: https://mala.com\r\n", cuerpo).ends_with("1 accepted"));
         assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), ["https://a.com/x.jpg"]);
-        assert!(manda(puerto, "", cuerpo).ends_with("2 accepted"));
+        assert!(manda(puerto, "", cuerpo).ends_with("3 accepted"));
     }
 
     /// Una captura demasiado grande se cortaba y se contestaba «0 accepted» con
