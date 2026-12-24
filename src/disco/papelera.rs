@@ -19,6 +19,8 @@ pub enum Veto {
     Restauracion,
     WindowsViejo,
     Papelera,
+    /// Ya está borrado, y Windows espera a que lo suelte quien lo tiene abierto.
+    Borrado,
     /// Usuarios, tu carpeta, Documentos, AppData… Lo de dentro sí se puede.
     Contenedor,
     /// El propio programa o lo que guarda.
@@ -131,8 +133,10 @@ fn de_windows(r: &[String]) -> Option<Veto> {
     }
     match r[..] {
         [] => Some(Veto::Raiz),
+        ["$extend", "$deleted", ..] => Some(Veto::Borrado),
         ["windows.old", ..] => Some(Veto::WindowsViejo),
-        ["program files" | "program files (x86)" | "programdata", ..] => Some(Veto::Programas),
+        // XboxGames: los juegos de la aplicación Xbox, en cualquier disco.
+        ["program files" | "program files (x86)" | "programdata" | "xboxgames" | "windowsapps", ..] => Some(Veto::Programas),
         ["pagefile.sys" | "swapfile.sys"] => Some(Veto::Paginacion),
         ["hiberfil.sys"] => Some(Veto::Hibernacion),
         ["system volume information", ..] => Some(Veto::Restauracion),
@@ -342,7 +346,9 @@ mod tests {
             ("pagefile.sys", Veto::Paginacion),
             ("hiberfil.sys", Veto::Hibernacion),
             ("System Volume Information\\{a}", Veto::Restauracion),
-            ("$Extend\\$Deleted\\00", Veto::Sistema),
+            ("$Extend\\$Deleted\\00", Veto::Borrado),
+            ("$Extend\\$UsnJrnl", Veto::Sistema),
+            ("XboxGames\\Un juego", Veto::Programas),
             ("$MFT", Veto::Sistema),
             ("$Recycle.Bin\\S-1", Veto::Papelera),
             ("Windows.old", Veto::WindowsViejo),

@@ -1,9 +1,9 @@
 # TEMPORAL: comprueba la pestaña Disco en un Mac de verdad. No publica nada.
-name: macOS (trial)
+name: Trial
 on:
   push:
     branches: [claude/admiring-bell-6kbw9e]
-    paths: [".github/workflows/mac-prueba.yml", "src/disco/**", "src/disco.rs"]
+    paths: [".github/workflows/mac-prueba.yml", "src/disco/**", "src/disco.rs", "src/disco_ui.rs"]
 permissions:
   contents: read
 concurrency:
@@ -27,6 +27,22 @@ jobs:
           cat /usr/share/firmlinks
       - uses: dtolnay/rust-toolchain@stable
       - name: Pruebas de Disco
-        run: cargo test disco -- --nocapture --test-threads=4
+        run: cargo test disco
+      - name: El disco de un Mac
+        run: cargo test el_disco_de_un_mac -- --nocapture
       - name: El disco entero
+        if: always()
         run: cargo test disco_de_verdad -- --ignored --nocapture
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test
+      - name: A donde llevan los botones
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($e in 'shutdown.exe','SystemPropertiesProtection.exe','SystemPropertiesPerformance.exe') { "$e $(Test-Path "$env:SystemRoot\System32\$e")" }
+          (Get-ItemProperty 'Registry::HKEY_CLASSES_ROOT\ms-settings' -ErrorAction SilentlyContinue).'(default)'
