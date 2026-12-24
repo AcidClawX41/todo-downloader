@@ -2267,7 +2267,7 @@ async fn run_kemono_archivo(client: &reqwest::Client, spec: DlSpec, tx: &Unbound
                         break;
                     }
                     let ms = if ultimo_error.contains("429") { 8000 } else { 3000 };
-                    mega::sleep_cancellable(Duration::from_millis(ms), &spec.cancel).await;
+                    mega::sleep_cancellable(Rechazo::espera_tras(&e, Duration::from_millis(ms)), &spec.cancel).await;
                 }
             }
         }
@@ -6083,7 +6083,7 @@ async fn download_task(
                     // tarde para un servidor de ficheros que cuenta las
                     // conexiones por dirección, como los de Kemono.
                     let ms = if last_err.contains("429") { 8000 } else { 1200 };
-                    if mega::sleep_cancellable(Duration::from_millis(ms * van as u64), &spec.cancel).await {
+                    if mega::sleep_cancellable(Rechazo::espera_tras(&e, Duration::from_millis(ms * van as u64)), &spec.cancel).await {
                         let _ = tx.send(Ev::Status(spec.id, Status::Paused));
                         return;
                     }
@@ -9717,7 +9717,7 @@ async fn sondear(client: &reqwest::Client, spec: &DlSpec) -> anyhow::Result<Sond
         return Ok(Sondeo::Caducado(code));
     }
     if !resp.status().is_success() {
-        anyhow::bail!("HTTP {code}");
+        return Err(Rechazo::de(&resp).into());
     }
     // Un 200 aquí significa que el servidor IGNORÓ el Range y está mandando el
     // archivo entero. Es exactamente el caso que corrompería el resultado.
@@ -9912,6 +9912,9 @@ async fn bajar_tramo(
     // detrás es el archivo entero desde el byte 0. Escribirlo dentro de este
     // tramo sería corrupción sin un solo mensaje de error.
     let code = resp.status().as_u16();
+    if !resp.status().is_success() {
+        return Err(Rechazo::de(&resp).into());
+    }
     if code != 206 {
         anyhow::bail!("el servidor dejó de aceptar rangos (HTTP {code})");
     }
@@ -10223,6 +10226,42 @@ impl Origen {
     }
 }
 
+/// El servidor ha dicho que no, y a lo mejor cuándo volver (`Retry-After`).
+#[derive(Debug)]
+struct Rechazo {
+    codigo: u16,
+    espera: Option<u64>,
+}
+
+impl Rechazo {
+    fn de(resp: &reqwest::Response) -> Self {
+        // En segundos, o la hora: «Wed, 21 Oct 2026 07:28:00 GMT».
+        let espera = resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| {
+            let v = v.trim();
+            v.parse().ok().or_else(|| {
+                let hasta = chrono::DateTime::parse_from_rfc2822(v).ok()?.timestamp();
+                u64::try_from(hasta).ok().map(|h| h.saturating_sub(mega::ahora()))
+            })
+        });
+        Rechazo { codigo: resp.status().as_u16(), espera }
+    }
+
+    /// Cuánto esperar para volver a intentarlo: lo que pida, si lo pide. Con un
+    /// tope, porque mientras tanto se ocupa un hueco de la cola.
+    fn espera_tras(e: &anyhow::Error, si_no: Duration) -> Duration {
+        let pide = e.downcast_ref::<Rechazo>().and_then(|r| r.espera);
+        pide.map_or(si_no, |s| Duration::from_secs(s.clamp(1, 120)))
+    }
+}
+
+impl std::fmt::Display for Rechazo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}", self.codigo)
+    }
+}
+
+impl std::error::Error for Rechazo {}
+
 /// El servidor ha cambiado el archivo por otro mientras se bajaba.
 #[derive(Debug)]
 struct Cambiado;
@@ -10386,7 +10425,7 @@ async fn try_http(
             continue;
         }
         if !resp.status().is_success() {
-            anyhow::bail!("HTTP {code}");
+            return Err(Rechazo::de(&resp).into());
         }
         if code == 206 && offset > 0 {
             let ahora = Origen::de(&resp, total_de_rango(&resp).unwrap_or(0));
@@ -13414,6 +13453,7 @@ async fn run_filehost(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSen
             conexiones: if hosters::una_conexion(&spec.url) { 1 } else { spec.conexiones },
             ..spec.clone()
         };
+        let mut pide = None;
         let intentos = intentos.get_or_insert_with(|| Intentos::de(&s.path));
         let _ = tx.send(Ev::Status(spec.id, Status::Downloading));
         match try_http(client, &s, tx).await {
@@ -13426,10 +13466,14 @@ async fn run_filehost(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSen
                 return;
             }
             Ok(HttpOutcome::Expired(codigo)) => fallo = format!("HTTP {codigo}"),
-            Err(e) => fallo = e.to_string(),
+            Err(e) => {
+                fallo = e.to_string();
+                pide = Some(e);
+            }
         }
         let Some(van) = intentos.otro() else { break };
-        if mega::sleep_cancellable(Duration::from_millis(1500 * van as u64), &spec.cancel).await {
+        let espera = Duration::from_millis(1500 * van as u64);
+        if mega::sleep_cancellable(pide.map_or(espera, |e| Rechazo::espera_tras(&e, espera)), &spec.cancel).await {
             let _ = tx.send(Ev::Status(spec.id, Status::Paused));
             return;
         }

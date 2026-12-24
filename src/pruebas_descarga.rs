@@ -251,3 +251,36 @@ async fn una_pagina_de_error_no_se_guarda_como_el_archivo() {
     let sp = spec(&format!("{php}/x.png"), c.0.join("x.png"), 1);
     assert!(insistir(&sp, 1).await.unwrap() == d);
 }
+
+/// Un 503 que dice cuándo volver. Reintentar antes gasta los tres intentos.
+#[tokio::test(flavor = "multi_thread")]
+async fn se_espera_lo_que_pide_el_servidor() {
+    let c = Caso::nuevo("espera");
+    let d = datos(50_000, 1);
+    let abre = Instant::now() + Duration::from_secs(5);
+    let veces = Arc::new(AtomicUsize::new(0));
+    let v2 = veces.clone();
+    let url = servir(move |p, s| {
+        v2.fetch_add(1, Ordering::Relaxed);
+        if Instant::now() < abre {
+            let _ = write!(s, "HTTP/1.1 503 X\r\nRetry-After: 3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        } else {
+            dar(s, &p, &d, "a", usize::MAX);
+        }
+    });
+    let fin = hasta_el_final(spec(&format!("{url}/x.jpg"), c.0.join("x.jpg"), 1)).await;
+    assert!(fin == Status::Done, "{}", fin.brief());
+    assert_eq!(veces.load(Ordering::Relaxed), 3);
+
+    // También con la hora, y sin pasarse.
+    let url = servir(|p, s| {
+        let v = if p.cab.contains("get /hora") { (chrono::Utc::now() + chrono::Duration::seconds(40)).to_rfc2822().replace("+0000", "GMT") } else { "9999999".into() };
+        let _ = write!(s, "HTTP/1.1 429 X\r\nRetry-After: {v}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    });
+    for (ruta, bien) in [("hora", 37..=40), ("mucho", 120..=120)] {
+        let (tx, _rx) = unbounded_channel();
+        let Err(e) = try_http(&cliente(), &spec(&format!("{url}/{ruta}"), c.0.join("y.jpg"), 1), &tx).await else { panic!() };
+        let s = Rechazo::espera_tras(&e, Duration::ZERO).as_secs();
+        assert!(bien.contains(&s) && e.to_string() == "HTTP 429", "{ruta}: {s}");
+    }
+}
