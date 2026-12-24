@@ -209,6 +209,10 @@ fn fecha(s: u32) -> String {
     }
 }
 
+fn cuantos_archivos(n: u32) -> String {
+    format!("{} {}", miles(u64::from(n)), if n == 1 { msg_lang("archivo", "file") } else { msg_lang("archivos", "files") })
+}
+
 fn miles(n: u64) -> String {
     let s = n.to_string();
     let punto = if i18n::lang() == Lang::Es { '.' } else { ',' };
@@ -602,14 +606,14 @@ impl Estado {
         });
         let mut hondo = false;
         ui.horizontal_wrapped(|ui| {
-            let mut t = format!("{} · {} {}", tam_legible(a.bytes(self.dentro)), miles(u64::from(a.archivos(self.dentro))), msg_lang("archivos", "files"));
+            let mut t = format!("{} · {}", tam_legible(a.bytes(self.dentro)), cuantos_archivos(a.archivos(self.dentro)));
             if let Some(u) = &self.unidad {
                 t += &format!(" · {} {}", tam_legible(u.libre), msg_lang("libres", "free"));
             }
             t += &format!(" · {:.1} s", self.tardo.as_secs_f32());
             ui.label(RichText::new(t).size(12.0).color(MUTED()));
             if self.cerradas > 0 {
-                ui.label(RichText::new(format!("⚠ {} {}", miles(self.cerradas), msg_lang("carpetas sin permiso", "folders without permission"))).size(12.0).color(AMBER()));
+                ui.label(RichText::new(format!("⚠ {} {}", miles(self.cerradas), if self.cerradas == 1 { msg_lang("carpeta sin permiso", "folder without permission") } else { msg_lang("carpetas sin permiso", "folders without permission") })).size(12.0).color(AMBER()));
             }
             // Lo usado que no sale en la lista: justo lo que no se entiende
             // cuando un disco está lleno y no se sabe de qué.
@@ -635,7 +639,7 @@ impl Estado {
 
     fn pie(&mut self, ui: &mut egui::Ui) {
         let Some(a) = &self.arbol else { return };
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
             if let Some(q) = &self.quitando {
                 ui.spinner();
                 ui.label(format!("{} {}/{}", msg_lang("Mandando a la papelera…", "Moving to the Recycle Bin…"), q.van, q.son));
@@ -776,7 +780,7 @@ impl Estado {
             t += &format!(" ({} {})", msg_lang("mide", "size"), tam_legible(a.logico(n)));
         }
         if a.marca(n, CARPETA) {
-            t += &format!(" · {} {}", miles(u64::from(a.archivos(n))), msg_lang("archivos", "files"));
+            t += &format!(" · {}", cuantos_archivos(a.archivos(n)));
         }
         ui.label(t);
         if let Some(q) = que_es(a, n) {
@@ -964,7 +968,7 @@ impl Estado {
                 ui.painter().rect_filled(lleno, Rounding { ne: 4.0, se: 4.0, ..Default::default() }, color(c));
                 ui.label(RichText::new(tam_legible(bytes)).strong());
                 ui.label(RichText::new(format!("{:.1} %", bytes as f64 * 100.0 / total as f64)).color(MUTED()));
-                ui.label(RichText::new(format!("{} {}", miles(u64::from(cuantos)), msg_lang("archivos", "files"))).color(MUTED()));
+                ui.label(RichText::new(cuantos_archivos(cuantos)).color(MUTED()));
                 ui.end_row();
             }
         });
@@ -1263,5 +1267,6 @@ mod tests {
     fn los_numeros_se_leen() {
         assert_eq!((miles(0), miles(999), miles(1_234_567)), ("0".into(), "999".into(), "1.234.567".into()));
         assert_eq!(recorta("ñandúes", 4), "ñan…");
+        assert_eq!((cuantos_archivos(1), cuantos_archivos(2_000)), ("1 archivo".into(), "2.000 archivos".into()));
     }
 }
