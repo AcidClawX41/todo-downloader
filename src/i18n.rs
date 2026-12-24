@@ -1185,6 +1185,22 @@ pub fn torrent_sin_carpeta(donde: &str) -> String {
     }
 }
 
+/// Mirando qué traen los que se acaban de añadir.
+pub fn torrent_buscando(n: usize) -> String {
+    match (lang() == Lang::Es, n) {
+        (true, 1) => "Buscando a alguien que lo tenga…".into(),
+        (true, _) => format!("Buscando a alguien que los tenga ({n})…"),
+        (false, 1) => "Looking for someone who has it…".into(),
+        (false, _) => format!("Looking for someone who has them ({n})…"),
+    }
+}
+
+/// Los que esperan detrás de este para elegir sus archivos.
+pub fn torrent_detras(n: usize) -> String {
+    let g = cuantos(n, ["torrent", "torrents"], ["torrent", "torrents"]);
+    if lang() == Lang::Es { format!("Después, {g} más") } else { format!("Then, {g} more") }
+}
+
 /// Los que ya no se pueden seguir al volver a abrir.
 pub fn torrents_perdidos(n: usize) -> String {
     let g = cuantos(n, ["torrent", "torrents"], ["torrent", "torrents"]);

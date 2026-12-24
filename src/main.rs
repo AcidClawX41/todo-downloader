@@ -5494,7 +5494,6 @@ impl App {
                     self.toast(t(self.settings.lang, "torrent.added"));
                 }
                 Ev::TorrentError(e) => {
-                    self.torrent_deja_de_mirar();
                     self.toast(i18n::torrent_error(self.settings.lang, &e));
                 }
                 Ev::GalleryResults(_, _, epoch) if epoch != self.gallery_epoch => {}

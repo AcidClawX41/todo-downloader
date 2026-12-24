@@ -2,18 +2,17 @@
 //! conectado, y las opciones de privacidad.
 
 use super::*;
-use torrents::{AlTerminar, Archivo, Client, Contenido, Handle, Opciones, Par, Snapshot, State};
+use torrents::{AlTerminar, Archivo, Client, Contenido, Handle, Opciones, Par, Snapshot, State, Visto};
 
 /// Lo que necesita la pestaña entre un repintado y el siguiente.
 #[derive(Default)]
 pub struct Estado {
     entrada: String,
-    /// Se está mirando qué trae uno nuevo; se puede dejar de esperar.
-    mirando: Option<tokio::task::AbortHandle>,
-    /// Ya se sabe lo que trae: falta elegir.
-    elegir: Option<Contenido>,
-    /// Bytes libres en la carpeta de destino, mirados al recibir el contenido.
-    libre: Option<u64>,
+    /// Se está mirando qué traen los nuevos; se puede dejar de esperar.
+    mirando: Vec<tokio::task::AbortHandle>,
+    /// Ya se sabe lo que traen: falta elegir. De uno en uno, que se pueden pegar
+    /// varios a la vez, y con los bytes libres en el destino.
+    elegir: std::collections::VecDeque<(Contenido, Option<u64>)>,
     /// El que tiene los detalles abiertos (su hash) y en qué apartado.
     abierto: Option<(String, Detalle)>,
     pares: Pares,
@@ -38,6 +37,25 @@ pub struct Estado {
 enum Detalle {
     Pares,
     Archivos,
+}
+
+impl Estado {
+    /// Devuelve el que se puede añadir ya, sin preguntar.
+    fn recibir(&mut self, c: Contenido, libre: Option<u64>) -> Option<Contenido> {
+        // Si no cabe se pregunta, aunque solo haya un archivo: lleno, el disco
+        // para a medias este y todo lo demás.
+        if c.archivos.len() > 1 || libre.is_some_and(|l| c.elegido() > l) {
+            self.elegir.push_back((c, libre));
+            return None;
+        }
+        Some(c)
+    }
+
+    /// Cuántos se están mirando todavía.
+    fn cuantos_mirando(&mut self) -> usize {
+        self.mirando.retain(|t| !t.is_finished());
+        self.mirando.len()
+    }
 }
 
 /// Los conectados de un torrent, mirados una vez por segundo: hace falta la
@@ -172,30 +190,23 @@ impl App {
         }
         let tx = self.tx.clone();
         let sesion = self.sesion_torrent();
+        let id = self.next_torrent_id;
+        self.next_torrent_id += 1;
         let tarea = self.rt.spawn(async move {
             let Some(client) = sesion.await else { return };
-            let _ = tx.send(match client.mirar(&src).await {
-                Ok(c) => Ev::TorrentContenido(c),
+            let _ = tx.send(match client.ver(&src).await {
+                Ok(Visto::Nuevo(c)) => Ev::TorrentContenido(c),
+                Ok(Visto::Ya(h)) => Ev::TorrentAdded(id, h, "torrent".into()),
                 Err(e) => Ev::TorrentError(torrents::decir(&e)),
             });
         });
-        self.torrent_ui.mirando = Some(tarea.abort_handle());
+        self.torrent_ui.mirando.push(tarea.abort_handle());
     }
 
     pub fn torrent_contenido(&mut self, c: Contenido) {
-        self.torrent_ui.mirando = None;
-        self.torrent_ui.libre = torrents::libre_en(&self.settings.torrent_folder());
-        // Si no cabe se pregunta, aunque solo haya un archivo: lleno, el disco
-        // para a medias este y todo lo demás.
-        if c.archivos.len() > 1 || self.torrent_ui.libre.is_some_and(|l| c.elegido() > l) {
-            self.torrent_ui.elegir = Some(c);
-        } else {
+        if let Some(c) = self.torrent_ui.recibir(c, torrents::libre_en(&self.settings.torrent_folder())) {
             self.anadir_contenido(c);
         }
-    }
-
-    pub fn torrent_deja_de_mirar(&mut self) {
-        self.torrent_ui.mirando = None;
     }
 
     fn anadir_contenido(&mut self, c: Contenido) {
@@ -307,22 +318,19 @@ impl App {
                 }
             });
             ui.add_space(8.0);
-            if let Some(tarea) = &self.torrent_ui.mirando {
-                let mut dejar = false;
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(
-                        RichText::new(msg_lang("Buscando a alguien que lo tenga…", "Looking for someone who has it…")).color(CYAN()),
-                    );
-                    dejar = ui.small_button(msg_lang("Cancelar", "Cancel")).clicked();
-                });
-                if dejar {
-                    tarea.abort();
-                    self.torrent_ui.mirando = None;
-                }
-            } else if primary_button(ui, t(lang, "torrent.add_btn")).clicked() {
+            if primary_button(ui, t(lang, "torrent.add_btn")).clicked() {
                 let src = std::mem::take(&mut self.torrent_ui.entrada);
                 self.add_torrent(src);
+            }
+            let n = self.torrent_ui.cuantos_mirando();
+            if n > 0 {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(i18n::torrent_buscando(n)).color(CYAN()));
+                    if ui.small_button(msg_lang("Cancelar", "Cancel")).clicked() {
+                        self.torrent_ui.mirando.drain(..).for_each(|t| t.abort());
+                    }
+                });
             }
             ui.label(RichText::new(t(lang, "torrent.legal")).size(11.0).color(AMBER()));
         });
@@ -696,11 +704,15 @@ impl App {
     }
 
     fn torrent_ventana_elegir(&mut self, ctx: &egui::Context) {
-        let Some(mut c) = self.torrent_ui.elegir.take() else { return };
+        let Some((mut c, libre)) = self.torrent_ui.elegir.pop_front() else { return };
+        let detras = self.torrent_ui.elegir.len();
         let mut abierta = true;
         let mut empezar = false;
         egui::Window::new(msg_lang("Elegir archivos", "Choose files")).collapsible(false).open(&mut abierta).default_width(620.0).show(ctx, |ui| {
             ui.label(RichText::new(&c.nombre).strong());
+            if detras > 0 {
+                ui.label(RichText::new(i18n::torrent_detras(detras)).size(12.0).color(MUTED()));
+            }
             ui.horizontal(|ui| {
                 for (texto, si) in [(msg_lang("Todos", "All"), true), (msg_lang("Ninguno", "None"), false)] {
                     if ui.small_button(texto).clicked() {
@@ -713,7 +725,7 @@ impl App {
             let (n, bytes) = elegidos.fold((0, 0), |(n, b), a| (n + 1, b + a.bytes));
             ui.add_space(4.0);
             ui.label(RichText::new(i18n::torrent_elegidos(n, &fmt_size(bytes as f64))).size(12.0).color(MUTED()));
-            if let Some(l) = self.torrent_ui.libre {
+            if let Some(l) = libre {
                 let cabe = bytes <= l;
                 let texto = i18n::torrent_sitio(&fmt_size(bytes as f64), &fmt_size(l as f64), cabe);
                 ui.label(RichText::new(texto).size(12.0).color(if cabe { MUTED() } else { AMBER() }));
@@ -723,7 +735,7 @@ impl App {
         if empezar {
             self.anadir_contenido(c);
         } else if abierta {
-            self.torrent_ui.elegir = Some(c);
+            self.torrent_ui.elegir.push_front((c, libre));
         }
     }
 }
@@ -980,6 +992,22 @@ mod tests {
                 assert!(todo[i + 1..].iter().all(|b| !a.shrink(0.5).intersects(b.shrink(0.5))), "se pisan a {ancho}");
             }
         }
+    }
+
+    /// Se pegan tres de golpe: hay que poder elegir en los tres. El último tapaba
+    /// a los otros, que se perdían sin decir nada.
+    #[test]
+    fn varios_a_la_vez_esperan_su_turno_para_elegir() {
+        let c = |nombre: &str, n: usize| {
+            let a = |n| Archivo { n, nombre: n.to_string(), bytes: 100, bajado: 0, elegido: true };
+            Contenido::de_prueba(nombre, (0..n).map(a).collect())
+        };
+        let mut e = Estado::default();
+        assert!(e.recibir(c("a", 2), None).is_none());
+        assert!(e.recibir(c("suelto", 1), Some(100)).is_some());
+        assert!(e.recibir(c("no cabe", 1), Some(99)).is_none());
+        assert!(e.recibir(c("b", 3), None).is_none());
+        assert_eq!(e.elegir.iter().map(|(c, _)| c.nombre.as_str()).collect::<Vec<_>>(), ["a", "no cabe", "b"]);
     }
 
     #[test]

@@ -330,11 +330,37 @@ pub fn libre_en(carpeta: &Path) -> Option<u64> {
 pub struct Contenido {
     pub nombre: String,
     pub archivos: Vec<Archivo>,
+    hash: librqbit::dht::Id20,
     bytes: Vec<u8>,
     vistos: Vec<SocketAddr>,
 }
 
+/// Lo que sale de mirar uno.
+pub enum Visto {
+    /// Ya está en la lista.
+    Ya(Arc<ManagedTorrent>),
+    Nuevo(Contenido),
+}
+
+fn es_magnet(s: &str) -> bool {
+    s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("magnet:"))
+}
+
+/// `MAGNET:` y `HTTP:` valen igual, y el motor solo los conoce en minúsculas.
+fn en_minusculas(url: &str) -> String {
+    match url.split_once(':') {
+        Some((e, resto)) => format!("{}:{resto}", e.to_ascii_lowercase()),
+        None => url.into(),
+    }
+}
+
 impl Contenido {
+    #[cfg(test)]
+    pub fn de_prueba(nombre: &str, archivos: Vec<Archivo>) -> Self {
+        Self { nombre: nombre.into(), archivos, hash: Default::default(), bytes: Vec::new(), vistos: Vec::new() }
+    }
+
+
     /// Lo que mide lo elegido.
     pub fn elegido(&self) -> u64 {
         self.archivos.iter().filter(|a| a.elegido).map(|a| a.bytes).sum()
@@ -518,10 +544,29 @@ impl Client {
     /// antes a alguien que lo tenga, y eso puede no acabar nunca.
     ///
     /// Admite un magnet, una URL http(s) a un .torrent, o una ruta local.
+    /// Como `mirar`, pero primero ve si ya está en la lista.
+    pub async fn ver(&self, source: &str) -> anyhow::Result<Visto> {
+        // De un magnet se sabe cuál es sin preguntar a nadie: buscándolo no se
+        // encuentra a nadie si aquí ya está entero, y se esperaba para siempre.
+        let src = source.trim();
+        let id = es_magnet(src).then(|| librqbit::Magnet::parse(&en_minusculas(src)).ok()?.as_id20()).flatten();
+        if let Some(h) = id.and_then(|i| self.session.get(i.into())) {
+            return Ok(Visto::Ya(h));
+        }
+        let c = self.mirar(src).await?;
+        Ok(match self.session.get(c.hash.into()) {
+            Some(h) => Visto::Ya(h),
+            None => Visto::Nuevo(c),
+        })
+    }
+
     pub async fn mirar(&self, source: &str) -> anyhow::Result<Contenido> {
         let src = source.trim();
-        let add = if src.starts_with("magnet:") || src.starts_with("http://") || src.starts_with("https://") {
-            AddTorrent::from_url(src)
+        let web = |p: &str| src.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p));
+        let add = if es_magnet(src) {
+            AddTorrent::from_url(en_minusculas(src))
+        } else if web("http://") || web("https://") {
+            AddTorrent::from_url(en_minusculas(src))
         } else {
             AddTorrent::from_bytes(tokio::fs::read(src).await?)
         };
@@ -546,6 +591,7 @@ impl Client {
         Ok(Contenido {
             nombre: r.info.name().map(|n| n.to_string()).unwrap_or_default(),
             archivos,
+            hash: r.info_hash,
             bytes: r.torrent_bytes.to_vec(),
             vistos: r.seen_peers,
         })
@@ -1534,6 +1580,34 @@ mod tests {
         assert!(b.remove(&h.inner, true).await.is_empty() && !dir.join("b").exists());
         a.parar().await;
         b.parar().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Un magnet de algo que ya está en la lista: nadie más lo tiene, y se
+    /// quedaba buscando para siempre. Y `MAGNET:` es lo mismo que `magnet:`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn el_que_ya_esta_se_sabe_sin_buscarlo() {
+        let dir = carpeta("ya-esta");
+        std::fs::write(dir.join("x.bin"), datos(100_000, 1)).unwrap();
+        // Un tracker que no contesta: con él se puede buscar, y no acabar nunca.
+        let mudo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tr = format!("http://{}/announce", mudo.local_addr().unwrap());
+        let t = torrent_de(&dir.join("x.bin"), vec![]).await;
+        let c = cliente(&dir, Limits::default(), Opciones { trackers: true, ..cerrado() }, None).await;
+        assert!(matches!(c.ver(&t).await.unwrap(), Visto::Nuevo(_)));
+        let h = handle(c.add(c.mirar(&t).await.unwrap(), texto(&dir)).await.unwrap());
+        let ya = async |s: String| match tokio::time::timeout(Duration::from_secs(2), c.ver(&s)).await {
+            Ok(Ok(Visto::Ya(v))) => v.info_hash() == h.inner.info_hash(),
+            _ => false,
+        };
+        assert!(ya(t.clone()).await);
+        for esquema in ["magnet", "MAGNET"] {
+            assert!(ya(format!("{esquema}:?xt=urn:btih:{}&tr={tr}", h.hash())).await, "{esquema}");
+        }
+        assert!(!ya(format!("magnet:?xt=urn:btih:{}&tr={tr}", "ab".repeat(20))).await);
+        c.remove(&h.inner, false).await;
+        assert!(matches!(c.ver(&t).await.unwrap(), Visto::Nuevo(_)));
+        c.parar().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
