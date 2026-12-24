@@ -3101,7 +3101,7 @@ struct App {
     torrent_client: Option<Arc<torrents::Client>>,
     /// La sesión se crea UNA vez aunque la pidan dos a la vez: la que recupera
     /// los torrents al abrir y un magnet que llegue mientras tanto.
-    torrent_celda: Arc<tokio::sync::OnceCell<Arc<torrents::Client>>>,
+    torrent_sesion: torrents_ui::Sesion,
     torrents: Vec<torrents::Handle>,
     next_torrent_id: u64,
     torrent_ui: torrents_ui::Estado,
@@ -3454,7 +3454,7 @@ impl App {
             thumbs_pending: std::collections::HashSet::new(),
             thumbs_malas: std::collections::HashSet::new(),
             torrent_client: None,
-            torrent_celda: Arc::new(tokio::sync::OnceCell::new()),
+            torrent_sesion: torrents_ui::Sesion::default(),
             torrents: Vec::new(),
             next_torrent_id: 0,
             torrent_ui: Default::default(),
@@ -5455,8 +5455,11 @@ impl App {
                 Ev::TorrentVpn(cual, esta) if cual == self.settings.torrent.adaptador => {
                     if !esta {
                         self.torrent_ui.sin_vpn = true;
-                        // La sesión ya está cerrada: sus botones no harían nada.
-                        self.torrent_client = None;
+                        // La sesión ya está cerrada: sus botones no harían nada, y lo
+                        // que se añadiera con ella no llegaba a ninguna parte.
+                        if self.torrent_client.take().is_some() {
+                            self.torrent_soltar_sesion();
+                        }
                     } else if self.torrent_ui.sin_vpn {
                         self.torrent_ui.sin_vpn = false;
                         self.reabrir_torrents();
@@ -5478,6 +5481,9 @@ impl App {
                         self.toast(i18n::torrents_perdidos(c.perdidos));
                     }
                     self.torrent_client = Some(c);
+                    for de in std::mem::take(&mut self.torrent_ui.pendientes) {
+                        self.add_torrent(de);
+                    }
                 }
                 // Ya estaba en la lista (de la sesión anterior, casi siempre):
                 // pedirlo otra vez es querer que siga, no tenerlo dos veces.

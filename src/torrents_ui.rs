@@ -9,7 +9,9 @@ use torrents::{AlTerminar, Archivo, Client, Contenido, Handle, Opciones, Par, Sn
 pub struct Estado {
     entrada: String,
     /// Se está mirando qué traen los nuevos; se puede dejar de esperar.
-    mirando: Vec<tokio::task::AbortHandle>,
+    mirando: Vec<(String, tokio::task::AbortHandle)>,
+    /// Los que se estaban mirando al cambiar de sesión: se miran con la nueva.
+    pub pendientes: Vec<String>,
     /// Ya se sabe lo que traen: falta elegir. De uno en uno, que se pueden pegar
     /// varios a la vez, y con los bytes libres en el destino.
     elegir: std::collections::VecDeque<(Contenido, Option<u64>)>,
@@ -39,6 +41,41 @@ enum Detalle {
     Archivos,
 }
 
+/// La sesión, que se abre al hacer falta y una sola vez. Al cambiarla por otra,
+/// la que estuviera a medio abrir se deja: si acababa después, salían dos veces
+/// los mismos torrents, y seguía en marcha con las opciones de antes.
+pub struct Sesion<T = Arc<Client>> {
+    celda: Arc<tokio::sync::OnceCell<T>>,
+    vale: tokio::sync::watch::Sender<()>,
+}
+
+impl<T> Default for Sesion<T> {
+    fn default() -> Self {
+        Self { celda: Arc::default(), vale: tokio::sync::watch::channel(()).0 }
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> Sesion<T> {
+    fn abriendo(&self) -> bool {
+        !self.celda.initialized() && self.vale.receiver_count() > 0
+    }
+
+    /// `None` = ya no es esta.
+    fn abrir<F>(&self, como: impl FnOnce() -> F + Send + 'static) -> impl std::future::Future<Output = Option<anyhow::Result<T>>> + Send + 'static
+    where
+        F: std::future::Future<Output = anyhow::Result<T>> + Send,
+    {
+        let (celda, mut vale) = (self.celda.clone(), self.vale.subscribe());
+        async move {
+            tokio::select! {
+                biased;
+                _ = vale.changed() => None,
+                r = celda.get_or_try_init(como) => Some(r.cloned()),
+            }
+        }
+    }
+}
+
 impl Estado {
     /// Devuelve el que se puede añadir ya, sin preguntar.
     fn recibir(&mut self, c: Contenido, libre: Option<u64>) -> Option<Contenido> {
@@ -53,8 +90,16 @@ impl Estado {
 
     /// Cuántos se están mirando todavía.
     fn cuantos_mirando(&mut self) -> usize {
-        self.mirando.retain(|t| !t.is_finished());
+        self.mirando.retain(|(_, t)| !t.is_finished());
         self.mirando.len()
+    }
+
+    fn aplazar(&mut self) {
+        self.cuantos_mirando();
+        self.pendientes.extend(self.mirando.drain(..).map(|(de, t)| {
+            t.abort();
+            de
+        }));
     }
 }
 
@@ -114,38 +159,36 @@ impl App {
     /// La sesión BitTorrent, creándola si hace falta. `None` = no ha abierto, y
     /// ya se ha dicho por qué.
     pub fn sesion_torrent(&mut self) -> impl std::future::Future<Output = Option<Arc<Client>>> + Send + 'static {
-        let celda = self.torrent_celda.clone();
         let folder = self.settings.torrent_folder();
         let limits = self.limites_torrent();
         let memoria = self.memoria_torrents();
         let tx = self.tx.clone();
         let o = self.settings.torrent.clone();
         let proxy = aviso_proxy(&o, &self.settings.proxy_url);
-        if !celda.initialized() {
+        if !self.torrent_sesion.celda.initialized() {
             self.torrent_ui.abierta_con = Some((o.clone(), proxy.clone().ok().flatten()));
             self.torrent_ui.limites = limits;
         }
+        let ev = tx.clone();
+        let sesion = self.torrent_sesion.abrir(move || async move {
+            let proxy = proxy.map_err(|e| anyhow::anyhow!(e))?;
+            let vpn = o.adaptador.clone();
+            if !torrents::hay_vpn(&vpn) {
+                tokio::spawn(vigilar_vpn(std::sync::Weak::new(), vpn.clone(), tx.clone()));
+                anyhow::bail!(i18n::vpn_no_esta(&vpn));
+            }
+            let c = Arc::new(Client::new(folder, limits, o, proxy, memoria).await?);
+            if !vpn.is_empty() {
+                tokio::spawn(vigilar_vpn(Arc::downgrade(&c), vpn, tx.clone()));
+            }
+            let _ = tx.send(Ev::TorrentClientReady(c.clone(), c.recordados()));
+            anyhow::Ok(c)
+        });
         async move {
-            let r = celda
-                .get_or_try_init(|| async {
-                    let proxy = proxy.map_err(|e| anyhow::anyhow!(e))?;
-                    let vpn = o.adaptador.clone();
-                    if !torrents::hay_vpn(&vpn) {
-                        tokio::spawn(vigilar_vpn(std::sync::Weak::new(), vpn.clone(), tx.clone()));
-                        anyhow::bail!(i18n::vpn_no_esta(&vpn));
-                    }
-                    let c = Arc::new(Client::new(folder, limits, o, proxy, memoria).await?);
-                    if !vpn.is_empty() {
-                        tokio::spawn(vigilar_vpn(Arc::downgrade(&c), vpn, tx.clone()));
-                    }
-                    let _ = tx.send(Ev::TorrentClientReady(c.clone(), c.recordados()));
-                    anyhow::Ok(c)
-                })
-                .await;
-            match r {
-                Ok(c) => Some(c.clone()),
+            match sesion.await? {
+                Ok(c) => Some(c),
                 Err(e) => {
-                    let _ = tx.send(Ev::TorrentError(format!("{e:#}")));
+                    let _ = ev.send(Ev::TorrentError(format!("{e:#}")));
                     None
                 }
             }
@@ -161,7 +204,7 @@ impl App {
         }
         let vieja = self.torrent_client.take();
         self.torrents.clear();
-        self.torrent_celda = Arc::new(tokio::sync::OnceCell::new());
+        self.torrent_soltar_sesion();
         let sesion = self.sesion_torrent();
         self.rt.spawn(async move {
             if let Some(v) = vieja {
@@ -169,6 +212,12 @@ impl App {
             }
             sesion.await
         });
+    }
+
+    /// La de ahora ya no sirve: la próxima vez se abre otra.
+    pub fn torrent_soltar_sesion(&mut self) {
+        self.torrent_ui.aplazar();
+        self.torrent_sesion = Sesion::default();
     }
 
     /// Al cerrar la aplicación: que quede apuntado lo bajado y lo compartido. Con
@@ -190,6 +239,7 @@ impl App {
         }
         let tx = self.tx.clone();
         let sesion = self.sesion_torrent();
+        let de = src.clone();
         let id = self.next_torrent_id;
         self.next_torrent_id += 1;
         let tarea = self.rt.spawn(async move {
@@ -200,7 +250,7 @@ impl App {
                 Err(e) => Ev::TorrentError(torrents::decir(&e)),
             });
         });
-        self.torrent_ui.mirando.push(tarea.abort_handle());
+        self.torrent_ui.mirando.push((de, tarea.abort_handle()));
     }
 
     pub fn torrent_contenido(&mut self, c: Contenido) {
@@ -283,7 +333,8 @@ impl App {
 
         if self.torrents.is_empty() {
             ui.add_space(40.0);
-            self.mensaje_vacio(ui, "🌀", t(lang, "torrent.empty"));
+            let nada = if self.torrent_sesion.abriendo() { msg_lang("Abriendo la conexión…", "Opening the connection…") } else { t(lang, "torrent.empty") };
+            self.mensaje_vacio(ui, "🌀", nada);
         }
         for h in self.torrents.clone() {
             self.torrent_tarjeta(ui, &h);
@@ -328,7 +379,7 @@ impl App {
                     ui.spinner();
                     ui.label(RichText::new(i18n::torrent_buscando(n)).color(CYAN()));
                     if ui.small_button(msg_lang("Cancelar", "Cancel")).clicked() {
-                        self.torrent_ui.mirando.drain(..).for_each(|t| t.abort());
+                        self.torrent_ui.mirando.drain(..).for_each(|(_, t)| t.abort());
                     }
                 });
             }
@@ -603,7 +654,8 @@ impl App {
                 }
                 Some(Detalle::Archivos) => {
                     let mut v = h.archivos();
-                    if lista_archivos(ui, &mut v, true) {
+                    let sesion = app.torrent_client.is_some();
+                    if ui.add_enabled_ui(sesion, |ui| lista_archivos(ui, &mut v, true)).inner {
                         let elegidos: Vec<usize> = v.iter().filter(|a| a.elegido).map(|a| a.n).collect();
                         if let (Some(c), false) = (app.torrent_client.clone(), elegidos.is_empty()) {
                             let (h, tx) = (h.inner.clone(), app.tx.clone());
@@ -622,15 +674,19 @@ impl App {
 
     fn torrent_botones(&mut self, ui: &mut egui::Ui, h: &Handle, snap: &Snapshot) {
         let lang = self.settings.lang;
-        ui.menu_button("🗑", |ui| {
-            if ui.button(t(lang, "torrent.remove")).clicked() {
-                self.quitar_torrent(h.id, false);
-                ui.close_menu();
-            }
-            if ui.button(msg_lang("Quitar y borrar los archivos…", "Remove and delete the files…")).clicked() {
-                self.torrent_ui.borrar = Some(h.id);
-                ui.close_menu();
-            }
+        // Sin la VPN no hay sesión: lo quitado volvía con ella, y ▶ no hacía nada.
+        let sesion = self.torrent_client.is_some();
+        ui.add_enabled_ui(sesion, |ui| {
+            ui.menu_button("🗑", |ui| {
+                if ui.button(t(lang, "torrent.remove")).clicked() {
+                    self.quitar_torrent(h.id, false);
+                    ui.close_menu();
+                }
+                if ui.button(msg_lang("Quitar y borrar los archivos…", "Remove and delete the files…")).clicked() {
+                    self.torrent_ui.borrar = Some(h.id);
+                    ui.close_menu();
+                }
+            });
         });
         if ui.small_button("📁").on_hover_text(msg_lang("Abrir la carpeta", "Open the folder")).clicked() {
             let _ = open::that(h.inner.output_folder());
@@ -643,7 +699,7 @@ impl App {
             (false, true) => msg_lang("Dejar de compartir", "Stop sharing"),
             (false, false) => t(lang, "tip.pause"),
         };
-        if ui.small_button(if parado { "▶" } else { "⏸" }).on_hover_text(pista).clicked() {
+        if ui.add_enabled(sesion, egui::Button::new(if parado { "▶" } else { "⏸" }).small()).on_hover_text(pista).clicked() {
             // Pedido a mano es querer compartir, también después de reiniciar: si
             // no, «Parar» lo volvía a parar a los dos segundos.
             let hash = h.hash();
@@ -664,23 +720,22 @@ impl App {
     }
 
     fn quitar_torrent(&mut self, id: u64, borrar: bool) {
+        let Some(c) = self.torrent_client.clone() else { return };
         let Some(i) = self.torrents.iter().position(|h| h.id == id) else { return };
         let h = self.torrents.remove(i);
         self.torrent_ui.compartido.olvidar(&h.hash());
         self.torrent_ui.ya_parados.remove(&h.hash());
-        if let Some(c) = self.torrent_client.clone() {
-            let tx = self.tx.clone();
-            self.rt.spawn(async move {
-                if let Some(r) = c.remove(&h.inner, borrar).await.first() {
-                    let _ = tx.send(Ev::TorrentError(i18n::torrent_sin_borrar(&r.to_string_lossy())));
-                }
-            });
-        }
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            if let Some(r) = c.remove(&h.inner, borrar).await.first() {
+                let _ = tx.send(Ev::TorrentError(i18n::torrent_sin_borrar(&r.to_string_lossy())));
+            }
+        });
     }
 
     fn torrent_ventana_borrar(&mut self, ctx: &egui::Context) {
         let Some(id) = self.torrent_ui.borrar else { return };
-        let Some(h) = self.torrents.iter().find(|h| h.id == id) else {
+        let Some(h) = self.torrents.iter().find(|h| h.id == id).filter(|_| self.torrent_client.is_some()) else {
             self.torrent_ui.borrar = None;
             return;
         };
@@ -1008,6 +1063,33 @@ mod tests {
         assert!(e.recibir(c("no cabe", 1), Some(99)).is_none());
         assert!(e.recibir(c("b", 3), None).is_none());
         assert_eq!(e.elegir.iter().map(|(c, _)| c.nombre.as_str()).collect::<Vec<_>>(), ["a", "no cabe", "b"]);
+    }
+
+    /// «Aplicar y reconectar» cuando la anterior no había acabado de abrir, por
+    /// una lista de bloqueo que no contesta: la vieja se deja, y no llega nunca.
+    #[tokio::test]
+    async fn la_sesion_que_se_cambia_a_medio_abrir_se_deja() {
+        let abiertas = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lenta = |n: usize, ms| {
+            let a = abiertas.clone();
+            move || async move {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                a.fetch_add(1, Ordering::SeqCst);
+                anyhow::Ok(n)
+            }
+        };
+        let mut s = Sesion::<usize>::default();
+        // La que abre y otra que espera a la misma: tampoco puede abrirla ella.
+        let (a, b) = (tokio::spawn(s.abrir(lenta(1, 200))), tokio::spawn(s.abrir(lenta(1, 200))));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(s.abriendo());
+        s = Sesion::default();
+        assert!(!s.abriendo());
+        assert_eq!(s.abrir(lenta(2, 0)).await.unwrap().unwrap(), 2);
+        assert!(a.await.unwrap().is_none() && b.await.unwrap().is_none());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(abiertas.load(Ordering::SeqCst), 1);
+        assert_eq!(s.abrir(lenta(3, 0)).await.unwrap().unwrap(), 2);
     }
 
     #[test]
