@@ -30,7 +30,7 @@ pub fn ayudante() -> bool {
 }
 
 #[cfg(windows)]
-fn leer_indice(unidad: &str) -> Result<Vec<Entrada>> {
+pub(super) fn leer_indice(unidad: &str) -> Result<Vec<Entrada>> {
     let b = unidad.as_bytes();
     if b.len() != 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
         bail!("unidad");

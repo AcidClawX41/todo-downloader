@@ -389,6 +389,27 @@ mod tests {
             }
             println!("{iguales} iguales, {} distintos ({de_mas} de más): {:#?}", mal.len(), &mal[..mal.len().min(12)]);
         }
+        // Y contra el índice entero, carpeta a carpeta: dónde está lo que no suma.
+        #[cfg(windows)]
+        if let Ok(e) = profundo::leer_indice(&raiz.to_string_lossy()[..2]) {
+            let b = Arbol::montar(raiz.clone(), e);
+            let hasta = |a: &Arbol, hondo: usize| {
+                let mut v = std::collections::HashMap::new();
+                let mut porver = vec![(0u32, 0usize)];
+                while let Some((n, h)) = porver.pop() {
+                    v.insert(a.ruta(n), a.bytes(n) as i64);
+                    if h < hondo {
+                        porver.extend(a.hijos(n).iter().map(|x| (*x, h + 1)));
+                    }
+                }
+                v
+            };
+            let (va, vb) = (hasta(&a, 4), hasta(&b, 4));
+            let mut dif: Vec<_> = vb.iter().map(|(r, n)| (n - va.get(r).copied().unwrap_or(0), va.contains_key(r), r)).collect();
+            dif.sort_by_key(|x| std::cmp::Reverse(x.0.abs()));
+            println!("el índice suma {}; lo que falta:", b.bytes(0));
+            dif.iter().take(60).for_each(|x| println!("    {x:?}"));
+        }
         for i in a.grandes(10, |_, _| true) {
             println!("  {} {}", a.bytes(i), a.ruta(i).display());
         }

@@ -149,6 +149,8 @@ struct Bajada {
     comprobando: usize,
     /// Puede haber partes enteras sin comprobar, o estar todo y sin acabar.
     repasar: bool,
+    /// Segundos sin bajar ni subir nada.
+    quieto: u32,
     bajado: u64,
     v_baja: f64,
     v_sube: f64,
@@ -167,6 +169,7 @@ impl Bajada {
             dicho_en_kad: None,
             comprobando: 0,
             repasar: true,
+            quieto: 0,
             bajado: 0,
             v_baja: 0.0,
             v_sube: 0.0,
@@ -434,6 +437,7 @@ impl Motor {
         }
         self.router(false);
         self.guardar();
+        self.d().bajadas.values_mut().for_each(|b| b.a.soltar());
     }
 
     pub fn anadir(&self, e: &super::Enlace, carpeta: &Path) -> bool {
@@ -701,6 +705,10 @@ async fn cada_segundo(m: Arc<Motor>) {
             for (h, b) in &mut d.bajadas {
                 let (baja, sube) = (b.bajado - b.antes.0, b.a.ficha.subido - b.antes.1);
                 b.antes = (b.bajado, b.a.ficha.subido);
+                b.quieto = if baja + sube == 0 { b.quieto.saturating_add(1) } else { 0 };
+                if b.quieto > 10 || b.a.ficha.pausada {
+                    b.a.soltar();
+                }
                 b.v_baja = b.v_baja * 0.7 + baja as f64 * 0.3;
                 b.v_sube = b.v_sube * 0.7 + sube as f64 * 0.3;
                 if b.v_baja < 1.0 {
@@ -2273,9 +2281,10 @@ mod tests {
         b.pausar(&e.hash, true);
         sleep(Duration::from_millis(1500)).await;
         let bajado = b.vistas()[0].bajado;
+        // En pausa se suelta: abierto, Windows no dejaría.
+        hasta("se puede quitar el disco", || std::fs::rename(&disco, d.join("quitado")).is_ok()).await;
         b.cerrar();
         a.cerrar();
-        std::fs::rename(&disco, d.join("quitado")).unwrap();
         let b = motor(vec![], Some(memoria.clone()), 0).await;
         b.pausar(&e.hash, false);
         hasta("lo dice", || matches!(b.vistas()[0].estado, Estado::Error(_))).await;

@@ -306,6 +306,12 @@ impl Archivo {
         Ok(self.f.insert(Arc::new(f)).clone())
     }
 
+    /// Lo cierra hasta que vuelva a hacer falta: abierto, Windows no deja mover su
+    /// carpeta ni quitar el disco.
+    pub fn soltar(&mut self) {
+        self.f = None;
+    }
+
     /// Las huellas de las partes. Solo valen si juntas dan la del archivo.
     pub fn poner_hashes(&mut self, v: Vec<Hash>) -> bool {
         let mut h = Md4::new();

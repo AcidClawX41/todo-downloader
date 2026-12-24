@@ -1543,7 +1543,7 @@ mod tests {
     fn los_nombres_que_windows_no_admite() {
         let v = |v: &[&str], windows| {
             let v = v.iter().map(|r| r.split('/').map(Into::into).collect::<Vec<std::borrow::Cow<str>>>());
-            librqbit::safe_names::safe_paths(v, windows, windows).into_iter().map(|r| texto(&r)).collect::<Vec<_>>()
+            librqbit::safe_names::safe_paths(v, windows, windows).into_iter().map(|r| texto(&r).replace(std::path::MAIN_SEPARATOR, "/")).collect::<Vec<_>>()
         };
         for (n, sale) in [
             ("Qué?: \"final\" <1|2>*.mkv", "Qué__ _final_ _1_2__.mkv"),
@@ -1593,7 +1593,7 @@ mod tests {
         v.splice(i..i + viejo.len(), format!("604:{}.mkv", "ñ".repeat(300)).into_bytes());
         std::fs::write(&t, v).unwrap();
         // La semilla lo tiene con el nombre cortado, que es el que le toca aquí.
-        std::fs::rename(dir.join("o").join("a".repeat(200)), dir.join("o").join(format!("{}.mkv", "ñ".repeat(118)))).unwrap();
+        std::fs::rename(dir.join("o").join("a".repeat(200)), dir.join("o").join(format!("{}.mkv", "ñ".repeat(if cfg!(windows) { 236 } else { 118 })))).unwrap();
         let a = cliente(&dir, Limits::default(), cerrado(), None).await;
         let h = handle(a.add(a.mirar(&t).await.unwrap(), texto(&dir.join("o"))).await.unwrap());
         hasta("la semilla", || h.snapshot().finished).await;
