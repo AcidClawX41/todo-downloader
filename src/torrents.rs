@@ -1335,6 +1335,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Sin sitio en el disco, la lista se escribía a medias encima de la buena y
+    /// a la vez siguiente no quedaba ningún torrent.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_el_disco_lleno_la_lista_no_se_pierde() {
+        let dir = carpeta("lista-llena");
+        let memoria = dir.join("memoria");
+        std::fs::write(dir.join("x.bin"), datos(100_000, 1)).unwrap();
+        let t = torrent_de(&dir.join("x.bin"), vec![]).await;
+        let c = Client::new(dir.clone(), Limits::default(), cerrado(), None, Some(memoria.clone())).await.unwrap();
+        let h = handle(c.add(c.mirar(&t).await.unwrap(), texto(&dir)).await.unwrap());
+        hasta("comprobado", || h.snapshot().finished).await;
+        // Escribir en /dev/full siempre contesta que no queda sitio.
+        std::os::unix::fs::symlink("/dev/full", memoria.join("session.json.tmp")).unwrap();
+        c.pause(&h.inner).await;
+        c.parar().await;
+        assert_eq!(preparar_memoria(&memoria, false), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn sin_el_adaptador_de_la_vpn_no_hay_red() {
         assert!(hay_vpn(""));

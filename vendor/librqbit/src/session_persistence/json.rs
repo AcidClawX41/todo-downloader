@@ -39,6 +39,31 @@ impl std::fmt::Debug for JsonSessionPersistenceStore {
     }
 }
 
+/// Todo Downloader: escribe aparte y cambia uno por otro cuando ya está todo en el
+/// disco. Sin esperar a que acabe, un disco lleno no se notaba y se cambiaba el
+/// bueno por uno cortado: se perdía la lista entera.
+async fn write_replacing(filename: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let mut tmp_filename = filename.as_os_str().to_owned();
+    tmp_filename.push(".tmp");
+    let write = async {
+        let mut tmp = tokio::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp_filename)
+            .await?;
+        tmp.write_all(bytes).await?;
+        tmp.flush().await?;
+        tmp.sync_all().await
+    };
+    write
+        .await
+        .with_context(|| format!("error writing {tmp_filename:?}"))?;
+    tokio::fs::rename(&tmp_filename, filename)
+        .await
+        .with_context(|| format!("error renaming {tmp_filename:?} to {filename:?}"))
+}
+
 impl JsonSessionPersistenceStore {
     pub async fn new(output_folder: PathBuf, spawner: BlockingSpawner) -> anyhow::Result<Self> {
         let db_filename = output_folder.join("session.json");
@@ -87,28 +112,9 @@ impl JsonSessionPersistenceStore {
     async fn flush(&self) -> anyhow::Result<()> {
         // we don't need the write lock technically, but we need to stop concurrent modifications
         let db_content = self.db_content.write().await;
-        let tmp_filename = format!("{}.tmp", self.db_filename.to_str().unwrap());
-        let mut tmp = tokio::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp_filename)
-            .await
-            .with_context(|| format!("error opening {tmp_filename:?}"))?;
-        trace!(?tmp_filename, "opened temp file");
-
         let mut buf = Vec::new();
         serde_json::to_writer(&mut buf, &*db_content).context("error serializing")?;
-
-        trace!(?tmp_filename, "serialized DB as JSON");
-        tmp.write_all(&buf)
-            .await
-            .with_context(|| format!("error writing {tmp_filename:?}"))?;
-        trace!(?tmp_filename, "wrote to temp file");
-
-        tokio::fs::rename(&tmp_filename, &self.db_filename)
-            .await
-            .context("error renaming persistence file")?;
+        write_replacing(&self.db_filename, &buf).await?;
         trace!(filename=?self.db_filename, "wrote persistence");
         Ok(())
     }
@@ -159,22 +165,7 @@ impl JsonSessionPersistenceStore {
 
         if write_torrent_file && !torrent_bytes.is_empty() {
             let torrent_bytes_file = self.torrent_bytes_filename(&torrent.info_hash());
-            match tokio::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&torrent_bytes_file)
-                .await
-            {
-                Ok(mut f) => {
-                    if let Err(e) = f.write_all(&torrent_bytes).await {
-                        warn!(error=?e, file=?torrent_bytes_file, "error writing torrent bytes")
-                    }
-                }
-                Err(e) => {
-                    warn!(error=?e, file=?torrent_bytes_file, "error opening torrent bytes file")
-                }
-            }
+            write_replacing(&torrent_bytes_file, &torrent_bytes).await?;
         }
 
         self.db_content.write().await.torrents.insert(id, st);
@@ -217,20 +208,7 @@ impl BitVFactory for JsonSessionPersistenceStore {
     ) -> anyhow::Result<Box<dyn BitV>> {
         let h = self.to_hash(id).await?;
         let filename = self.bitv_filename(&h);
-        let tmp_filename = format!("{}.tmp", filename.to_str().context("bug")?);
-        let mut dst = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_filename)
-            .await
-            .with_context(|| format!("error opening {filename:?}"))?;
-        tokio::io::copy(&mut b.as_raw_slice(), &mut dst)
-            .await
-            .context("error writing bitslice to {filename:?}")?;
-        tokio::fs::rename(&tmp_filename, &filename)
-            .await
-            .with_context(|| format!("error renaming {tmp_filename:?} to {filename:?}"))?;
+        write_replacing(&filename, b.as_raw_slice()).await?;
         trace!(?filename, "stored initial check bitfield");
         Ok(DiskBackedBitV::new(filename.clone(), self.spawner.clone())
             .await

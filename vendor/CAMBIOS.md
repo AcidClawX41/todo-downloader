@@ -41,8 +41,11 @@ ver `LICENSE` en cada una), con estos cambios. En el código llevan el comentari
 13. Lo bajado se apuntaba cada 16 MB, y ni al pausar ni al cerrar: a la vez
     siguiente se volvía a bajar. Ahora también al pausar y cada cinco
     segundos.
+14. La lista de torrents, el `.torrent` y lo bajado se escriben aparte y se
+    espera a que acaben antes de cambiarlos por los de antes. Con el disco
+    lleno quedaban cortados y se perdía la lista entera.
 
 Se han quitado `src/http_api`, `src/tests`, los ejemplos y la interfaz web, que
 la aplicación no usa.
 
-Para actualizar: copiar la versión nueva y volver a aplicar los 13.
+Para actualizar: copiar la versión nueva y volver a aplicar los 14.
