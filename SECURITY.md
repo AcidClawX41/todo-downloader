@@ -127,9 +127,13 @@ This leaves a small, bounded exposure — the credentials are on disk for the se
 
 **User control over subprocesses**: Pause sets a cancellation flag that native HTTP downloads check between chunks and that engine subprocesses are polled against every 150 ms; on cancellation the **entire process tree** is terminated. The tree matters: yt-dlp and gallery-dl ship as PyInstaller "onefile" bundles, so the process you spawn is a bootloader that runs the real Python interpreter in a *grandchild*. Terminating only the bootloader leaves that grandchild orphaned and still downloading — which is exactly what happened before v1.1.0, where the flag was honoured by native downloads only. On Windows the whole tree is killed via `taskkill /T`; on Linux and macOS each engine is spawned in its own process group (`process_group(0)`) and cancellation signals the entire group (SIGKILL to `-pid`), so the Python grandchild is reached on every platform. Not a privilege or disclosure issue, but a loss of user control and a violation of the resource bounds claimed above.
 
+**Disk tab**: scanning only reads. What you tick is moved to the Recycle Bin after a confirmation; the application has no permanent delete. Windows, installed programs, other mounted systems and your main folders cannot be ticked, and each path is resolved and checked again right before moving it. The optional *deep scan* starts a second copy of the program as administrator, after the Windows prompt: it opens the volume for reading, writes the file list to a new temporary file for the first copy and exits. The main program is never elevated.
+
+**Router port (UPnP)**: off by default. When on, the application asks the router on your own network to forward one port, says what it answered, and removes it on exit. It is not asked when a VPN adapter is selected.
+
 ## What this application does NOT do
 
-No telemetry, no analytics. It does not execute downloaded content, does not update itself, touches the Windows registry only if you ask it to handle magnet links, and does not require administrator privileges. The local receiver listens on 127.0.0.1 only and can be disabled. The only ports open to the network are those of Torrent and eMule, while in use: Torrent has a switch to refuse incoming connections, and with a proxy neither opens one.
+No telemetry, no analytics. It does not execute downloaded content, does not update itself, touches the Windows registry only if you ask it to handle magnet links or to add its entry to the right-click menu, and does not require administrator privileges. The one optional exception is the *deep scan* of the Disk tab, described above. The local receiver listens on 127.0.0.1 only and can be disabled. The only ports open to the network are those of Torrent and eMule, while in use: Torrent has a switch to refuse incoming connections, and with a proxy neither opens one.
 
 ## Known limitations
 
