@@ -705,6 +705,7 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
 
         // ---------- BitTorrent ----------
         "nav.torrents" => entry!("Torrent", "Torrent"),
+        "nav.disk" => entry!("Disco", "Disk"),
         "torrent.title" => entry!("Descargas por Torrent", "Torrent downloads"),
         "torrent.subtitle" => entry!(
             "Pega un enlace magnet o un archivo .torrent. Sin anuncios, sin otro programa que instalar.",

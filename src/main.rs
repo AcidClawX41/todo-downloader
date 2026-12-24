@@ -24,6 +24,8 @@ mod cola;
 mod control;
 mod control_ui;
 mod cookies;
+mod disco;
+mod disco_ui;
 mod ehentai;
 mod ehentai_red;
 mod gallery;
@@ -256,6 +258,12 @@ fn MUTED() -> Color32 {
 }
 
 fn main() -> eframe::Result<()> {
+    if disco::profundo::ayudante() {
+        return Ok(());
+    }
+    if let Some(ruta) = disco::clic_derecho::pedida() {
+        return disco_ui::ventana_suelta(ruta);
+    }
     // Enlace recibido por línea de comandos: al pulsar un magnet en el
     // navegador, Windows lanza el programa con la URL como argumento.
     // También acepta una ruta a un .torrent (arrastrar sobre el ejecutable).
@@ -1748,6 +1756,7 @@ enum View {
     Kemono,
     Torrents,
     Emule,
+    Disco,
     Support,
     Done,
     Failed,
@@ -3097,6 +3106,7 @@ struct App {
     next_torrent_id: u64,
     torrent_ui: torrents_ui::Estado,
     emule: emule_ui::Estado,
+    disco: disco_ui::Estado,
     /// Ancla del desplazamiento automático con el botón central del ratón
     autoscroll: Option<egui::Pos2>,
     /// Textura del fondo personalizado y ruta con la que se cargó
@@ -3448,6 +3458,7 @@ impl App {
             torrents: Vec::new(),
             next_torrent_id: 0,
             torrent_ui: Default::default(),
+            disco: Default::default(),
             emule: Default::default(),
             autoscroll: None,
             bg_texture: None,
@@ -14798,7 +14809,7 @@ fn nav_item(ui: &mut egui::Ui, selected: bool, icon: &str, label: &str, badge: u
         .wrap_mode(egui::TextWrapMode::Truncate)
         .fill(if selected { ACCENT().gamma_multiply(0.25) } else { Color32::TRANSPARENT })
         .rounding(Rounding::same(8.0))
-        .min_size(egui::vec2(176.0, 34.0));
+        .min_size(egui::vec2(176.0, ui.spacing().interact_size.y));
     let resp = ui.add(btn);
     gloss_paint(ui, &resp);
     resp.clicked()
@@ -15013,8 +15024,13 @@ impl eframe::App for App {
                                 ui.label(RichText::new("Downloader").size(16.0).strong().color(CYAN()));
                             });
                         });
-                        ui.add_space(16.0);
+                        ui.add_space(12.0);
 
+                        // Las 13 entradas se aprietan antes que esconder Ajustes.
+                        let paso = ((ui.available_height() - 14.0) / 13.0).clamp(29.0, 42.0);
+                        ui.spacing_mut().interact_size.y = (paso - 1.0).min(34.0);
+                        ui.spacing_mut().button_padding.y = 2.0;
+                        ui.spacing_mut().item_spacing.y = paso - ui.spacing().interact_size.y;
                         if nav_item(ui, self.view == View::Downloads, "📥", t(lang, "nav.downloads"), n_queue + n_active) {
                             self.view = View::Downloads;
                         }
@@ -15038,6 +15054,9 @@ impl eframe::App for App {
                         }
                         if nav_item(ui, self.view == View::Emule, "🐴", "eMule", self.emule.bajando()) {
                             self.view = View::Emule;
+                        }
+                        if nav_item(ui, self.view == View::Disco, "💾", t(lang, "nav.disk"), 0) {
+                            self.view = View::Disco;
                         }
                         if nav_item(ui, self.view == View::Done, "✅", t(lang, "nav.completed"), n_done) {
                             self.view = View::Done;
@@ -15126,6 +15145,11 @@ impl eframe::App for App {
                             .show(ui, |ui| self.support_ui(ui));
                     }
                     View::Emule => self.emule_ui(ui),
+                    View::Disco => {
+                        if let Some(t) = self.disco.ui(ui) {
+                            self.toast(t);
+                        }
+                    }
                     View::Torrents => {
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
@@ -15255,7 +15279,7 @@ impl App {
                     }
                 }
                 View::Settings | View::Profile | View::Capture | View::Torrents | View::Booru
-                | View::Kemono | View::Artistas | View::Support | View::Emule => {}
+                | View::Kemono | View::Artistas | View::Support | View::Emule | View::Disco => {}
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Suelta sobre la foto, la casilla necesita borde y letra clara.
@@ -15306,7 +15330,7 @@ impl App {
                 View::Done => r.status == Status::Done,
                 View::Failed => matches!(r.status, Status::Error(_)),
                 View::Settings | View::Profile | View::Capture | View::Torrents | View::Booru
-                | View::Kemono | View::Artistas | View::Support | View::Emule => false,
+                | View::Kemono | View::Artistas | View::Support | View::Emule | View::Disco => false,
             })
             .filter(|(_, r)| {
                 search.is_empty()
@@ -18801,7 +18825,7 @@ mod tests {
         assert!(fuentes.len() >= 3, "egui trae sus fuentes");
         let es_cjk = |c: char| matches!(c as u32, 0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF);
         let mut faltan = std::collections::BTreeSet::new();
-        for (nombre, texto) in [("i18n.rs", include_str!("i18n.rs")), ("main.rs", include_str!("main.rs"))] {
+        for (nombre, texto) in [("i18n.rs", include_str!("i18n.rs")), ("disco_ui.rs", include_str!("disco_ui.rs")), ("main.rs", include_str!("main.rs"))] {
             // Solo el código de la aplicación: las pruebas no se pintan.
             let codigo = texto.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(texto);
             for (n, linea) in codigo.lines().enumerate() {
