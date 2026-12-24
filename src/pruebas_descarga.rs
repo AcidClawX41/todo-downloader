@@ -399,3 +399,72 @@ fn los_nombres_que_engañan_o_que_windows_reserva() {
     assert_eq!(sanitize_conservando_ext("¿Qué es esto...?", 150), "¿Qué es esto");
     assert_eq!(sanitize_conservando_ext("a.tar.gz", 150), "a.tar.gz");
 }
+
+/// Dos filas con el mismo nombre en la misma carpeta escribían a la vez en el
+/// mismo `.part`: salía un archivo hecho de trozos de los dos.
+#[test]
+fn dos_a_la_vez_no_escriben_en_el_mismo_archivo() {
+    let c = Caso::nuevo("dos-nombres");
+    let fila = |id: u64, nombre: &str, dir: &str, estado: Status| {
+        let mut r = Row::de_fila(cola::Fila {
+            id,
+            orden: id as i64,
+            nombre: nombre.into(),
+            url: format!("https://ejemplo.org/{id}"),
+            pagina: String::new(),
+            autor: String::new(),
+            motor: "http".into(),
+            bytes: 0,
+            bajado: 0,
+            estado: cola::Estado::EnCola,
+            error: String::new(),
+            error_completo: String::new(),
+            portada: String::new(),
+            cookie: String::new(),
+            num_en_post: 0,
+            audio: String::new(),
+            carpeta: c.0.join(dir).to_string_lossy().into_owned(),
+            calidad: String::new(),
+            titulo: String::new(),
+        })
+        .unwrap();
+        r.status = estado;
+        r
+    };
+    let de = |r: &Row| r.dir.clone().unwrap();
+    let mut filas = vec![
+        fila(1, "Foto.jpg", "", Status::Downloading),
+        fila(2, "foto.jpg", "", Status::Queued),
+        fila(3, "foto.jpg", "otra", Status::Queued),
+        fila(4, "foto (2).jpg", "", Status::Paused),
+    ];
+    // La (2) es de otra fila, y la (3) ya está en la carpeta.
+    std::fs::write(c.0.join("foto (3).jpg"), "x").unwrap();
+    assert_eq!(nombre_que_choca(&filas, 1, de).as_deref(), Some("foto (4).jpg"));
+    assert_eq!(nombre_que_choca(&filas, 2, de), None);
+    // Si la otra no está bajando, el archivo es suyo y se sigue por donde iba.
+    filas[0].status = Status::Paused;
+    assert_eq!(nombre_que_choca(&filas, 1, de), None);
+    // La etiqueta de una galería no es un archivo.
+    filas[0].status = Status::Waiting;
+    filas[1].engine = Engine::GalleryDl;
+    assert_eq!(nombre_que_choca(&filas, 1, de), None);
+}
+
+/// El mismo enlace en 1080p y en 720p: el segundo se baja como «código (2)» y al
+/// acabar también se llama como el vídeo.
+#[test]
+fn en_otra_calidad_tambien_acaba_con_el_titulo() {
+    let c = Caso::nuevo("calidades");
+    let sp = DlSpec { entrega: c.0.clone(), ..spec("https://ejemplo.org/v", c.0.clone(), 1) };
+    let (tx, mut rx) = unbounded_channel();
+    let r = ExecOutcome { ok: true, stderr: String::new(), killed: false, archivos: 0, ext: "mp4".into(), titulo: "Un vídeo".into() };
+    for (n, queda) in [("", "Un vídeo.mp4"), (" (2)", "Un vídeo (2).mp4")] {
+        let stem = short_hash(&sp.url) + n;
+        std::fs::write(c.0.join(format!("{stem}.mp4")), n).unwrap();
+        entregar_video(&sp, &c.0, &stem, &stem, &r, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Ev::Renamed(_, x)) if x == queda));
+        assert_eq!(std::fs::read_to_string(c.0.join(queda)).unwrap(), n);
+        let _ = rx.try_recv();
+    }
+}

@@ -776,6 +776,21 @@ impl Row {
     }
 }
 
+/// Otro nombre para la fila `i`, si ahora mismo hay otra bajando a ese mismo
+/// archivo: las dos escribirían en el mismo `.part`. Pasa con las capturas, que
+/// ponen el autor y el número de la publicación, y con un vídeo en dos calidades.
+fn nombre_que_choca(filas: &[Row], i: usize, dir_de: impl Fn(&Row) -> PathBuf) -> Option<String> {
+    let f = &filas[i];
+    if matches!(f.engine, Engine::GalleryDl | Engine::Cyberdrop) {
+        return None;
+    }
+    let dir = dir_de(f);
+    let otra = |r: &Row, n: &str| r.id != f.id && r.filename.eq_ignore_ascii_case(n) && dir_de(r) == dir;
+    filas.iter().any(|r| r.status.is_active() && otra(r, &f.filename)).then(|| {
+        numerar(&f.filename, |n| n == f.filename || filas.iter().any(|r| otra(r, n)) || dir.join(n).exists())
+    })
+}
+
 /// ¿El fallo es de la CARPETA (disco lleno, unidad que no está, sin permiso) y
 /// no de la descarga? Entonces reintentar tiene que ir a la carpeta que haya
 /// ahora en Ajustes, que es lo que se cambia para arreglarlo.
@@ -4702,7 +4717,12 @@ impl App {
             Engine::GalleryDl => {
                 format!("{stem} {}", i18n::t(self.settings.lang, "label.gallery"))
             }
-            Engine::YtDlp => format!("{stem}.{}", calidad.ext()),
+            // El mismo vídeo en otra calidad se llama igual, y yt-dlp lo daría
+            // por bajado.
+            Engine::YtDlp => {
+                let carpeta = self.dir_de_alta(folder_author);
+                numerar(&format!("{stem}.{}", calidad.ext()), |n| self.nombre_en_cola(&carpeta, n))
+            }
             // Se resuelve al iniciar; el nombre real llega con cada archivo.
             Engine::FileHost => format!("{} ({})", stem, hosters::host_name(url)),
             Engine::Cyberdrop => format!("{stem} (cyberdrop-dl)"),
@@ -5049,6 +5069,9 @@ impl App {
             && nube::dentro(&dir, &self.nubes))
         .then(|| Self::en_curso(&dir, &self.rows[i]));
 
+        if let Some(n) = nombre_que_choca(&self.rows, i, |r| self.dir_de(r)) {
+            self.rows[i].filename = n;
+        }
         let row = &mut self.rows[i];
         row.cancel = Arc::new(AtomicBool::new(false));
         row.status = Status::Waiting;
@@ -10819,7 +10842,9 @@ async fn ytdlp_exec_js(
 fn entregar_video(spec: &DlSpec, dir: &std::path::Path, stem: &str, trabajo: &str, r: &ExecOutcome, tx: &UnboundedSender<Ev>) {
     let ext = if r.ext.is_empty() { spec.calidad.ext() } else { &r.ext };
     let de = dir.join(format!("{trabajo}.{ext}"));
-    let nombre = if stem == short_hash(&spec.url) && !r.titulo.trim().is_empty() {
+    // «1a2b3c4d», o «1a2b3c4d (2)» si el mismo está también en otra calidad.
+    let es_codigo = stem.strip_prefix(&short_hash(&spec.url)).is_some_and(|x| x.is_empty() || x.starts_with(" ("));
+    let nombre = if es_codigo && !r.titulo.trim().is_empty() {
         // Un vídeo puede haber quedado en cualquiera de los contenedores; el
         // sonido solo choca con el de su formato.
         let otras: &[&str] = if spec.calidad.es_audio() { &[] } else { &["mp4", "mkv", "webm"] };
