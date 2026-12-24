@@ -579,9 +579,14 @@ impl App {
         self.cristal(ui, Margin::symmetric(16.0, 12.0), |app, ui| {
             ui.set_width(ui.available_width().min(880.0));
             ui.horizontal(|ui| {
-                let name: String = h.display_name().chars().take(72).collect();
-                ui.label(RichText::new(name).size(14.0).color(TEXT()).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| app.torrent_botones(ui, h, &snap));
+                // Los botones primero: el nombre se queda con lo que sobre, y si
+                // no cabe acaba en puntos suspensivos y entero al pasar el ratón.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    app.torrent_botones(ui, h, &snap);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(h.display_name()).size(14.0).color(TEXT()).strong()).truncate());
+                    });
+                });
             });
             ui.add_space(6.0);
             ui.add(
@@ -777,7 +782,7 @@ impl App {
         let detras = self.torrent_ui.elegir.len();
         let mut abierta = true;
         let mut empezar = false;
-        egui::Window::new(msg_lang("Elegir archivos", "Choose files")).collapsible(false).open(&mut abierta).default_width(620.0).show(ctx, |ui| {
+        egui::Window::new(msg_lang("Elegir archivos", "Choose files")).collapsible(false).open(&mut abierta).default_width(620.0).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center()).show(ctx, |ui| {
             ui.label(RichText::new(&c.nombre).strong());
             if detras > 0 {
                 ui.label(RichText::new(i18n::torrent_detras(detras)).size(12.0).color(MUTED()));

@@ -224,6 +224,8 @@ impl App {
         egui::Window::new(t(lang, "add.title"))
             .open(&mut abierta)
             .default_size([600.0, 420.0])
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.screen_rect().center())
             .collapsible(false)
             .show(ctx, |ui| {
                 ui.label(RichText::new(t(lang, "add.hint")).color(MUTED()));
