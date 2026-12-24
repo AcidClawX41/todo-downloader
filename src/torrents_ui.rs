@@ -702,7 +702,7 @@ impl App {
                 )),
             }
         }
-        if ui.small_button("📁").on_hover_text(msg_lang("Abrir la carpeta", "Open the folder")).clicked() {
+        if ui.small_button("🗀").on_hover_text(msg_lang("Abrir la carpeta", "Open the folder")).clicked() {
             let _ = open::that(h.inner.output_folder());
         }
         // Con error también está parado: sin ▶ no había forma de seguir.

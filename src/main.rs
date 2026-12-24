@@ -14489,6 +14489,14 @@ fn fuentes_de_la_app(del_sistema: Vec<Vec<u8>>) -> egui::FontDefinitions {
         .entry(egui::FontFamily::Proportional)
         .or_default()
         .push("Hack".to_owned());
+    // Los dibujos, primero de `emoji-icon-font`: los de NotoEmoji salen torcidos
+    // y pequeños. Queda detrás para los que solo tiene ella.
+    for v in fonts.families.values_mut() {
+        let sitio = |v: &[String], n: &str| v.iter().position(|x| x == n);
+        if let (Some(noto), Some(iconos)) = (sitio(v, "NotoEmoji-Regular"), sitio(v, "emoji-icon-font")) {
+            v.swap(noto, iconos);
+        }
+    }
     for (i, data) in del_sistema.into_iter().enumerate() {
         let nombre = format!("sistema{i}");
         fonts.font_data.insert(nombre.clone(), egui::FontData::from_owned(data));
@@ -15292,7 +15300,7 @@ impl eframe::App for App {
                         if nav_item(ui, self.view == View::Booru, "🖼", t(lang, "nav.booru"), self.booru_posts.len()) {
                             self.view = View::Booru;
                         }
-                        if nav_item(ui, self.view == View::Kemono, "📂", t(lang, "nav.kemono"), self.kemono_resultados.len()) {
+                        if nav_item(ui, self.view == View::Kemono, "🗁", t(lang, "nav.kemono"), self.kemono_resultados.len()) {
                             self.view = View::Kemono;
                         }
                         if nav_item(ui, self.view == View::Torrents, "🌀", t(lang, "nav.torrents"), self.torrents.len()) {
@@ -15785,7 +15793,7 @@ impl App {
                                         }
                                     }
                                     Status::Done => {
-                                        if ui.small_button("📁").on_hover_text(t(lang, "tip.open_folder")).clicked() {
+                                        if ui.small_button("🗀").on_hover_text(t(lang, "tip.open_folder")).clicked() {
                                             actions.push((i, RowAction::OpenDir));
                                         }
                                     }

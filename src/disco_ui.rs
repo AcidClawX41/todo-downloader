@@ -486,7 +486,7 @@ impl Estado {
             ui.add_space(8.0);
         }
         ui.horizontal(|ui| {
-            if soft_button(ui, msg_lang("📁 Elegir una carpeta…", "📁 Choose a folder…")).clicked() {
+            if soft_button(ui, msg_lang("🗀 Elegir una carpeta…", "🗀 Choose a folder…")).clicked() {
                 if let Some(d) = rfd::FileDialog::new().pick_folder() {
                     pide = Some((d, false));
                 }

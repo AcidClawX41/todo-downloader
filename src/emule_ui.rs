@@ -506,7 +506,7 @@ impl App {
             ui.ctx().copy_text(emule::enlace_de(&v.nombre, v.bytes, &v.hash));
             self.toast(msg_lang("Enlaces copiados.", "Links copied."));
         }
-        if ui.small_button("📁").on_hover_text(msg_lang("Abrir la carpeta", "Open the folder")).clicked() {
+        if ui.small_button("🗀").on_hover_text(msg_lang("Abrir la carpeta", "Open the folder")).clicked() {
             if let Some(d) = v.ruta.parent() {
                 let _ = open::that(d);
             }

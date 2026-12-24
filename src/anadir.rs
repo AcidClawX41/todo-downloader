@@ -331,7 +331,7 @@ impl App {
         let ruta = v.carpeta.as_ref().map_or_else(|| self.settings.dest.clone(), |c| c.display().to_string());
         ui.add(egui::Label::new(RichText::new(&ruta).color(TEXT())).truncate()).on_hover_text(&ruta);
         ui.horizontal_wrapped(|ui| {
-            if soft_button(ui, msg_lang("📁 Elegir carpeta…", "📁 Choose folder…")).clicked() {
+            if soft_button(ui, msg_lang("🗀 Elegir carpeta…", "🗀 Choose folder…")).clicked() {
                 if let Some(d) = rfd::FileDialog::new().set_directory(&ruta).pick_folder() {
                     v.carpeta = Some(d);
                 }
