@@ -468,3 +468,28 @@ fn en_otra_calidad_tambien_acaba_con_el_titulo() {
         let _ = rx.try_recv();
     }
 }
+
+/// Un fallo del disco se dice enseguida: esperar a que otro tramo acabe no hace
+/// sitio. Aquí el disco es un archivo en memoria sellado, que no deja escribir.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn con_un_fallo_del_disco_no_se_insiste() {
+    use std::os::fd::FromRawFd;
+    let c = Caso::nuevo("disco");
+    let n = 17u64 << 20;
+    let d = datos(n as usize, 1);
+    let url = servir(move |p, s| dar(s, &p, &d, "a", usize::MAX));
+    let sp = spec(&format!("{url}/x.zip"), c.0.join("x.zip"), 4);
+    let part = c.0.join("x.zip.part");
+    // SAFETY: el nombre acaba en cero y el descriptor es nuevo: lo cierra `File`.
+    let fd = unsafe { libc::memfd_create(c"td".as_ptr(), libc::MFD_ALLOW_SEALING) };
+    let mem = unsafe { std::fs::File::from_raw_fd(fd) };
+    mem.set_len(n).unwrap();
+    assert_eq!(unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_WRITE) }, 0);
+    std::os::unix::fs::symlink(format!("/proc/self/fd/{fd}"), &part).unwrap();
+    std::fs::write(ruta_estado(&part), serializar_estado(n, &repartir(n, 4))).unwrap();
+    let t = Instant::now();
+    let e = insistir(&sp, 1).await.unwrap_err();
+    assert!(e.contains("(os error 1)"), "{e}");
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+}

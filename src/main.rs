@@ -794,14 +794,21 @@ fn nombre_que_choca(filas: &[Row], i: usize, dir_de: impl Fn(&Row) -> PathBuf) -
 /// ¿El fallo es de la CARPETA (disco lleno, unidad que no está, sin permiso) y
 /// no de la descarga? Entonces reintentar tiene que ir a la carpeta que haya
 /// ahora en Ajustes, que es lo que se cambia para arreglarlo.
-fn fallo_de_carpeta(error: &str) -> bool {
+/// Dice cuál: el sistema lo cuenta en inglés y con un número.
+fn fallo_de_carpeta(error: &str) -> Option<&'static str> {
     // Códigos del sistema tal y como los escribe Rust: «(os error 28)». No
     // cambian con el idioma, y los de red son otros.
     #[cfg(windows)]
-    const CODIGOS: &[u32] = &[2, 3, 5, 19, 21, 39, 112]; // no existe, sin permiso, protegido, sin unidad, lleno
+    const CODIGOS: [&[u32]; 4] = [&[39, 112], &[5], &[19], &[2, 3, 21]];
     #[cfg(not(windows))]
-    const CODIGOS: &[u32] = &[2, 13, 20, 28, 30, 122]; // no existe, sin permiso, no es carpeta, lleno, solo lectura, cuota
-    CODIGOS.iter().any(|c| error.contains(&format!("(os error {c})")))
+    const CODIGOS: [&[u32]; 4] = [&[28, 122], &[13], &[30], &[2, 20]];
+    let cual = CODIGOS.iter().position(|v| v.iter().any(|c| error.contains(&format!("(os error {c})"))))?;
+    Some(match cual {
+        0 => msg_lang("No queda sitio en el disco", "The disk is full"),
+        1 => msg_lang("Sin permiso para escribir en la carpeta", "No permission to write to the folder"),
+        2 => msg_lang("El disco es de solo lectura", "The disk is read-only"),
+        _ => msg_lang("No se encuentra la carpeta", "The folder cannot be found"),
+    })
 }
 
 /// Un archivo resuelto por un hoster, para expandir la fila origen en varias
@@ -5227,7 +5234,10 @@ impl App {
                     if let Some(i) = self.idx(id) {
                         self.rows[i].status = st;
                         if let Status::Error(e) = &self.rows[i].status {
-                            if fallo_de_carpeta(e) || fallo_de_carpeta(&self.rows[i].error_full) {
+                            if let Some(que) = fallo_de_carpeta(e).or_else(|| fallo_de_carpeta(&self.rows[i].error_full)) {
+                                let entero = if self.rows[i].error_full.is_empty() { e.clone() } else { self.rows[i].error_full.clone() };
+                                self.rows[i].error_full = format!("{que}\n\n{entero}");
+                                self.rows[i].status = Status::Error(que.into());
                                 self.rows[i].dir = None;
                             }
                         }
@@ -10112,6 +10122,8 @@ async fn descarga_troceada(
                 {
                     Ok(true) => return Ok(true),
                     Ok(false) => None,
+                    // El disco no se arregla insistiendo.
+                    Err(e) if e.is::<std::io::Error>() => return Err(e),
                     Err(e) if e.is::<Cambiado>() => {
                         cambiado.store(true, Ordering::Relaxed);
                         return Err(e);
