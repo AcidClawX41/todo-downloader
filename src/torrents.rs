@@ -629,7 +629,14 @@ impl Client {
     }
 
     pub async fn elegir_archivos(&self, h: &Arc<ManagedTorrent>, elegidos: Vec<usize>) -> anyhow::Result<()> {
-        self.session.update_only_files(h, &elegidos.into_iter().collect()).await
+        let entero = |h: &ManagedTorrent| h.stats().finished;
+        let parado = entero(h) && h.is_paused();
+        self.session.update_only_files(h, &elegidos.into_iter().collect()).await?;
+        // Pararse al estar entero no es una pausa: si se le piden más, a por ellos.
+        if parado && !entero(h) {
+            self.resume(h).await;
+        }
+        Ok(())
     }
 
     pub async fn pause(&self, h: &Arc<ManagedTorrent>) {
@@ -1652,6 +1659,42 @@ mod tests {
         let h = handle(c.add(c.mirar(&t).await.unwrap(), texto(&dir)).await.unwrap());
         assert_eq!(h.magnet(), None);
         c.parar().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ya entero y compartiendo, se piden más archivos: se reconecta y se bajan.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn entero_y_se_piden_mas_archivos() {
+        let dir = carpeta("mas");
+        let o = dir.join("o");
+        std::fs::create_dir_all(&o).unwrap();
+        for i in 0..3 {
+            std::fs::write(o.join(format!("{i}.bin")), datos(500_000, i)).unwrap();
+        }
+        let (a, t) = semilla(&dir, &o, Limits::default()).await;
+        let b = cliente(&dir, Limits::default(), cerrado(), None).await;
+        let mut c = de(&b, &t, &a).await;
+        c.archivos.iter_mut().for_each(|a| a.elegido = a.nombre == "1.bin");
+        let h = handle(b.add(c, texto(&dir.join("b"))).await.unwrap());
+        hasta("el primero", || h.snapshot().finished).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let n = |n: &str| h.archivos().iter().find(|a| a.nombre == n).unwrap().n;
+        b.elegir_archivos(&h.inner, vec![n("0.bin"), n("1.bin")]).await.unwrap();
+        assert!(!h.snapshot().finished);
+        hasta("el segundo", || h.snapshot().finished).await;
+        // Parado por estar entero, igual: había que darse cuenta y pulsar ▶.
+        b.pause(&h.inner).await;
+        b.elegir_archivos(&h.inner, vec![0, 1, 2]).await.unwrap();
+        hasta("todos", || h.snapshot().finished).await;
+        // Pedir menos no lo pone en marcha.
+        b.pause(&h.inner).await;
+        b.elegir_archivos(&h.inner, vec![0]).await.unwrap();
+        assert!(h.snapshot().state == State::Paused && h.snapshot().finished);
+        for i in 0..3 {
+            assert!(std::fs::read(dir.join(format!("b/{i}.bin"))).unwrap() == datos(500_000, i), "{i}");
+        }
+        a.parar().await;
+        b.parar().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
