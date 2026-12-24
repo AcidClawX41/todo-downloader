@@ -31,6 +31,11 @@ from which country. It asks the servers and Kad, the network that needs none.
 
 ![Two eMule downloads with the country, program and speed of who sends them](docs/media/demo-emule-download.gif)
 
+**What fills your drive.** Folders, a map where each file is as big as the space it
+takes, and the biggest files, hidden ones too. What you tick goes to the Recycle Bin.
+
+![Look at a folder by list and by map, find the big hidden files, and move them to the Recycle Bin](docs/media/demo-disk.gif)
+
 **A shared folder, whole.** MediaFire, Google Drive, Dropbox, GoFile and four more:
 paste the link and each file is one row, with its real name and in its subfolder.
 
