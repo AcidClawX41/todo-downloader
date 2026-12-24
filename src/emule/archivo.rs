@@ -308,7 +308,7 @@ impl Archivo {
 
     /// Lo cierra hasta que vuelva a hacer falta: abierto, Windows no deja mover su
     /// carpeta ni quitar el disco.
-    pub fn soltar(&mut self) {
+    pub fn cerrar(&mut self) {
         self.f = None;
     }
 

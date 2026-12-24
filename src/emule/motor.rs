@@ -437,7 +437,7 @@ impl Motor {
         }
         self.router(false);
         self.guardar();
-        self.d().bajadas.values_mut().for_each(|b| b.a.soltar());
+        self.d().bajadas.values_mut().for_each(|b| b.a.cerrar());
     }
 
     pub fn anadir(&self, e: &super::Enlace, carpeta: &Path) -> bool {
@@ -707,7 +707,7 @@ async fn cada_segundo(m: Arc<Motor>) {
                 b.antes = (b.bajado, b.a.ficha.subido);
                 b.quieto = if baja + sube == 0 { b.quieto.saturating_add(1) } else { 0 };
                 if b.quieto > 10 || b.a.ficha.pausada {
-                    b.a.soltar();
+                    b.a.cerrar();
                 }
                 b.v_baja = b.v_baja * 0.7 + baja as f64 * 0.3;
                 b.v_sube = b.v_sube * 0.7 + sube as f64 * 0.3;
