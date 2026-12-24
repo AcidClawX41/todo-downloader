@@ -149,11 +149,26 @@ impl TorrentMetadata {
         torrent_bytes: Bytes,
         info_bytes: Bytes,
     ) -> anyhow::Result<Self> {
+        // Todo Downloader: con nombres que se puedan guardar en este equipo. Los de relleno
+        // no se guardan, y se llaman todos igual.
+        let mut names = crate::safe_names::safe_paths(
+            info.iter_file_details()
+                .filter(|f| !f.attrs().padding)
+                .map(|f| f.filename.iter_components().collect()),
+            cfg!(windows),
+            cfg!(any(windows, target_os = "macos")),
+        )
+        .into_iter();
         let file_infos = info
             .iter_file_details_ext()
             .map(|fd| {
+                let name = if fd.details.attrs().padding {
+                    None
+                } else {
+                    names.next()
+                };
                 Ok::<_, anyhow::Error>(FileInfo {
-                    relative_filename: fd.details.filename.to_pathbuf(),
+                    relative_filename: name.unwrap_or_else(|| fd.details.filename.to_pathbuf()),
                     offset_in_torrent: fd.offset,
                     piece_range: fd.pieces,
                     len: fd.details.len,

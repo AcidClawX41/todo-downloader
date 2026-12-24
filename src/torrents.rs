@@ -1468,6 +1468,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Quien hace el torrent no sabe dónde se va a bajar. Con «¿Qué?: final.mkv»
+    /// Windows decía que el nombre no vale y no se podía bajar nada.
+    #[test]
+    fn los_nombres_que_windows_no_admite() {
+        let v = |v: &[&str], windows| {
+            let v = v.iter().map(|r| r.split('/').map(Into::into).collect::<Vec<std::borrow::Cow<str>>>());
+            librqbit::safe_names::safe_paths(v, windows, windows).into_iter().map(|r| texto(&r)).collect::<Vec<_>>()
+        };
+        for (n, sale) in [
+            ("Qué?: \"final\" <1|2>*.mkv", "Qué__ _final_ _1_2__.mkv"),
+            ("C:fuera.exe", "C_fuera.exe"),
+            ("a\\b.txt", "a_b.txt"),
+            ("con", "_con"),
+            ("Aux .txt", "_Aux .txt"),
+            ("NUL.tar.gz", "_NUL.tar.gz"),
+            ("COM1.log", "_COM1.log"),
+            ("COM10.log", "COM10.log"),
+            ("Consejos.txt", "Consejos.txt"),
+            ("fin... ", "fin"),
+            (". .", "_"),
+            ("Vol. 1. /x.txt", "Vol. 1/x.txt"),
+            ("dos\tlíneas\n.txt", "dos_líneas_.txt"),
+        ] {
+            assert_eq!(v(&[n], true), [sale], "{n:?}");
+            if !n.contains('\\') {
+                assert_eq!(v(&[n], false), [n], "fuera de Windows vale tal cual");
+            }
+        }
+        // Los que allí son el mismo archivo no se escriben uno encima de otro.
+        assert_eq!(v(&["A/Leeme.txt", "a/LEEME.TXT", "a/leeme (2).txt", "b/leeme.txt", "x?", "x*"], true),
+            ["A/Leeme.txt", "a/LEEME (2).TXT", "a/leeme (2) (2).txt", "b/leeme.txt", "x_", "x_ (2)"]);
+        assert_eq!(v(&["a", "A"], false), ["a", "A"]);
+        // Y los larguísimos se cortan sin perder la extensión ni partir una letra.
+        let largo = |c: &str| format!("{}.mkv", c.repeat(300));
+        for (n, windows) in [(largo("ñ"), true), (largo("ñ"), false), (largo("😀"), true), (largo("😀"), false)] {
+            let r = &v(&[&n, &n], windows);
+            let mide = |s: &str| if windows { s.encode_utf16().count() } else { s.len() };
+            assert!(r[0] != r[1] && r.iter().all(|r| r.ends_with(".mkv") && (200..=255).contains(&mide(r))), "{r:?}");
+        }
+    }
+
+    /// De verdad, con un nombre que aquí tampoco cabe.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn un_nombre_larguisimo_se_baja_igual() {
+        let dir = carpeta("largo");
+        std::fs::create_dir_all(dir.join("o")).unwrap();
+        for n in ["a".repeat(200), "b".into()] {
+            std::fs::write(dir.join("o").join(n), datos(100_000, 1)).unwrap();
+        }
+        let t = torrent_de(&dir.join("o"), vec![]).await;
+        let mut v = std::fs::read(&t).unwrap();
+        let viejo = format!("200:{}", "a".repeat(200)).into_bytes();
+        let i = v.windows(viejo.len()).position(|w| *w == *viejo).unwrap();
+        v.splice(i..i + viejo.len(), format!("604:{}.mkv", "ñ".repeat(300)).into_bytes());
+        std::fs::write(&t, v).unwrap();
+        // La semilla lo tiene con el nombre cortado, que es el que le toca aquí.
+        std::fs::rename(dir.join("o").join("a".repeat(200)), dir.join("o").join(format!("{}.mkv", "ñ".repeat(118)))).unwrap();
+        let a = cliente(&dir, Limits::default(), cerrado(), None).await;
+        let h = handle(a.add(a.mirar(&t).await.unwrap(), texto(&dir.join("o"))).await.unwrap());
+        hasta("la semilla", || h.snapshot().finished).await;
+        let b = cliente(&dir, Limits::default(), cerrado(), None).await;
+        let h = handle(b.add(de(&b, &t, &a).await, texto(&dir.join("b"))).await.unwrap());
+        hasta("bajado", || h.snapshot().finished).await;
+        assert!(b.remove(&h.inner, true).await.is_empty() && !dir.join("b").exists());
+        a.parar().await;
+        b.parar().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn sin_el_adaptador_de_la_vpn_no_hay_red() {
         assert!(hay_vpn(""));

@@ -49,8 +49,12 @@ ver `LICENSE` en cada una), con estos cambios. En el código llevan el comentari
     desaparecer.
 16. Un archivo vacío en medio del torrent cortaba la cuenta de lo bajado, y el
     que iba detrás no llegaba nunca al 100 %.
+17. `safe_names.rs`: los archivos se guardan con nombres que admita el sistema
+    (en Windows, sin `:?*"<>|`, sin nombres reservados y sin dos que solo
+    cambien en las mayúsculas; en todos, sin pasar de 255). Antes el torrent
+    no se podía añadir.
 
 Se han quitado `src/http_api`, `src/tests`, los ejemplos y la interfaz web, que
 la aplicación no usa.
 
-Para actualizar: copiar la versión nueva y volver a aplicar los 16.
+Para actualizar: copiar la versión nueva y volver a aplicar los 17.
