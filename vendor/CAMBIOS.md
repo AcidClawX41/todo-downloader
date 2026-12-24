@@ -38,8 +38,11 @@ ver `LICENSE` en cada una), con estos cambios. En el código llevan el comentari
     no entraba en la lista.
 12. Cambiar los archivos elegidos durante la comprobación inicial daba error.
     Ahora se aplica al acabarla.
+13. Lo bajado se apuntaba cada 16 MB, y ni al pausar ni al cerrar: a la vez
+    siguiente se volvía a bajar. Ahora también al pausar y cada cinco
+    segundos.
 
 Se han quitado `src/http_api`, `src/tests`, los ejemplos y la interfaz web, que
 la aplicación no usa.
 
-Para actualizar: copiar la versión nueva y volver a aplicar los 12.
+Para actualizar: copiar la versión nueva y volver a aplicar los 13.

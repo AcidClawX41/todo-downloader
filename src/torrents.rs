@@ -1308,6 +1308,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Al cerrar a mitad, lo bajado se recuerda entero. Se apuntaba cada 16 MB, y
+    /// lo que iba detrás se volvía a bajar.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cerrar_a_mitad_no_pierde_lo_bajado() {
+        let dir = carpeta("a-mitad");
+        let memoria = dir.join("memoria");
+        std::fs::create_dir_all(dir.join("o")).unwrap();
+        std::fs::write(dir.join("o/x.bin"), datos(6_000_000, 1)).unwrap();
+        let (a, t) = semilla(&dir, &dir.join("o/x.bin"), Limits::default()).await;
+        let abrir = |l| Client::new(dir.clone(), l, cerrado(), None, Some(memoria.clone()));
+        let b = abrir(Limits { download_kbps: 450, upload_kbps: 0 }).await.unwrap();
+        let h = handle(b.add(de(&b, &t, &a).await, texto(&dir.join("b"))).await.unwrap());
+        hasta("a mitad", || h.snapshot().progress > 0.5).await;
+        // Y si se corta de golpe, como mucho se pierden unos segundos.
+        let apuntado = std::fs::read(memoria.join(format!("{}.bitv", h.hash()))).unwrap();
+        assert!(apuntado.iter().any(|b| *b != 0));
+        b.parar().await;
+        let antes = h.snapshot().downloaded;
+        a.parar().await;
+        let b = abrir(Limits::default()).await.unwrap();
+        let h = handle(b.recordados().remove(0));
+        hasta("se ha mirado", || h.snapshot().state != State::Initializing).await;
+        assert!(antes > 3_000_000 && h.snapshot().downloaded == antes, "{antes} {}", h.snapshot().downloaded);
+        b.parar().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn sin_el_adaptador_de_la_vpn_no_hay_red() {
         assert!(hay_vpn(""));

@@ -134,6 +134,7 @@ pub(crate) struct TorrentStateLocked {
     fatal_errors_tx: Option<tokio::sync::oneshot::Sender<anyhow::Error>>,
 
     unflushed_bitv_bytes: u64,
+    flushed_bitv_at: Instant,
 }
 
 impl TorrentStateLocked {
@@ -166,11 +167,15 @@ impl TorrentStateLocked {
         } else {
             trace!("flushed bitfield");
             self.unflushed_bitv_bytes = 0;
+            self.flushed_bitv_at = Instant::now();
         }
     }
 }
 
 const FLUSH_BITV_EVERY_BYTES: u64 = 16 * 1024 * 1024;
+/// Todo Downloader: y cada pocos segundos, que despacio 16 MB son muchos minutos
+/// y no siempre se puede cerrar con calma.
+const FLUSH_BITV_EVERY: Duration = Duration::from_secs(5);
 
 pub enum AddIncomingPeerResult {
     Added,
@@ -279,6 +284,7 @@ impl TorrentStateLive {
                 file_priorities,
                 fatal_errors_tx: Some(fatal_errors_tx),
                 unflushed_bitv_bytes: 0,
+                flushed_bitv_at: Instant::now(),
             }),
             files: paused.files,
             stats: AtomicStats {
@@ -789,6 +795,8 @@ impl TorrentStateLive {
 
         // It should be impossible to make a fatal error after pausing.
         g.fatal_errors_tx.take();
+        // Todo Downloader: si no, al cerrar se olvidaba lo bajado desde la última vez.
+        g.try_flush_bitv(&self.shared, false);
 
         let piece_tracker = g
             .pieces
@@ -907,7 +915,9 @@ impl TorrentStateLive {
             .wake_streams_on_piece_completed(id, self.metadata.lengths());
 
         locked.unflushed_bitv_bytes += self.metadata.lengths().piece_length(id) as u64;
-        if locked.unflushed_bitv_bytes >= FLUSH_BITV_EVERY_BYTES {
+        if locked.unflushed_bitv_bytes >= FLUSH_BITV_EVERY_BYTES
+            || locked.flushed_bitv_at.elapsed() >= FLUSH_BITV_EVERY
+        {
             locked.try_flush_bitv(&self.shared, true)
         }
 

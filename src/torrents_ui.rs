@@ -153,6 +153,16 @@ impl App {
         });
     }
 
+    /// Al cerrar la aplicación: que quede apuntado lo bajado y lo compartido. Con
+    /// tope, que un disco atascado no la deje abierta.
+    pub fn cerrar_torrents(&mut self) {
+        self.torrent_ui.guardar_en = None;
+        self.atender_torrents();
+        if let Some(c) = self.torrent_client.take() {
+            let _ = self.rt.block_on(async { tokio::time::timeout(Duration::from_secs(4), c.parar()).await });
+        }
+    }
+
     /// Mira qué trae un magnet, una URL .torrent o un archivo. Si solo trae un
     /// archivo se añade ya; si no, se pregunta cuáles.
     pub fn add_torrent(&mut self, source: String) {

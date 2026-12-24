@@ -14826,6 +14826,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.cerrar_cola();
         self.emule.cerrar();
+        self.cerrar_torrents();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
