@@ -253,6 +253,9 @@ here, download it again: the app will not tell you, because the number is the sa
   ones too) and the total by type, for a drive or a folder. What you tick goes to the
   Recycle Bin; Windows, installed programs and your main folders are protected. On
   Windows, a deep scan reads the drive's index and sees what is normally out of reach.
+  It also tells apart the space of files already deleted that a program still holds,
+  and offers the full restart that frees it. What cannot be ticked opens the place
+  where it is really removed, such as *Settings → Apps*.
 - **Torrents are not lost any more**: not with a full disk, not when adding several at
   once, and not when their external drive is unplugged. Closing halfway no longer
   downloads the last part again, very low speed limits work, and names Windows does

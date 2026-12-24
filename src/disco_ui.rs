@@ -58,6 +58,8 @@ enum Accion {
     Marcar(u32),
     Ensenar(u32),
     Copiar(u32),
+    /// Abrir el sitio donde se quita de verdad.
+    Quitar(Veto),
 }
 
 #[derive(Default)]
@@ -88,6 +90,8 @@ pub struct Estado {
     cuadros: Vec<Cuadro>,
     cuadros_de: Option<(u64, u32, [i32; 4])>,
     confirmar: bool,
+    /// Preguntando si se reinicia Windows, para soltar lo ya borrado.
+    reiniciar: bool,
     quitando: Option<Quitando>,
     quitado: u64,
     fallos: Vec<(PathBuf, Fallo)>,
@@ -129,9 +133,15 @@ fn nombre_clase(c: Clase) -> &'static str {
 fn texto_veto(v: Veto) -> &'static str {
     match v {
         Veto::Raiz => msg_lang("Es el disco entero.", "This is the whole drive."),
+        Veto::Sistema if !cfg!(windows) => msg_lang("Es del sistema: sin esto puede no arrancar.", "Belongs to the system: without it the computer may not start."),
         Veto::Sistema => msg_lang(
             "Es del sistema: sin esto puede no arrancar. Para limpiarlo, usa Configuración → Sistema → Almacenamiento.",
             "Belongs to the system: without it the computer may not start. To clean it, use Settings → System → Storage.",
+        ),
+        Veto::Programas if cfg!(target_os = "macos") => msg_lang("Es de un programa instalado. Quítalo desde la carpeta Aplicaciones.", "Belongs to an installed program. Remove it from the Applications folder."),
+        Veto::Programas if !cfg!(windows) => msg_lang(
+            "Es de un programa instalado. Quítalo con lo mismo con lo que lo instalaste.",
+            "Belongs to an installed program. Remove it with whatever installed it.",
         ),
         Veto::Programas => msg_lang(
             "Es de un programa o juego instalado. Desinstálalo desde Configuración → Aplicaciones, o desde su tienda (Steam, Epic…).",
@@ -154,6 +164,10 @@ fn texto_veto(v: Veto) -> &'static str {
             "This is your previous Windows. Remove it in Settings → Storage → Temporary files.",
         ),
         Veto::Papelera => msg_lang("Es la papelera. Vacíala desde el escritorio.", "This is the Recycle Bin. Empty it from the desktop."),
+        Veto::Borrado => msg_lang(
+            "Ya está borrado, pero algún programa lo tiene abierto. El sitio vuelve al reiniciar: «Reiniciar», no «Apagar».",
+            "Already deleted, but some program still has it open. The space comes back after a restart: “Restart”, not “Shut down”.",
+        ),
         Veto::Contenedor => msg_lang("Es una carpeta principal: abre y elige lo de dentro.", "This is a main folder: open it and pick from inside."),
         Veto::Propio => msg_lang("Aquí está Todo Downloader o lo que guarda.", "Todo Downloader or its data lives here."),
         Veto::SinRuta => msg_lang("Su nombre o su sitio no son normales: no se puede tocar con seguridad.", "Its name or location is unusual: it cannot be handled safely."),
@@ -240,6 +254,48 @@ fn ensenar(ruta: &std::path::Path) {
     if let Some(d) = ruta.parent() {
         let _ = open::that(d);
     }
+}
+
+/// Dónde se quita de verdad lo que aquí no se deja: el texto del botón, y lo que abre.
+#[cfg(windows)]
+fn donde_se_quita(v: Veto) -> Option<(&'static str, String)> {
+    // Con la ruta entera: por el nombre solo, podría abrirse otro.
+    let propio = |exe: &str| format!(r"{}\System32\{exe}", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()));
+    Some(match v {
+        Veto::Programas => (msg_lang("Desinstalar en Windows…", "Uninstall in Windows…"), "ms-settings:appsfeatures".into()),
+        Veto::Sistema | Veto::WindowsViejo => (msg_lang("Abrir Almacenamiento…", "Open Storage…"), "ms-settings:storagesense".into()),
+        Veto::Restauracion => (msg_lang("Abrir Protección del sistema…", "Open System Protection…"), propio("SystemPropertiesProtection.exe")),
+        Veto::Paginacion => (msg_lang("Abrir Rendimiento…", "Open Performance…"), propio("SystemPropertiesPerformance.exe")),
+        Veto::Papelera => (msg_lang("Abrir la papelera", "Open the Recycle Bin"), String::new()),
+        _ => return None,
+    })
+}
+
+#[cfg(not(windows))]
+fn donde_se_quita(v: Veto) -> Option<(&'static str, String)> {
+    (cfg!(target_os = "macos") && v == Veto::Programas).then(|| (msg_lang("Abrir Aplicaciones", "Open Applications"), "/Applications".into()))
+}
+
+/// Lo que ocupan los archivos ya borrados que alguien tiene abiertos.
+fn retenido(a: &Arbol) -> u64 {
+    let dentro = |n: u32, como: &str| a.hijos(n).iter().copied().find(|x| a.nombre(*x) == como);
+    dentro(0, "$Extend").and_then(|n| dentro(n, "$Deleted")).map_or(0, |n| a.bytes(n))
+}
+
+/// Un reinicio entero, que no guarda nada de lo abierto. Sin `/f` y con cero
+/// segundos, el programa que tenga algo sin guardar puede pararlo.
+fn reiniciar_windows() -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const SIN_VENTANA: u32 = 0x0800_0000;
+        let exe = format!(r"{}\System32\shutdown.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()));
+        let r = std::process::Command::new(exe).args(["/r", "/t", "0"]).creation_flags(SIN_VENTANA).output()?;
+        if !r.status.success() {
+            return Err(std::io::Error::other(String::from_utf8_lossy(&r.stderr).trim().to_string()));
+        }
+    }
+    Ok(())
 }
 
 fn abrir_papelera() {
@@ -404,6 +460,12 @@ impl Estado {
                 }
                 Accion::Marcar(n) => self.marcar(n),
                 Accion::Ensenar(n) => ensenar(&a.ruta(n)),
+                Accion::Quitar(Veto::Papelera) => abrir_papelera(),
+                Accion::Quitar(v) => {
+                    if let Some((_, que)) = donde_se_quita(v) {
+                        let _ = open::that(que);
+                    }
+                }
                 Accion::Copiar(n) => ctx.copy_text(a.ruta(n).to_string_lossy().into_owned()),
             }
         }
@@ -417,7 +479,7 @@ impl Estado {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
         // Lo que se confirma es lo que se ha leído: detrás no se cambia nada.
-        if self.confirmar || self.quitando.is_some() {
+        if self.confirmar || self.reiniciar || self.quitando.is_some() {
             ui.disable();
         }
         if self.marcha.is_some() {
@@ -428,6 +490,7 @@ impl Estado {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.portada(ui));
         }
         self.ventana_confirmar(ui.ctx());
+        self.ventana_reiniciar(ui.ctx());
         self.ventana_fallos(ui.ctx());
         aviso
     }
@@ -638,6 +701,17 @@ impl Estado {
                 }
             }
         });
+        let retenido = if self.profundo { retenido(a) } else { 0 };
+        if retenido > 100 << 20 {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("⚠ {} {}", tam_legible(retenido), msg_lang("ya borrados que algún programa todavía retiene.", "already deleted that some program is still holding.")))
+                        .size(12.0)
+                        .color(AMBER()),
+                );
+                self.reiniciar |= ui.small_button(msg_lang("Liberarlos reiniciando…", "Free them by restarting…")).clicked();
+            });
+        }
         ui.add_space(4.0);
         if hondo {
             otra = Some(true);
@@ -826,6 +900,9 @@ impl Estado {
             Some(v) => {
                 ui.set_max_width(320.0);
                 ui.label(RichText::new(format!("🔒 {}", texto_veto(v))).size(11.5).color(MUTED()));
+                if let Some((t, _)) = donde_se_quita(v) {
+                    pon(ui, t, Accion::Quitar(v));
+                }
             }
             None if self.marcados.contains(&n) => pon(ui, msg_lang("Desmarcar", "Unmark"), Accion::Marcar(n)),
             None => pon(ui, msg_lang("Marcar para quitar", "Mark for removal"), Accion::Marcar(n)),
@@ -1051,6 +1128,42 @@ impl Estado {
         self.confirmar = !si && !no;
     }
 
+    fn ventana_reiniciar(&mut self, ctx: &egui::Context) {
+        if !self.reiniciar {
+            return;
+        }
+        let (mut si, mut no) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+        egui::Window::new(msg_lang("¿Reiniciar Windows ahora?", "Restart Windows now?")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(msg_lang(
+                "Esos archivos ya están borrados, pero un programa o un servicio los tiene abiertos. Al reiniciar los suelta, y el sitio vuelve.",
+                "Those files are already deleted, but a program or a service has them open. A restart makes it let go, and the space comes back.",
+            ));
+            ui.add_space(4.0);
+            ui.label(RichText::new(msg_lang("⚠ Guarda antes lo que tengas a medias: se cierra todo.", "⚠ Save your work first: everything will be closed.")).color(AMBER()));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(msg_lang(
+                    "«Apagar» y volver a encender puede no bastar: Windows guarda parte de lo que había abierto para arrancar antes.",
+                    "“Shut down” and turning it on again may not be enough: Windows keeps part of what was open, to start faster.",
+                ))
+                .size(12.0)
+                .color(MUTED()),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                si = primary_button(ui, msg_lang("Reiniciar ahora", "Restart now")).clicked();
+                no |= soft_button(ui, msg_lang("Ahora no", "Not now")).clicked();
+            });
+        });
+        if si {
+            if let Err(e) = reiniciar_windows() {
+                self.error = Some(format!("{} {e}", msg_lang("No se ha podido reiniciar:", "Could not restart:")));
+            }
+        }
+        self.reiniciar = !si && !no;
+    }
+
     fn ventana_fallos(&mut self, ctx: &egui::Context) {
         if self.fallos.is_empty() || self.quitando.is_some() {
             return;
@@ -1241,7 +1354,7 @@ mod tests {
 
     fn estado() -> Estado {
         let e = |padre, nombre: &str, bytes, marcas| Entrada { padre, nombre: nombre.into(), bytes, logico: bytes, marcas, fecha: 1_600_000_000 };
-        let raiz = std::env::temp_dir().join("td-inventada");
+        let raiz = if cfg!(target_os = "macos") { "/Users/ana/td-inventada".into() } else { std::env::temp_dir().join("td-inventada") };
         let v = vec![e(0, "", 0, CARPETA), e(0, "fotos", 0, CARPETA), e(1, "a.jpg", 5000, 0), e(1, "viaje", 0, CARPETA), e(3, "b.mp4", 90_000, OCULTO), e(0, "c.iso", 200_000, 0)];
         Estado { arbol: Some(Arbol::montar(raiz, v)), reglas: Some(Reglas::nuevas()), abiertas: [0].into(), ..Default::default() }
     }
@@ -1281,6 +1394,34 @@ mod tests {
             }
         }
         assert_eq!(s.grandes.as_ref().unwrap(), &[5, 4, 2]);
+    }
+
+    /// Lo que no se deja quitar dice qué hacer, y en Windows lleva hasta ahí.
+    #[test]
+    fn lo_que_no_se_quita_aqui_dice_donde() {
+        assert!(donde_se_quita(Veto::Borrado).is_none() && donde_se_quita(Veto::Contenedor).is_none());
+        assert_eq!(donde_se_quita(Veto::Programas).is_some(), cfg!(any(windows, target_os = "macos")));
+        #[cfg(windows)]
+        for v in [Veto::Restauracion, Veto::Paginacion] {
+            let (_, que) = donde_se_quita(v).unwrap();
+            assert!(std::path::Path::new(&que).is_file(), "{que}");
+        }
+    }
+
+    #[test]
+    fn lo_borrado_que_sigue_abierto_se_cuenta_aparte() {
+        assert_eq!(retenido(estado().arbol.as_ref().unwrap()), 0);
+        let e = |padre, nombre: &str, bytes, marcas| Entrada { padre, nombre: nombre.into(), bytes, logico: bytes, marcas, fecha: 0 };
+        let v = vec![e(0, "", 0, CARPETA), e(0, "$Extend", 0, CARPETA), e(1, "$Deleted", 0, CARPETA), e(2, "00F4", 192 << 30, 0), e(1, "$UsnJrnl", 5000, 0), e(0, "$Deleted", 7, 0)];
+        let mut s = Estado { arbol: Some(Arbol::montar("C:\\".into(), v)), reglas: Some(Reglas::nuevas()), profundo: true, reiniciar: true, ..Default::default() };
+        assert_eq!(retenido(s.arbol.as_ref().unwrap()), 192 << 30);
+        // Preguntar no reinicia nada, y se queda hasta que se conteste.
+        let _ = egui::Context::default().run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                s.ui(ui);
+            });
+        });
+        assert!(s.reiniciar);
     }
 
     #[test]

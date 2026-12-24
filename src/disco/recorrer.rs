@@ -32,11 +32,12 @@ pub fn recorrer(raiz: &Path, avance: &Avance) -> std::io::Result<Option<Vec<Entr
     #[cfg(unix)]
     let dev = {
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(raiz)?.dev()
+        // El segundo, si en un Mac se mira el disco entero (ver `ya_sale`).
+        [std::fs::metadata(raiz)?.dev(), u64::from(cfg!(target_os = "macos") && raiz == Path::new("/"))]
     };
     // En NTFS cada archivo tiene su número; en los demás no es de fiar.
     #[cfg(windows)]
-    let dev = u64::from(unidades().iter().any(|u| u.sistema == "NTFS" && raiz.starts_with(&u.ruta)));
+    let dev = [u64::from(unidades().iter().any(|u| u.sistema == "NTFS" && raiz.starts_with(&u.ruta))), 0];
     let comun = Mutex::new(Comun {
         entradas: vec![Entrada { marcas: CARPETA, ..Default::default() }],
         vistos: Default::default(),
@@ -79,7 +80,7 @@ pub fn recorrer(raiz: &Path, avance: &Avance) -> std::io::Result<Option<Vec<Entr
 }
 
 /// Mira una carpeta y devuelve las que tiene dentro.
-fn carpeta(n: u32, ruta: &Path, dev: u64, comun: &Mutex<Comun>, avance: &Avance) -> Vec<(u32, PathBuf)> {
+fn carpeta(n: u32, ruta: &Path, dev: [u64; 2], comun: &Mutex<Comun>, avance: &Avance) -> Vec<(u32, PathBuf)> {
     let mut v = Vec::new();
     #[cfg_attr(windows, allow(unused_mut))]
     let mut cerrada;
@@ -87,7 +88,7 @@ fn carpeta(n: u32, ruta: &Path, dev: u64, comun: &Mutex<Comun>, avance: &Avance)
     match lista_ampliada(ruta).or_else(|_| lista_corriente(ruta)) {
         Ok((l, entera)) => {
             cerrada = !entera;
-            v.extend(l.into_iter().map(|f| una(f, n, ruta, dev == 1)));
+            v.extend(l.into_iter().map(|f| una(f, n, ruta, dev[0] == 1)));
         }
         Err(_) => cerrada = true,
     }
@@ -141,6 +142,16 @@ fn carpeta(n: u32, ruta: &Path, dev: u64, comun: &Mutex<Comun>, avance: &Avance)
     mas
 }
 
+/// macOS tiene los datos en otro volumen, y sus carpetas (`/Users`,
+/// `/Applications`…) salen en su sitio y otra vez donde está montado, con el mismo
+/// número. Aquí cuentan las primeras; de lo segundo, solo lo que no está en otra parte.
+#[cfg(unix)]
+fn ya_sale(ruta: &Path, m: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(r) = ruta.strip_prefix("/System/Volumes/Data") else { return false };
+    !r.as_os_str().is_empty() && std::fs::symlink_metadata(Path::new("/").join(r)).is_ok_and(|x| (x.dev(), x.ino()) == (m.dev(), m.ino()))
+}
+
 type Una = (Entrada, bool, Option<(u64, u64)>);
 
 /// El nombre, y si se ha podido leer tal cual.
@@ -158,7 +169,7 @@ fn fecha(m: &std::fs::Metadata) -> u32 {
 }
 
 #[cfg(unix)]
-fn una(e: &std::fs::DirEntry, padre: u32, dev: u64) -> Option<Una> {
+fn una(e: &std::fs::DirEntry, padre: u32, dev: [u64; 2]) -> Option<Una> {
     use std::os::unix::fs::MetadataExt;
     let m = e.metadata().ok()?;
     let (nombre, raro) = nombre(e);
@@ -169,7 +180,11 @@ fn una(e: &std::fs::DirEntry, padre: u32, dev: u64) -> Option<Una> {
         marcas |= CARPETA;
     }
     // Otro disco montado dentro no es de este.
-    let mismo = m.dev() == dev;
+    let repe = dev[1] == 1 && m.is_dir() && ya_sale(&e.path(), &m);
+    if repe {
+        marcas |= ENLACE;
+    }
+    let mismo = m.dev() == dev[0] && !repe;
     let bytes = if mismo { m.blocks() * 512 } else { 0 };
     let ino = (m.is_file() && m.nlink() > 1).then(|| (m.dev(), m.ino()));
     let entrar = m.is_dir() && mismo && raro == 0;
@@ -369,6 +384,22 @@ mod tests {
         assert!(recorrer(&d, &av).unwrap().is_none());
         assert!(recorrer(&d.join("no está"), &Avance::default()).is_err());
         std::fs::remove_dir_all(larga(&d)).unwrap();
+    }
+
+    /// En un Mac, `/Users` y `/Applications` salen también en el volumen de los datos.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn el_disco_de_un_mac_sale_con_los_datos_y_una_vez() {
+        let av = Avance::default();
+        let a = Arbol::montar("/".into(), recorrer(Path::new("/"), &av).unwrap().unwrap());
+        let de = |r: &str| a.hijos(0).iter().copied().find(|n| a.nombre(*n) == r).unwrap();
+        for n in a.hijos(0) {
+            println!("{:>8} MB {}", a.bytes(*n) >> 20, a.nombre(*n));
+        }
+        let (mide, libre) = espacio(Path::new("/")).unwrap();
+        println!("{} MB en total, {} usados, {} sin abrir", a.bytes(0) >> 20, (mide - libre) >> 20, av.cerradas.load(Ordering::Relaxed));
+        assert!(a.bytes(de("Users")) > 1 << 20 && a.bytes(de("Applications")) > 1 << 20);
+        assert!(a.bytes(0) < mide - libre + (1 << 30), "algo sale dos veces");
     }
 
     /// Una carpeta de verdad, para medir: `TD_MIRAR=/ cargo test disco_de_verdad -- --ignored --nocapture`

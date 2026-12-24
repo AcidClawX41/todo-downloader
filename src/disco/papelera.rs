@@ -19,6 +19,8 @@ pub enum Veto {
     Restauracion,
     WindowsViejo,
     Papelera,
+    /// Ya está borrado, y Windows espera a que lo suelte quien lo tiene abierto.
+    Borrado,
     /// Usuarios, tu carpeta, Documentos, AppData… Lo de dentro sí se puede.
     Contenedor,
     /// El propio programa o lo que guarda.
@@ -131,8 +133,10 @@ fn de_windows(r: &[String]) -> Option<Veto> {
     }
     match r[..] {
         [] => Some(Veto::Raiz),
+        ["$extend", "$deleted", ..] => Some(Veto::Borrado),
         ["windows.old", ..] => Some(Veto::WindowsViejo),
-        ["program files" | "program files (x86)" | "programdata", ..] => Some(Veto::Programas),
+        // XboxGames: los juegos de la aplicación Xbox, en cualquier disco.
+        ["program files" | "program files (x86)" | "programdata" | "xboxgames" | "windowsapps", ..] => Some(Veto::Programas),
         ["pagefile.sys" | "swapfile.sys"] => Some(Veto::Paginacion),
         ["hiberfil.sys"] => Some(Veto::Hibernacion),
         ["system volume information", ..] => Some(Veto::Restauracion),
@@ -232,7 +236,12 @@ pub fn a_la_papelera(reglas: &Reglas, p: &Pedido) -> Result<(), Fallo> {
 
 #[cfg(not(windows))]
 fn mandar(ruta: &Path) -> Result<(), Fallo> {
-    trash::delete(ruta).map_err(|e| Fallo::Otro(e.to_string()))
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut t = trash::TrashContext::new();
+    // Pidiéndoselo al Finder, macOS exige antes un permiso, y sin él no se borra nada.
+    #[cfg(target_os = "macos")]
+    trash::macos::TrashContextExtMacos::set_delete_method(&mut t, trash::macos::DeleteMethod::NsFileManager);
+    t.delete(ruta).map_err(|e| Fallo::Otro(e.to_string()))
 }
 
 #[cfg(windows)]
@@ -342,7 +351,9 @@ mod tests {
             ("pagefile.sys", Veto::Paginacion),
             ("hiberfil.sys", Veto::Hibernacion),
             ("System Volume Information\\{a}", Veto::Restauracion),
-            ("$Extend\\$Deleted\\00", Veto::Sistema),
+            ("$Extend\\$Deleted\\00", Veto::Borrado),
+            ("$Extend\\$UsnJrnl", Veto::Sistema),
+            ("XboxGames\\Un juego", Veto::Programas),
             ("$MFT", Veto::Sistema),
             ("$Recycle.Bin\\S-1", Veto::Papelera),
             ("Windows.old", Veto::WindowsViejo),
@@ -381,7 +392,9 @@ mod tests {
     }
 
     fn sitio(n: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("td-papelera-{n}-{}", std::process::id()));
+        // La temporal de un Mac está en /private/var, que no se toca.
+        let base = if cfg!(target_os = "macos") { std::env::var_os("HOME").unwrap().into() } else { std::env::temp_dir() };
+        let d = base.join(format!("td-papelera-{n}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
