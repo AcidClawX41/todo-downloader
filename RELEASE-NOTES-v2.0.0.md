@@ -249,6 +249,10 @@ here, download it again: the app will not tell you, because the number is the sa
 - **Opening the port on the router (UPnP) works on far more routers**, including
   PPPoE lines and newer ones, for TCP and UDP, and the app now tells you what the
   router answered. With "Only with this VPN" set it is not asked.
+- **New Disk tab: what takes up the space.** A list, a map, the biggest files (hidden
+  ones too) and the total by type, for a drive or a folder. What you tick goes to the
+  Recycle Bin; Windows, installed programs and your main folders are protected. On
+  Windows, a deep scan reads the drive's index and sees what is normally out of reach.
 - **A download that keeps advancing is not given up.** Three cuts of the line ended
   it in error, even with hundreds of megabytes gained each time. Now only attempts
   that gain nothing count (direct links, MEGA, file hosts, Kemono).

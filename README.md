@@ -430,6 +430,25 @@ The Moebooru pair are deliberately not queried for profiles: they expose a
 - **Resumable galleries.** gallery-dl keeps an archive of what it already fetched, so when a site cuts you off halfway through a 400-post profile, *Retry* picks up where it stopped instead of starting over and hitting the same wall forever. Clearable from Settings.
 - Exponential backoff retries and per-site request spacing — Instagram gets 6–12 s between requests, everything else 1.5 s.
 
+### Disk: what takes up the space
+
+A **Disk** tab, written for this app, that looks at a whole drive or a folder — hidden
+files included — and shows what fills it: a list by folders, a **map** where each file is as
+big as the space it takes, the biggest files, and the total by type. Scanning changes nothing.
+
+- **Deep scan** (Windows, NTFS): reads the drive's index (the MFT) in one go instead of
+  opening every folder, so it also sees what Windows will not let you open, such as files
+  already deleted that some program still holds. A second copy of the program does it with
+  administrator permission, only reads, and closes.
+- It tells you **how much is in use that the scan could not see**, instead of leaving you
+  guessing.
+- **Remove what you tick**: it goes to the Recycle Bin, after a confirmation that lists it.
+  The app itself never deletes for good. If something cannot be moved, it says why and,
+  on Windows, which program has it open.
+- Windows itself, installed programs and your main folders cannot be ticked; it explains the
+  right way to remove each one.
+- Optional entry in the Windows right-click menu for folders and drives.
+
 ### Booru browser
 
 A dedicated **Booru** tab for Danbooru, Safebooru, AIBooru, yande.re, Konachan, e621 and Gelbooru. Search by tags, review results as a **thumbnail grid**, click to select, and queue only what you want — always the **original file**, downloaded through the native HTTP engine with resume.
