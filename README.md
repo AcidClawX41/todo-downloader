@@ -23,6 +23,23 @@ A Windows installer is published alongside it for anyone who prefers one.
 
 ## See it in action
 
+**A queue that survives anything.** *This one first*, a speed limit for all of it,
+and then the app is killed in the middle: on opening it again, everything carries
+on where it was (by itself if you switch that on in *Settings → Downloads*, as
+here; otherwise it waits paused).
+
+![Reorder the queue, kill the app mid-download and see it resume](docs/media/demo-queue.gif)
+
+**Quality, or only the sound.** Paste a video, choose the maximum resolution or
+MP3, M4A or Opus, and the folder.
+
+![Paste a video link and choose its quality or only the sound](docs/media/demo-quality.gif)
+
+**A shared folder, whole.** MediaFire, Google Drive, Dropbox, GoFile and four more:
+paste the link and each file is one row, with its real name and in its subfolder.
+
+![Paste a shared folder link; it unfolds into one row per file and downloads](docs/media/demo-hosts.gif)
+
 **Search and download from the eMule network**, with nothing else installed: each
 result with its seeders and leechers, and each download with who sends it and
 from which country. It asks the servers and Kad, the network that needs none.
@@ -35,23 +52,6 @@ from which country. It asks the servers and Kad, the network that needs none.
 takes, and the biggest files, hidden ones too. What you tick goes to the Recycle Bin.
 
 ![Look at a folder by list and by map, find the big hidden files, and move them to the Recycle Bin](docs/media/demo-disk.gif)
-
-**A shared folder, whole.** MediaFire, Google Drive, Dropbox, GoFile and four more:
-paste the link and each file is one row, with its real name and in its subfolder.
-
-![Paste a shared folder link; it unfolds into one row per file and downloads](docs/media/demo-hosts.gif)
-
-**Quality, or only the sound.** Paste a video, choose the maximum resolution or
-MP3, M4A or Opus, and the folder.
-
-![Paste a video link and choose its quality or only the sound](docs/media/demo-quality.gif)
-
-**A queue that survives anything.** *This one first*, a speed limit for all of it,
-and then the app is killed in the middle: on opening it again, everything carries
-on where it was (by itself if you switch that on in *Settings → Downloads*, as
-here; otherwise it waits paused).
-
-![Reorder the queue, kill the app mid-download and see it resume](docs/media/demo-queue.gif)
 
 **The Night theme**, with its own icon.
 
