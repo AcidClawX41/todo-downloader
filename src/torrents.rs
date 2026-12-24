@@ -1409,7 +1409,8 @@ mod tests {
         let abrir = |l| Client::new(dir.clone(), l, cerrado(), None, Some(memoria.clone()));
         let b = abrir(Limits { download_kbps: 450, upload_kbps: 0 }).await.unwrap();
         let h = handle(b.add(de(&b, &t, &a).await, texto(&dir.join("b"))).await.unwrap());
-        hasta("a mitad", || h.snapshot().progress > 0.5).await;
+        // Mientras se comprueba, lo que avanza es la comprobación.
+        hasta("a mitad", || h.snapshot().state == State::Live && h.snapshot().progress > 0.5).await;
         // Y si se corta de golpe, como mucho se pierden unos segundos.
         let apuntado = std::fs::read(memoria.join(format!("{}.bitv", h.hash()))).unwrap();
         assert!(apuntado.iter().any(|b| *b != 0));
