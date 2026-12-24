@@ -1,0 +1,32 @@
+# TEMPORAL: comprueba la pestaña Disco en un Mac de verdad. No publica nada.
+name: macOS (trial)
+on:
+  push:
+    branches: [claude/admiring-bell-6kbw9e]
+    paths: [".github/workflows/mac-prueba.yml", "src/disco/**", "src/disco.rs"]
+permissions:
+  contents: read
+concurrency:
+  group: mac-prueba
+  cancel-in-progress: true
+jobs:
+  disco:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Como son los volumenes
+        run: |
+          sw_vers
+          for d in / /Users /Applications /Library /private /opt /usr /usr/local /System /System/Volumes /System/Volumes/Data /System/Volumes/Data/Users /Volumes; do
+            echo "$(stat -f 'dev=%d ino=%i' "$d") $d"
+          done
+          ls -la /Volumes
+          df -k / /System/Volumes/Data
+          mount
+          cat /usr/share/firmlinks
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Pruebas de Disco
+        run: cargo test disco -- --nocapture --test-threads=4
+      - name: El disco entero
+        run: cargo test disco_de_verdad -- --ignored --nocapture
