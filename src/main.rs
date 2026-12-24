@@ -14782,7 +14782,9 @@ fn apply_theme(ctx: &egui::Context) {
     // Fondo de TextEdit / ProgressBar. Con el de la tarjeta, un campo vacío no
     // se veía: solo quedaba su rótulo.
     v.extreme_bg_color = CARD_HOVER();
-    v.faint_bg_color = Color32::from_rgb(25, 28, 36); // striped
+    // Las filas alternas, del color del tema: con uno fijo salían verdosas en los
+    // temas rosa y violeta.
+    v.faint_bg_color = CARD().lerp_to_gamma(BG(), 0.5);
     v.selection.bg_fill = ACCENT().gamma_multiply(0.35);
     v.selection.stroke = Stroke::new(1.0f32,ACCENT());
     v.slider_trailing_fill = true;
@@ -14842,6 +14844,14 @@ fn fila<R>(ui: &mut egui::Ui, dentro: impl FnOnce(&mut egui::Ui) -> R) -> R {
         ui.horizontal(dentro).inner
     })
     .inner
+}
+
+/// Un botón que abre un menú, del alto de los `small_button` de al lado.
+fn menu_bajo(ui: &mut egui::Ui, texto: &str, dentro: impl FnOnce(&mut egui::Ui)) {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding.y = 0.0;
+        ui.menu_button(texto, dentro);
+    });
 }
 
 /// Lo que mide un botón normal con la letra de la interfaz.

@@ -485,7 +485,7 @@ impl App {
     }
 
     fn emule_botones(&mut self, ui: &mut egui::Ui, v: &Vista, m: &Motor) {
-        ui.menu_button("🗑", |ui| {
+        menu_bajo(ui, "🗑", |ui| {
             if ui.button(msg_lang("Quitar de la lista", "Remove from the list")).clicked() {
                 // Lo que está a medias no se puede dejar: sin su ficha no
                 // sirve. Que se confirme.

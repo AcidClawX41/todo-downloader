@@ -684,7 +684,7 @@ impl App {
         // Sin la VPN no hay sesión: lo quitado volvía con ella, y ▶ no hacía nada.
         let sesion = self.torrent_client.is_some();
         ui.add_enabled_ui(sesion, |ui| {
-            ui.menu_button("🗑", |ui| {
+            menu_bajo(ui, "🗑", |ui| {
                 if ui.button(t(lang, "torrent.remove")).clicked() {
                     self.quitar_torrent(h.id, false);
                     ui.close_menu();
