@@ -846,6 +846,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Quitarlo de la lista mientras se comprueba, sin borrar los archivos: a la
+    /// comprobación se le quitaban de las manos, los daba por perdidos y borraba
+    /// el de verdad, creyendo que era el vacío que se crea al abrir.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quitarlo_mientras_se_comprueba_no_borra_nada() {
+        let dir = carpeta("quitar");
+        // Cada una espera un poco más antes de quitarlo; a la vez, que cerrar tarda.
+        let vueltas: Vec<_> = (0..100u64)
+            .map(|i| {
+                let dir = dir.join(i.to_string());
+                tokio::spawn(async move {
+                    let memoria = dir.join("memoria");
+                    std::fs::create_dir_all(&memoria).unwrap();
+                    let v = datos(300_000, 1);
+                    std::fs::write(dir.join("x.bin"), &v).unwrap();
+                    let t = torrent_de(&dir.join("x.bin"), vec![]).await;
+                    let abrir = || Client::new(dir.clone(), Limits::default(), cerrado(), None, Some(memoria.clone()));
+                    let c = abrir().await.unwrap();
+                    let h = c.add(c.mirar(&t).await.unwrap(), texto(&dir)).await.unwrap();
+                    hasta("comprobado", || h.stats().finished).await;
+                    c.parar().await;
+                    let c = abrir().await.unwrap();
+                    tokio::time::sleep(Duration::from_micros(i * 100)).await;
+                    for h in c.recordados() {
+                        c.remove(&h, false).await;
+                    }
+                    c.parar().await;
+                    std::fs::read(dir.join("x.bin")).is_ok_and(|x| x == v)
+                })
+            })
+            .collect();
+        let mut perdidos = Vec::new();
+        for (i, v) in vueltas.into_iter().enumerate() {
+            if !v.await.unwrap() {
+                perdidos.push(i);
+            }
+        }
+        assert!(perdidos.is_empty(), "ha desaparecido el archivo: {perdidos:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Pausar y reanudar mientras se comprueba lo que ya hay en el disco, en
     /// cualquier momento: se queda como se ha pedido lo último, y baja.
     #[tokio::test(flavor = "multi_thread")]
@@ -937,8 +978,8 @@ mod tests {
         };
         let hb = handle(b.add(de(b.mirar(&t).await.unwrap(), &a), texto(&dir.join("b"))).await.unwrap());
         let r = dir.join("b/x.bin");
-        hasta("baja algo", || hb.snapshot().progress > 0.1).await;
-        assert!(!libre_para_otros(&r), "a medias");
+        hasta("baja algo", || hb.snapshot().state == State::Live && hb.snapshot().progress > 0.1).await;
+        assert!(!libre_para_otros(&r), "a medias: {}", hb.snapshot().progress);
 
         b.pause(&hb.inner).await;
         assert!(!hb.snapshot().finished && libre_para_otros(&r), "a medias y en pausa");
@@ -1298,8 +1339,14 @@ mod tests {
         let c = cliente(dir, l, cerrado(), None).await;
         let donde = if que.is_dir() { que } else { que.parent().unwrap() };
         let h = handle(c.add(c.mirar(&t).await.unwrap(), texto(donde)).await.unwrap());
-        hasta("la semilla", || h.snapshot().finished).await;
-        (c, t)
+        for _ in 0..200 {
+            if h.snapshot().finished {
+                return (c, t);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let s = h.snapshot();
+        panic!("la semilla no está entera: {} {:?} {:?}", s.progress, s.error, h.inner.stats());
     }
 
     async fn de(c: &Client, t: &str, a: &Client) -> Contenido {
@@ -1534,6 +1581,77 @@ mod tests {
         assert!(h.snapshot().finished && h.snapshot().progress == 1.0 && dir.join("b/2 vacío").exists());
         a.parar().await;
         b.parar().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Con el último vacío faltaba una suma, y con todo justo sobraba.
+    #[tokio::test]
+    async fn al_hacer_un_torrent_salen_todas_las_sumas() {
+        let dir = carpeta("sumas");
+        for (i, (medidas, sumas)) in [(vec![100_000, 0], 2), (vec![0, 100_000], 2), (vec![PIEZA, PIEZA], 2), (vec![1u32, 0, 0], 1usize)].into_iter().enumerate() {
+            let o = dir.join(i.to_string());
+            std::fs::create_dir_all(&o).unwrap();
+            for (n, m) in medidas.iter().enumerate() {
+                std::fs::write(o.join(n.to_string()), datos(*m, 1)).unwrap();
+            }
+            let op = librqbit::CreateTorrentOptions { piece_length: Some(PIEZA), ..Default::default() };
+            let t = librqbit::create_torrent(&o, op, &librqbit::spawn_utils::BlockingSpawner::new(1)).await.unwrap();
+            assert_eq!(t.as_info().info.data.pieces.as_ref().len(), sumas * 20, "{medidas:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// En cualquier orden: el de los archivos en un torrent es el que dé el disco
+    /// de quien lo hace.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn los_vacios_pueden_ir_en_cualquier_sitio() {
+        let dir = carpeta("orden");
+        let c = cliente(&dir, Limits::default(), cerrado(), None).await;
+        let medidas = [("1", 1000), ("2 vacio", 0), ("3", 100_000), ("4 vacio", 0), ("5", 200_000)];
+        let mut mal = Vec::new();
+        for i in 0..120usize {
+            // La i-ésima forma de ordenar los cinco.
+            let (mut quedan, mut n, mut orden) = (medidas.to_vec(), i, Vec::new());
+            while !quedan.is_empty() {
+                let k = n % quedan.len();
+                n /= quedan.len();
+                orden.push(quedan.remove(k));
+            }
+            // Los dos vacíos son iguales: con un orden de los dos basta.
+            if orden.iter().position(|x| x.0 == "2 vacio") > orden.iter().position(|x| x.0 == "4 vacio") {
+                continue;
+            }
+            let o = dir.join(format!("o{i}"));
+            std::fs::create_dir_all(&o).unwrap();
+            let (mut todo, mut archivos) = (Vec::new(), String::new());
+            for (nombre, bytes) in &orden {
+                let v = datos(*bytes, 3);
+                std::fs::write(o.join(nombre), &v).unwrap();
+                archivos += &format!("d6:lengthi{bytes}e4:pathl{}:{nombre}ee", nombre.len());
+                todo.extend(v);
+            }
+            let piezas: Vec<u8> = todo.chunks(PIEZA as usize).flat_map(|p| ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, p).as_ref().to_vec()).collect();
+            let nombre = format!("o{i}");
+            let mut t = format!("d4:infod5:filesl{archivos}e4:name{}:{nombre}12:piece lengthi{PIEZA}e6:pieces{}:", nombre.len(), piezas.len()).into_bytes();
+            t.extend(piezas);
+            t.extend(b"ee");
+            let ruta = dir.join(format!("o{i}.torrent"));
+            std::fs::write(&ruta, t).unwrap();
+            let h = handle(c.add(c.mirar(&texto(&ruta)).await.unwrap(), texto(&o)).await.unwrap());
+            for _ in 0..60 {
+                if h.snapshot().finished {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let s = h.snapshot();
+            let mal_uno = h.archivos().iter().any(|f| (f.bajado, f.parte()) != (f.bytes, 1.0));
+            if !s.finished || mal_uno {
+                mal.push((orden.iter().map(|x| x.1).collect::<Vec<_>>(), format!("{} {:?}", s.progress, s.error)));
+            }
+        }
+        assert!(mal.is_empty(), "{mal:#?}");
+        c.parar().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -354,7 +354,8 @@ mod tests {
         std::fs::write(d.join(".oculto"), vec![7u8; 100_000]).unwrap();
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(&d, d.join("vuelta")).unwrap();
+            // Corto: en ext4, uno que lleve a una ruta larga gasta un bloque.
+            std::os::unix::fs::symlink(".", d.join("vuelta")).unwrap();
         }
         std::fs::hard_link(d.join(".oculto"), d.join("otro nombre")).unwrap();
         let av = Avance::default();

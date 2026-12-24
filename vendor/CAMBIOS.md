@@ -53,8 +53,17 @@ ver `LICENSE` en cada una), con estos cambios. En el código llevan el comentari
     (en Windows, sin `:?*"<>|`, sin nombres reservados y sin dos que solo
     cambien en las mayúsculas; en todos, sin pasar de 255). Antes el torrent
     no se podía añadir.
+18. Al abrir, si a un torrent le falta un archivo, solo se quita de su sitio el
+    vacío que se acaba de crear (`remove_file_if_empty`). El punto 8 lo sabía
+    porque no se podía leer, y quitar el torrent de la lista en ese momento
+    borraba el archivo bueno.
+19. `create_torrent`: con el último archivo vacío faltaba la suma del último
+    trozo, y si todo acababa justo en un trozo sobraba una. Y los archivos van
+    ordenados, no como los dé el disco.
+20. Pausar justo entre dar por buena una pieza y sumarla a su archivo perdía la
+    suma: al reanudar, ese archivo no llegaba al 100 % ni se cerraba.
 
 Se han quitado `src/http_api`, `src/tests`, los ejemplos y la interfaz web, que
 la aplicación no usa.
 
-Para actualizar: copiar la versión nueva y volver a aplicar los 17.
+Para actualizar: copiar la versión nueva y volver a aplicar los 20.

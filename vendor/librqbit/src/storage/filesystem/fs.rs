@@ -89,6 +89,14 @@ impl TorrentStorage for FilesystemStorage {
         Ok(std::fs::remove_file(self.output_folder.join(filename))?)
     }
 
+    fn remove_file_if_empty(&self, file_id: usize, filename: &Path) -> anyhow::Result<()> {
+        let m = std::fs::symlink_metadata(self.output_folder.join(filename))?;
+        if m.is_file() && m.len() == 0 {
+            self.remove_file(file_id, filename)?;
+        }
+        Ok(())
+    }
+
     fn ensure_file_length(&self, file_id: usize, len: u64) -> anyhow::Result<()> {
         let f = &self.opened_files.get(file_id).context("no such file")?;
         // Todo Downloader: uno que ya mide lo suyo no se toca, ni se marca.

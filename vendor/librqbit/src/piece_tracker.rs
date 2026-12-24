@@ -101,13 +101,16 @@ impl PieceTracker {
     ///
     /// This is used when pausing a torrent - any pieces that were being downloaded
     /// need to be put back in the queue so they can be re-downloaded on resume.
-    pub fn into_chunks(mut self) -> ChunkTracker {
+    pub fn into_chunks(mut self, file_infos: &FileInfos) -> ChunkTracker {
         // Requeue all in-flight pieces so they'll be re-downloaded on resume
         for piece in self.inflight.into_keys() {
             self.chunks.mark_piece_broken_if_not_have(piece);
         }
         // Todo Downloader: y las que se estaban comprobando.
         self.chunks.requeue_forgotten();
+        // Y las ya buenas que no ha dado tiempo a sumar a su archivo: si no, al
+        // reanudar no llegaba nunca al 100 % ni se daba por acabado.
+        self.chunks.recalculate_per_file_bytes(file_infos);
         self.chunks
     }
 
@@ -628,7 +631,7 @@ mod tests {
         assert_eq!(tracker.inflight_count(), 2);
 
         // Convert back to chunks (simulates pause)
-        let chunks = tracker.into_chunks();
+        let chunks = tracker.into_chunks(&make_test_file_infos(5));
 
         // Create a new tracker and verify pieces are back in queue
         let mut new_tracker = PieceTracker::new(chunks);
@@ -656,8 +659,18 @@ mod tests {
         let piece = tracker.chunks().get_lengths().validate_piece_index(0).unwrap();
         tracker.chunks.reserve_needed_piece(piece);
         assert!(!tracker.chunks.is_queued(piece));
-        let chunks = tracker.into_chunks();
+        let chunks = tracker.into_chunks(&make_test_file_infos(5));
         assert!(chunks.is_queued(piece));
+    }
+
+    /// Todo Downloader: pausar entre dar por buena una pieza y sumarla a su archivo.
+    #[test]
+    fn test_into_chunks_counts_piece_not_yet_added_to_file() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(5));
+        let piece = tracker.chunks().get_lengths().validate_piece_index(0).unwrap();
+        tracker.mark_piece_hash_ok(piece);
+        let chunks = tracker.into_chunks(&make_test_file_infos(5));
+        assert_eq!(chunks.per_file_have_bytes(), [16384]);
     }
 
     #[test]

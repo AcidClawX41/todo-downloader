@@ -29,6 +29,8 @@ fn walk_dir_find_paths(dir: &Path, out: &mut Vec<Cow<'_, Path>>) -> anyhow::Resu
             .filter(|e| e.file_type().is_file())
             .map(|e| e.path().to_owned().into()),
     );
+    // Todo Downloader: siempre en el mismo orden, y no en el que dé el disco.
+    out.sort();
     Ok(())
 }
 
@@ -154,7 +156,10 @@ async fn create_torrent_raw<'a>(
         }
     }
 
-    if remaining_piece_length > 0 && length > 0 {
+    // Todo Downloader: el último trozo, si se ha quedado a medias. Se miraba lo que
+    // medía el último archivo: si estaba vacío faltaba una suma, y si todo acababa
+    // justo en un trozo entero, sobraba.
+    if remaining_piece_length < piece_length {
         piece_hashes.extend_from_slice(&piece_checksum.finish());
     }
     Ok(CreateTorrentRawResult {

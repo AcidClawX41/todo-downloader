@@ -803,7 +803,7 @@ impl TorrentStateLive {
             .take()
             .context("bug: pausing already paused torrent")?;
         // into_chunks() will requeue any in-flight pieces
-        let chunk_tracker = piece_tracker.into_chunks();
+        let chunk_tracker = piece_tracker.into_chunks(&self.metadata.file_infos);
         let files = self.files.take()?;
         // Todo Downloader: en pausa se suelta todo. Si se pausa justo al acabar, aún
         // no se ha dicho que está entero.

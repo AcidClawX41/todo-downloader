@@ -184,7 +184,7 @@ impl ChunkTracker {
         Ok(ct)
     }
 
-    fn recalculate_per_file_bytes(&mut self, file_infos: &FileInfos) {
+    pub(crate) fn recalculate_per_file_bytes(&mut self, file_infos: &FileInfos) {
         for (slot, fi) in self.per_file_bytes.iter_mut().zip(file_infos.iter()) {
             *slot = fi
                 .piece_range
