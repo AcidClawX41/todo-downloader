@@ -272,10 +272,10 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
         "btn.start_all" => entry!("▶  Iniciar todo", "▶  Start all"),
         "btn.pause_all" => entry!("⏸  Pausar todo", "⏸  Pause all"),
         "btn.add_links" => entry!("➕  Añadir enlaces", "➕  Add links"),
-        "btn.import" => entry!("📂  Importar TXT/JSON", "📂  Import TXT/JSON"),
+        "btn.import" => entry!("🗁  Importar TXT/JSON", "🗁  Import TXT/JSON"),
         "btn.clean_completed" => entry!("🗑  Limpiar completados", "🗑  Clear completed"),
         "btn.clear_all" => entry!("🗑  Vaciar cola", "🗑  Empty queue"),
-        "btn.open_dest" => entry!("📁  Abrir carpeta destino", "📁  Open destination folder"),
+        "btn.open_dest" => entry!("🗀  Abrir carpeta destino", "🗀  Open destination folder"),
         "btn.retry_all" => entry!("🔁  Reintentar todos", "🔁  Retry all"),
         "btn.search_hint" => entry!("🔍  Buscar…", "🔍  Search…"),
         "btn.paste" => entry!("📋 Pegar", "📋 Paste"),
@@ -283,7 +283,7 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
         "btn.all" => entry!("Todos", "All"),
         "btn.none" => entry!("Ninguno", "None"),
         "btn.browse" => entry!("Examinar…", "Browse…"),
-        "btn.open" => entry!("📁 Abrir", "📁 Open"),
+        "btn.open" => entry!("🗀 Abrir", "🗀 Open"),
         "btn.update_latest" => entry!("🔄 Actualizar a la última versión", "🔄 Update to latest version"),
         "btn.cancel" => entry!("Cancelar", "Cancel"),
 
@@ -705,6 +705,7 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
 
         // ---------- BitTorrent ----------
         "nav.torrents" => entry!("Torrent", "Torrent"),
+        "nav.disk" => entry!("Disco", "Disk"),
         "torrent.title" => entry!("Descargas por Torrent", "Torrent downloads"),
         "torrent.subtitle" => entry!(
             "Pega un enlace magnet o un archivo .torrent. Sin anuncios, sin otro programa que instalar.",
@@ -1166,6 +1167,97 @@ pub fn clientes_titulo(n: usize) -> String {
 
 pub fn torrent_elegidos(n: usize, bytes: &str) -> String {
     format!("{} · {bytes}", cuantos(n, ["archivo elegido", "archivos elegidos"], ["file chosen", "files chosen"]))
+}
+
+pub fn torrent_falta(archivo: &str) -> String {
+    if lang() == Lang::Es {
+        format!("Falta «{archivo}»: se ha borrado o movido. Devuélvelo a su sitio y pulsa ▶, o pulsa ▶ para bajarlo otra vez.")
+    } else {
+        format!("“{archivo}” is missing: it was deleted or moved. Put it back and press ▶, or press ▶ to download it again.")
+    }
+}
+
+pub fn sin_carpeta(donde: &str) -> String {
+    if lang() == Lang::Es {
+        format!("No se puede usar la carpeta «{donde}». Si está en un disco externo o en la red, conéctalo y vuelve a intentarlo.")
+    } else {
+        format!("The folder “{donde}” cannot be used. If it is on an external or network drive, connect it and try again.")
+    }
+}
+
+/// Mirando qué traen los que se acaban de añadir.
+pub fn torrent_buscando(n: usize) -> String {
+    match (lang() == Lang::Es, n) {
+        (true, 1) => "Buscando a alguien que lo tenga…".into(),
+        (true, _) => format!("Buscando a alguien que los tenga ({n})…"),
+        (false, 1) => "Looking for someone who has it…".into(),
+        (false, _) => format!("Looking for someone who has them ({n})…"),
+    }
+}
+
+/// Los que esperan detrás de este para elegir sus archivos.
+pub fn torrent_detras(n: usize) -> String {
+    let g = cuantos(n, ["torrent", "torrents"], ["torrent", "torrents"]);
+    if lang() == Lang::Es { format!("Después, {g} más") } else { format!("Then, {g} more") }
+}
+
+/// Los que ya no se pueden seguir al volver a abrir.
+pub fn torrents_perdidos(n: usize) -> String {
+    let g = cuantos(n, ["torrent", "torrents"], ["torrent", "torrents"]);
+    if lang() == Lang::Es {
+        format!("No se ha podido recuperar {g}: los datos guardados están dañados. Al añadir otra vez lo mismo, sigue con lo ya bajado.")
+    } else {
+        format!("{g} could not be recovered: the saved data is damaged. Add the same again and it carries on from what was downloaded.")
+    }
+}
+
+pub fn torrent_sin_borrar(donde: &str) -> String {
+    if lang() == Lang::Es {
+        format!("no se ha podido borrar {donde}. ¿Lo tiene abierto otro programa?")
+    } else {
+        format!("could not delete {donde}. Does another program have it open?")
+    }
+}
+
+/// Lo que queda en el disco, y si no llega, que no cabe.
+pub fn torrent_sitio(hace_falta: &str, libre: &str, cabe: bool) -> String {
+    match (lang() == Lang::Es, cabe) {
+        (true, true) => format!("Quedan {libre} libres en esa carpeta"),
+        (true, false) => format!("⚠ No cabe: hacen falta {hace_falta} y quedan {libre}"),
+        (false, true) => format!("{libre} free in that folder"),
+        (false, false) => format!("⚠ It does not fit: it needs {hace_falta} and there are {libre} left"),
+    }
+}
+
+/// Qué ha contestado el router, y si es buena noticia (`None`: aún no se sabe).
+pub fn router(e: &crate::router::Estado, puerto: u16) -> (String, Option<bool>) {
+    use crate::router::Estado as E;
+    let es = lang() == Lang::Es;
+    let di = |a: String, b: String| if es { a } else { b };
+    match e {
+        E::Preguntando => (di("Preguntando al router…".into(), "Asking the router…".into()), None),
+        E::Abierto { directo: true } => (di(format!("✔ El router ha abierto el puerto {puerto}"), format!("✔ The router opened port {puerto}")), Some(true)),
+        E::Abierto { directo: false } => (
+            di(
+                format!("⚠ El router ha abierto el puerto {puerto}, pero tiene otro delante: tu proveedor comparte la dirección entre varios clientes (CG-NAT) o hay dos routers. Desde fuera no se llega; al proveedor puedes pedirle una dirección propia."),
+                format!("⚠ The router opened port {puerto}, but there is another one in front: your provider shares the address among customers (CG-NAT) or you have two routers. It cannot be reached from outside; you can ask your provider for an address of your own."),
+            ),
+            Some(false),
+        ),
+        E::Nadie => (
+            di("⚠ No ha contestado ningún router. Mira si tiene UPnP activado, o abre el puerto a mano.".into(), "⚠ No router answered. Check that it has UPnP turned on, or open the port by hand.".into()),
+            Some(false),
+        ),
+        E::Ocupado => (
+            di(format!("⚠ El puerto {puerto} ya lo usa otro equipo de tu red. Pon otro número."), format!("⚠ Port {puerto} is already used by another device on your network. Pick another number.")),
+            Some(false),
+        ),
+        E::No(0) => (di("⚠ El router ha dejado de contestar.".into(), "⚠ The router stopped answering.".into()), Some(false)),
+        E::No(n) => (
+            di(format!("⚠ El router no ha querido abrirlo (error {n}). Tendrás que abrirlo a mano."), format!("⚠ The router refused to open it (error {n}). You will have to open it by hand.")),
+            Some(false),
+        ),
+    }
 }
 
 /// Estado de la conexión: puerto y lista de bloqueo.

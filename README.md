@@ -148,6 +148,8 @@ and grew into something that handles 1000+ sites:
   SOCKS5 proxy.
 - **A complete torrent client**: seeders and leechers with their country, file
   selection, VPN-only mode, SOCKS5 without leaks, blocklist and share ratio.
+- **A Disk tab** that shows what fills a drive, hidden files included, and moves what you
+  tick to the Recycle Bin.
 - **An eMule tab** that searches and downloads from the eD2k network, through its
   servers and **Kad**, with nothing else installed.
 - **Queue control**: speed limit, schedule, order, a warning for what you already
@@ -417,7 +419,7 @@ The Moebooru pair are deliberately not queried for profiles: they expose a
 - **MEGA.nz public links, natively.** Public file and folder links are downloaded by an engine compiled into the binary — no MEGAcmd, no browser automation, no helper executable. MEGA never sees your decryption key: it lives only in the URL fragment, so the file is decrypted **on your machine** while it streams to disk. Full `.part` resume works because AES-CTR is seekable, and every download is checked against MEGA's own file MAC before the final filename is created — a corrupt or truncated transfer never appears as a completed file. A folder link expands into one queue row per file, each with its own progress, pause and error. **Account login is not supported and no MEGA credentials are ever requested or stored.**
 - **Quality or only the sound.** Before a video is queued, choose a maximum resolution, MP4, or the audio alone as MP3, M4A or Opus. YouTube needs a JavaScript engine to offer every quality: Node or Bun are used if present, and Deno installs from Settings.
 - **MEGA's quota, waited out.** When the free data of your connection runs out, its downloads wait for the time MEGA states and carry on where they were.
-- **Native BitTorrent** (magnet + `.torrent`) in its own **Torrent** tab, built on [librqbit](https://github.com/ikatson/rqbit) (Rust, Apache-2.0; the four small changes made to it are listed in [`vendor/CAMBIOS.md`](vendor/CAMBIOS.md)). No external client and no ads: it compiles into the single binary. It lists **every seeder and leecher** with country, program and speeds; others see you as *Todo Downloader*, the program, never a personal name; lets you **pick files**; and has the privacy options a torrent client should: **only through your VPN** (cut if it drops), SOCKS5 without leaks, a blocklist, and switches for DHT, trackers, local discovery, incoming connections and UPnP. Downloading also shares, up to the ratio you set, and the tab says so.
+- **Native BitTorrent** (magnet + `.torrent`) in its own **Torrent** tab, built on [librqbit](https://github.com/ikatson/rqbit) (Rust, Apache-2.0; the changes made to it are listed in [`vendor/CAMBIOS.md`](vendor/CAMBIOS.md)). No external client and no ads: it compiles into the single binary. It lists **every seeder and leecher** with country, program and speeds; others see you as *Todo Downloader*, the program, never a personal name; lets you **pick files**; and has the privacy options a torrent client should: **only through your VPN** (cut if it drops), SOCKS5 without leaks, a blocklist, and switches for DHT, trackers, local discovery, incoming connections and UPnP. Downloading also shares, up to the ratio you set, and the tab says so.
 - **eMule network** in its own **eMule** tab, with a client written for this app: search the eD2k servers, download from several people at once with every part verified, resume and share back. No eMule or aMule needed. It also asks **Kad**, the network that needs no servers. It has no protocol encryption.
 - **Queue control**: a speed limit for the whole queue, a schedule, *this one first*, a warning for links you already downloaded, a notification when it ends and unzip on completion.
 - **Optional proxy** (HTTP or SOCKS5) for the app, yt-dlp and gallery-dl, with a test button. Only you switch it on.
@@ -429,6 +431,27 @@ The Moebooru pair are deliberately not queried for profiles: they expose a
 - **Real pause and resume** using HTTP Range over `.part` files. Pause also terminates engine subprocesses and their whole process tree — yt-dlp and gallery-dl are PyInstaller bundles that run Python in a grandchild process, so killing only what you spawned leaves an orphan downloading.
 - **Resumable galleries.** gallery-dl keeps an archive of what it already fetched, so when a site cuts you off halfway through a 400-post profile, *Retry* picks up where it stopped instead of starting over and hitting the same wall forever. Clearable from Settings.
 - Exponential backoff retries and per-site request spacing — Instagram gets 6–12 s between requests, everything else 1.5 s.
+
+### Disk: what takes up the space
+
+A **Disk** tab, written for this app, that looks at a whole drive or a folder — hidden
+files included — and shows what fills it: a list by folders, a **map** where each file is as
+big as the space it takes, the biggest files, and the total by type. Scanning changes nothing.
+
+![The Disk tab: folders with the space they take, and a map with every file](docs/media/screenshot-disk.png)
+
+- **Deep scan** (Windows, NTFS): reads the drive's index (the MFT) in one go instead of
+  opening every folder, so it also sees what Windows will not let you open, such as files
+  already deleted that some program still holds. A second copy of the program does it with
+  administrator permission, only reads, and closes.
+- It tells you **how much is in use that the scan could not see**, instead of leaving you
+  guessing.
+- **Remove what you tick**: it goes to the Recycle Bin, after a confirmation that lists it.
+  The app itself never deletes for good. If something cannot be moved, it says why and,
+  on Windows, which program has it open.
+- Windows itself, installed programs and your main folders cannot be ticked; it explains the
+  right way to remove each one.
+- Optional entry in the Windows right-click menu for folders and drives.
 
 ### Booru browser
 

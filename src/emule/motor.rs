@@ -35,6 +35,7 @@ use super::{
     Salida, Valor, CUANTOS,
 };
 use crate::limite::Limite;
+use crate::router::{Puerto, Via};
 use crate::torrents::Par;
 
 const ED2K: u8 = 0xE3;
@@ -146,6 +147,10 @@ struct Bajada {
     en_kad: Option<Instant>,
     dicho_en_kad: Option<Instant>,
     comprobando: usize,
+    /// Puede haber partes enteras sin comprobar, o estar todo y sin acabar.
+    repasar: bool,
+    /// Segundos sin bajar ni subir nada.
+    quieto: u32,
     bajado: u64,
     v_baja: f64,
     v_sube: f64,
@@ -163,6 +168,8 @@ impl Bajada {
             en_kad: None,
             dicho_en_kad: None,
             comprobando: 0,
+            repasar: true,
+            quieto: 0,
             bajado: 0,
             v_baja: 0.0,
             v_sube: 0.0,
@@ -172,6 +179,15 @@ impl Bajada {
 
     fn quiere(&self) -> bool {
         !self.a.ficha.pausada && !self.a.ficha.acabada && self.error.is_none()
+    }
+
+    /// Con todas las partes buenas, le quita el `.part`.
+    fn rematar(&mut self) {
+        if self.a.todo_bueno() {
+            if let Err(e) = self.a.acabar() {
+                self.error = Some(e.to_string());
+            }
+        }
     }
 
     fn da(&self, compartir: bool) -> bool {
@@ -290,6 +306,7 @@ pub struct Motor {
     /// En las pruebas todos están en este equipo.
     solo_publicas: bool,
     tarea: Mutex<Option<tokio::task::AbortHandle>>,
+    router: Mutex<Option<Puerto>>,
 }
 
 /// Cómo va una descarga, para enseñarla.
@@ -333,6 +350,8 @@ pub struct Red {
     /// El puerto está libre y se escucha en él.
     pub oye: bool,
     pub sin_vpn: bool,
+    /// Qué ha contestado el router, si se le ha pedido abrir el puerto.
+    pub router: Option<crate::router::Estado>,
     /// Cuántos contestaron en la última consulta a Kad.
     pub kad: usize,
 }
@@ -385,6 +404,7 @@ impl Motor {
             solo_publicas,
             salida,
             tarea: Mutex::new(None),
+            router: Mutex::new(None),
         });
         m.limitar(o.baja_kbps, o.sube_kbps);
         let t = tokio::spawn(latido(m.clone(), servidores, o.upnp));
@@ -398,6 +418,13 @@ impl Motor {
         self.d.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Pide al router que abra el puerto, o lo cierra.
+    fn router(&self, abrir: bool) {
+        if let Ok(mut r) = self.router.lock() {
+            *r = abrir.then(|| Puerto::abrir(self.puerto, &[Via::Tcp]));
+        }
+    }
+
     pub fn limitar(&self, baja: u32, sube: u32) {
         self.baja.poner(baja);
         self.sube.poner(sube);
@@ -408,7 +435,9 @@ impl Motor {
         if let Some(t) = self.tarea.lock().ok().and_then(|mut t| t.take()) {
             t.abort();
         }
+        self.router(false);
         self.guardar();
+        self.d().bajadas.values_mut().for_each(|b| b.a.cerrar());
     }
 
     pub fn anadir(&self, e: &super::Enlace, carpeta: &Path) -> bool {
@@ -431,8 +460,8 @@ impl Motor {
         if let Some(b) = self.d().bajadas.get_mut(h) {
             b.a.ficha.pausada = si;
             b.a.sucia = true;
-            if !si {
-                b.error = None;
+            if !si && b.error.take().is_some() {
+                b.repasar = true;
             }
         }
     }
@@ -456,7 +485,7 @@ impl Motor {
 
     pub fn red(&self) -> Red {
         let d = self.d();
-        Red { servidor: d.servidor.filter(|_| d.id != 0), id_alto: !bajo(d.id), puerto: self.puerto, oye: d.oye, sin_vpn: d.sin_vpn, kad: self.kad.get().map_or(0, Kad::vivos) }
+        Red { servidor: d.servidor.filter(|_| d.id != 0), id_alto: !bajo(d.id), puerto: self.puerto, oye: d.oye, sin_vpn: d.sin_vpn, kad: self.kad.get().map_or(0, Kad::vivos), router: self.router.lock().ok().and_then(|r| r.as_ref().map(Puerto::estado)) }
     }
 
     pub fn vistas(&self) -> Vec<Vista> {
@@ -599,13 +628,7 @@ fn escuchar(puerto: u16, salida: &Salida) -> Result<tokio::net::TcpListener> {
 /// Lo que mantiene vivo el motor. Todo lo demás cuelga de aquí: al parar esta
 /// tarea se cae la red entera.
 async fn latido(m: Arc<Motor>, servidores: Servidores, upnp: bool) {
-    // Lo que se cerró entero y sin comprobar.
-    let pendientes: Vec<_> =
-        m.d().bajadas.iter_mut().flat_map(|(h, b)| b.a.pendientes().into_iter().map(|c| (*h, c)).collect::<Vec<_>>()).collect();
-    let mut sueltas = JoinSet::new();
-    for (h, c) in pendientes {
-        sueltas.spawn(comprobar(m.clone(), h, c));
-    }
+    repasar(&m);
     m.d().sin_vpn = !crate::torrents::hay_vpn(&m.salida.adaptador);
     crate::torrents::esperar_vpn(&m.salida.adaptador, true).await;
     let Entradas { servidores, nodos } = servidores.await;
@@ -622,14 +645,8 @@ async fn latido(m: Arc<Motor>, servidores: Servidores, upnp: bool) {
         // dirección de verdad.
         if m.salida.proxy.is_none() {
             red.spawn(recibir_gente(m.clone()));
-            if upnp {
-                let p = m.puerto;
-                red.spawn(async move {
-                    if let Ok(u) = librqbit_upnp::UpnpPortForwarder::new(vec![p], None, None) {
-                        u.run_forever().await;
-                    }
-                });
-            }
+            // Con una VPN elegida abriría la conexión de casa, no la suya.
+            m.router(upnp && m.salida.adaptador.is_empty());
         }
         red.spawn(servidor_fijo(m.clone(), servidores.clone()));
         red.spawn(visitas(m.clone(), servidores.clone()));
@@ -637,6 +654,7 @@ async fn latido(m: Arc<Motor>, servidores: Servidores, upnp: bool) {
         red.spawn(por_kad(m.clone()));
         crate::torrents::esperar_vpn(&m.salida.adaptador, false).await;
         red.shutdown().await;
+        m.router(false);
         m.fuera_del_servidor();
         let mut d = m.d();
         (d.sin_vpn, d.oye) = (true, false);
@@ -674,6 +692,7 @@ async fn cada_segundo(m: Arc<Motor>) {
         sleep(Duration::from_secs(1)).await;
         n += 1;
         while gente.try_join_next().is_some() {}
+        repasar(&m);
         let mut ir = Vec::new();
         {
             let mut d = m.d();
@@ -686,6 +705,10 @@ async fn cada_segundo(m: Arc<Motor>) {
             for (h, b) in &mut d.bajadas {
                 let (baja, sube) = (b.bajado - b.antes.0, b.a.ficha.subido - b.antes.1);
                 b.antes = (b.bajado, b.a.ficha.subido);
+                b.quieto = if baja + sube == 0 { b.quieto.saturating_add(1) } else { 0 };
+                if b.quieto > 10 || b.a.ficha.pausada {
+                    b.a.cerrar();
+                }
                 b.v_baja = b.v_baja * 0.7 + baja as f64 * 0.3;
                 b.v_sube = b.v_sube * 0.7 + sube as f64 * 0.3;
                 if b.v_baja < 1.0 {
@@ -727,6 +750,24 @@ async fn cada_segundo(m: Arc<Motor>) {
         if n.is_multiple_of(5) {
             m.guardar();
         }
+    }
+}
+
+/// Lo que se quedó entero y sin comprobar, o comprobado y sin acabar: al cerrar a
+/// medias, o por un error que ya se ha arreglado.
+fn repasar(m: &Arc<Motor>) {
+    let mut d = m.d();
+    for (h, b) in d.bajadas.iter_mut().filter(|(_, b)| b.repasar && b.comprobando == 0) {
+        b.repasar = false;
+        if !b.a.mirar_disco() {
+            let d = b.a.ficha.ruta.parent().unwrap_or(Path::new(""));
+            b.error = Some(crate::i18n::sin_carpeta(&d.to_string_lossy()));
+            continue;
+        }
+        for c in b.a.pendientes() {
+            tokio::spawn(comprobar(m.clone(), *h, c));
+        }
+        b.rematar();
     }
 }
 
@@ -789,8 +830,8 @@ async fn comprobar(m: Arc<Motor>, h: Hash, c: Comprobar) {
         b.comprobando += 1;
     }
     let r = tokio::task::spawn_blocking(move || (c.hacer(), c)).await;
-    let mut d = m.d();
-    let d = &mut *d;
+    let mut candado = m.d();
+    let d = &mut *candado;
     let Some(b) = d.bajadas.get_mut(&h) else { return };
     b.comprobando -= 1;
     match r {
@@ -803,10 +844,11 @@ async fn comprobar(m: Arc<Motor>, h: Hash, c: Comprobar) {
         Ok((Err(e), _)) => b.error = Some(e.to_string()),
         Err(e) => b.error = Some(e.to_string()),
     }
-    if b.a.todo_bueno() {
-        if let Err(e) = b.a.acabar() {
-            b.error = Some(e.to_string());
-        }
+    b.rematar();
+    if b.a.ficha.acabada {
+        // Sin esperar a los cinco segundos: cortado ahora, se bajaría otra vez.
+        drop(candado);
+        m.guardar();
     }
 }
 
@@ -2149,6 +2191,108 @@ mod tests {
         assert_ne!(b.quien, yo);
         b.cerrar();
         a.cerrar();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Los de tamaño exacto llevan una parte de más, vacía, y la red la cuenta.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn los_de_tamano_exacto_acaban() {
+        let d = carpeta("exacto");
+        for n in [PARTE as usize - 1, PARTE as usize, PARTE as usize * 2] {
+            let v = datos(n);
+            let (x, b) = (d.join("x.bin"), d.join(n.to_string()));
+            std::fs::write(&x, &v).unwrap();
+            let a = motor(vec![], None, 0).await;
+            sembrar(&a, &x);
+            let m = motor(vec![], None, 0).await;
+            m.anadir(&enlace(&v, vec![aqui(a.puerto)]), &b);
+            hasta("acaba", || m.vistas()[0].acabada).await;
+            assert!(std::fs::read(b.join("La cosa.bin")).unwrap() == v, "{n}");
+            a.cerrar();
+            m.cerrar();
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Se ha borrado el `.part` por fuera: error, y con ▶ empieza de nuevo. Se
+    /// quedaba buscando para siempre, porque todas las partes eran ya buenas.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tras_un_error_al_acabar_se_puede_seguir() {
+        let d = carpeta("error");
+        let v = datos(1_500_000);
+        std::fs::write(d.join("x.bin"), &v).unwrap();
+        let a = motor(vec![], None, 700).await;
+        sembrar(&a, &d.join("x.bin"));
+        let b = motor(vec![], None, 0).await;
+        let e = enlace(&v, vec![aqui(a.puerto)]);
+        b.anadir(&e, &d.join("b"));
+        hasta("baja", || b.vistas()[0].bajado > 0).await;
+        std::fs::remove_file(d.join("b/La cosa.bin.part")).unwrap();
+        hasta("falla", || matches!(b.vistas()[0].estado, Estado::Error(_))).await;
+        b.pausar(&e.hash, false);
+        // De otro: al de antes no se le pide enseguida, que contaría como insistir.
+        let c = motor(vec![], None, 0).await;
+        sembrar(&c, &d.join("x.bin"));
+        b.anadir(&enlace(&v, vec![aqui(c.puerto)]), &d.join("b"));
+        hasta("acaba", || b.vistas()[0].acabada).await;
+        c.cerrar();
+        assert!(std::fs::read(d.join("b/La cosa.bin")).unwrap() == v);
+        a.cerrar();
+        b.cerrar();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Cerrado de golpe justo al acabar, antes o después de quitarle el `.part`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cortado_justo_al_acabar_no_se_vuelve_a_bajar() {
+        let d = carpeta("justo");
+        for con_part in [true, false] {
+            let memoria = d.join(format!("memoria {con_part}"));
+            std::fs::create_dir_all(&memoria).unwrap();
+            let x = d.join(format!("{con_part}.bin"));
+            std::fs::write(&x, datos(500_000)).unwrap();
+            let f = Ficha::sin_acabar(&x);
+            if con_part {
+                std::fs::rename(&x, d.join("true.bin.part")).unwrap();
+            }
+            Archivo::nuevo(f.clone()).guardar(&ficha_en(&memoria, &f.hash)).unwrap();
+            let m = motor(vec![], Some(memoria), 0).await;
+            hasta("está", || m.vistas()[0].acabada).await;
+            assert!(x.exists() && std::fs::read_dir(&d).unwrap().flatten().all(|e| e.path().extension().is_none_or(|e| e != "part")));
+            m.cerrar();
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Al abrir con el disco externo sin enchufar se daba por perdido lo bajado, y
+    /// al enchufarlo se empezaba de nuevo encima.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sin_su_disco_no_se_olvida_lo_bajado() {
+        let d = carpeta("disco");
+        let (memoria, disco) = (d.join("memoria"), d.join("disco"));
+        let v = datos(3_000_000);
+        std::fs::write(d.join("x.bin"), &v).unwrap();
+        let a = motor(vec![], None, 600).await;
+        sembrar(&a, &d.join("x.bin"));
+        let b = motor(vec![], Some(memoria.clone()), 0).await;
+        let e = enlace(&v, vec![aqui(a.puerto)]);
+        b.anadir(&e, &disco);
+        hasta("baja", || b.vistas()[0].bajado > 400_000).await;
+        b.pausar(&e.hash, true);
+        sleep(Duration::from_millis(1500)).await;
+        let bajado = b.vistas()[0].bajado;
+        // En pausa se suelta: abierto, Windows no dejaría.
+        hasta("se puede quitar el disco", || std::fs::rename(&disco, d.join("quitado")).is_ok()).await;
+        b.cerrar();
+        a.cerrar();
+        let b = motor(vec![], Some(memoria.clone()), 0).await;
+        b.pausar(&e.hash, false);
+        hasta("lo dice", || matches!(b.vistas()[0].estado, Estado::Error(_))).await;
+        b.cerrar();
+        std::fs::rename(d.join("quitado"), &disco).unwrap();
+        let b = motor(vec![], Some(memoria), 0).await;
+        assert_eq!(b.vistas()[0].bajado, bajado);
+        b.cerrar();
         let _ = std::fs::remove_dir_all(&d);
     }
 

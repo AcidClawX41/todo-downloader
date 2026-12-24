@@ -141,6 +141,14 @@ impl<U: TorrentStorage> TorrentStorage for WriteThroughCacheStorage<U> {
     fn on_piece_completed(&self, piece_index: ValidPieceIndex) -> anyhow::Result<()> {
         self.underlying.on_piece_completed(piece_index)
     }
+
+    fn on_file_completed(&self, file_id: usize) -> anyhow::Result<()> {
+        self.underlying.on_file_completed(file_id)
+    }
+
+    fn release_files(&self) {
+        self.underlying.release_files()
+    }
 }
 
 #[cfg(test)]

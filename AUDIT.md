@@ -107,7 +107,6 @@ Fix: `Option<u64>` instead of `u64`, and an indeterminate bar when it is `None`.
 | GIF panel | `load_random_tip_gif` | Four silent `return Vec::new()`; a corrupt GIF is indistinguishable from none. Frame cap of 120 but no pixel cap: 1920×1080 × 120 ≈ 950 MB of texture |
 | `short_hash` | `main.rs` | Uses `DefaultHasher`, whose algorithm is not guaranteed stable across Rust versions, while the comment calls it stable. Changing it renames already-downloaded content, so defer |
 | `cargo fmt` | all files | 217 hunks. Should be one commit containing nothing else |
-| Receiver concurrency | `receiver.rs` | Single-threaded accept loop; a connection that opens and sends nothing blocks it for the 10 s read timeout. Localhost only |
 | Code signing | CI | Binaries are unsigned; SmartScreen and AV warn. Needs a signing strategy and secret handling |
 | Modularization | `main.rs` | 5 900+ lines carrying UI, routing, process control, installers and progress parsing. Only after the P0 work is covered by tests |
 

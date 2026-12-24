@@ -239,6 +239,37 @@ here, download it again: the app will not tell you, because the number is the sa
 - **Torrents no longer get stuck at 99 %.** Pausing while a piece was being checked
   could lose it for good. Speed shows from the start, the percentage has a decimal
   and countries are no longer cut in half.
+- **A finished torrent can be opened right away.** On Windows the app kept the file
+  locked for as long as the torrent was on the list, so other programs could not
+  open it, and deleting it from Explorer did not free the space. Now it is free
+  once complete, and also while paused.
+- **Torrents say what went wrong.** A file deleted from outside is reported instead
+  of being silently downloaded again, a full disk is announced before starting and
+  explained if it happens, and after an error there is a button to go on.
+- **Opening the port on the router (UPnP) works on far more routers**, including
+  PPPoE lines and newer ones, for TCP and UDP, and the app now tells you what the
+  router answered. With "Only with this VPN" set it is not asked.
+- **New Disk tab: what takes up the space.** A list, a map, the biggest files (hidden
+  ones too) and the total by type, for a drive or a folder. What you tick goes to the
+  Recycle Bin; Windows, installed programs and your main folders are protected. On
+  Windows, a deep scan reads the drive's index and sees what is normally out of reach.
+- **Torrents are not lost any more**: not with a full disk, not when adding several at
+  once, and not when their external drive is unplugged. Closing halfway no longer
+  downloads the last part again, very low speed limits work, and names Windows does
+  not allow are adapted. New: copy the magnet link, and add several `.torrent` files
+  at once or by dropping them on the window.
+- **eMule** can carry on after an error or a sudden close at the very end, and does not
+  forget what it had when its drive is missing.
+- **Two downloads with the same name no longer write to the same file**, and a file that
+  changes on the server halfway is not mixed with the old one. An error page is no
+  longer saved as if it were the file.
+- **Tokens and cookies stay with the site they belong to**: with several connections per
+  file they were also sent to the server it redirected to.
+- **The queue waits for as long as the server asks** (`Retry-After`), copes with sites that
+  allow fewer connections, and says in plain words that the disk is full. A speed limit
+  written as "2 MB/s" is understood.
+- **Everything fits in the smallest window**: nothing overlaps, the tables shrink with it
+  and long names end in dots instead of hiding buttons. Icons are no longer crooked.
 - **A download that keeps advancing is not given up.** Three cuts of the line ended
   it in error, even with hundreds of megabytes gained each time. Now only attempts
   that gain nothing count (direct links, MEGA, file hosts, Kemono).

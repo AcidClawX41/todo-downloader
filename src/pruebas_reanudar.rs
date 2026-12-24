@@ -274,8 +274,8 @@ fn la_fila_vuelve_como_estaba_y_lo_que_bajaba_en_pausa() {
 #[test]
 fn un_fallo_del_disco_no_se_confunde_con_uno_de_red() {
     let lleno = if cfg!(windows) { 112 } else { 28 };
-    assert!(fallo_de_carpeta(&std::io::Error::from_raw_os_error(lleno).to_string()));
-    assert!(!fallo_de_carpeta("error sending request (os error 104)"));
-    assert!(!fallo_de_carpeta("tcp connect error (os error 10054)"));
-    assert!(!fallo_de_carpeta("HTTP 503"));
+    assert!(fallo_de_carpeta(&std::io::Error::from_raw_os_error(lleno).to_string()).is_some_and(|s| s.contains("disco") || s.contains("disk")));
+    assert!(fallo_de_carpeta("error sending request (os error 104)").is_none());
+    assert!(fallo_de_carpeta("tcp connect error (os error 10054)").is_none());
+    assert!(fallo_de_carpeta("HTTP 503").is_none());
 }

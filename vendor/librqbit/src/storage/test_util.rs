@@ -30,6 +30,8 @@ pub(crate) fn piece(id: u32) -> ValidPieceIndex {
 pub(crate) struct Probe {
     /// The pieces on_piece_completed() was called for, in order.
     pub completed: Mutex<Vec<u32>>,
+    pub files_completed: Mutex<Vec<usize>>,
+    pub released: Mutex<usize>,
 }
 
 impl TorrentStorage for Probe {
@@ -69,6 +71,15 @@ impl TorrentStorage for Probe {
         self.completed.lock().push(piece_index.get());
         Ok(())
     }
+
+    fn on_file_completed(&self, file_id: usize) -> anyhow::Result<()> {
+        self.files_completed.lock().push(file_id);
+        Ok(())
+    }
+
+    fn release_files(&self) {
+        *self.released.lock() += 1;
+    }
 }
 
 // Everything a wrapper has to pass through to the storage it wraps and can't decide on
@@ -80,5 +91,11 @@ pub(crate) fn assert_forwards_defaults<S: TorrentStorage>(storage: &S, probe: &P
         vec![1],
         "on_piece_completed() didn't reach the storage: a store that makes a piece \
          visible there never gets told"
+    );
+    storage.on_file_completed(3).unwrap();
+    storage.release_files();
+    assert_eq!(
+        (&*probe.files_completed.lock(), *probe.released.lock()),
+        (&vec![3], 1)
     );
 }

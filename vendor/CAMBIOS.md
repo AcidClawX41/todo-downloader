@@ -20,8 +20,41 @@ ver `LICENSE` en cada una), con estos cambios. En el código llevan el comentari
 6. Una pieza recién bajada no está ni pedida ni hecha mientras se comprueba.
    Si se pausaba entonces, o no se podía leer, no la pedía nadie más y el
    torrent se quedaba al 99 % con semillas conectadas.
+7. El motor tenía cada archivo abierto para escribir mientras el torrent
+   estuviera en la lista, aun entero y en pausa. En Windows casi ningún otro
+   programa podía abrirlo, y al borrarlo desde el Explorador desaparecía sin
+   liberar el espacio. Ahora lo entero se tiene solo para leer y sin la marca de
+   archivo con huecos, en pausa no se tiene nada abierto, y mientras está en uso
+   Windows no deja borrarlo.
+8. Un archivo que ya no está se dice (`FilesMissing`) al abrir y al reanudar.
+   Antes se volvía a crear y a bajar entero. Y al abrir, un trozo que no
+   coincide cuenta como roto: solo contaba el que no se podía leer.
+9. En Linux y macOS, con el disco casi lleno `pwritev` escribe una parte sin
+   dar error, y se daba por escrito.
+10. Con un límite de velocidad por debajo de 16 KiB/s, que es lo que mide un
+    trozo, no se bajaba ni se subía nada, y quitarlo no lo arreglaba. Y un
+    cambio de límite vale también para lo que ya estaba esperando.
+11. A dos torrents añadidos a la vez les tocaba el mismo número, y el segundo
+    no entraba en la lista.
+12. Cambiar los archivos elegidos durante la comprobación inicial daba error.
+    Ahora se aplica al acabarla.
+13. Lo bajado se apuntaba cada 16 MB, y ni al pausar ni al cerrar: a la vez
+    siguiente se volvía a bajar. Ahora también al pausar y cada cinco
+    segundos.
+14. La lista de torrents, el `.torrent` y lo bajado se escriben aparte y se
+    espera a que acaben antes de cambiarlos por los de antes. Con el disco
+    lleno quedaban cortados y se perdía la lista entera.
+15. Al abrir, uno de la lista que no se puede leer ya no deja sin los demás, y
+    uno cuyo disco no está se queda en la lista con su error en vez de
+    desaparecer.
+16. Un archivo vacío en medio del torrent cortaba la cuenta de lo bajado, y el
+    que iba detrás no llegaba nunca al 100 %.
+17. `safe_names.rs`: los archivos se guardan con nombres que admita el sistema
+    (en Windows, sin `:?*"<>|`, sin nombres reservados y sin dos que solo
+    cambien en las mayúsculas; en todos, sin pasar de 255). Antes el torrent
+    no se podía añadir.
 
 Se han quitado `src/http_api`, `src/tests`, los ejemplos y la interfaz web, que
 la aplicación no usa.
 
-Para actualizar: copiar la versión nueva y volver a aplicar los seis.
+Para actualizar: copiar la versión nueva y volver a aplicar los 17.

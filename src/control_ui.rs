@@ -27,7 +27,7 @@ pub enum Mover {
 pub fn kib(v: &mut u32) -> egui::DragValue<'_> {
     egui::DragValue::new(v).speed(25).range(0..=1_000_000).custom_formatter(|n, _| {
         if n < 1.0 { msg_lang("sin límite", "no limit").into() } else { format!("{n:.0} KB/s") }
-    }).custom_parser(|s| s.trim_end_matches(|c: char| !c.is_ascii_digit()).trim().parse().ok())
+    }).custom_parser(control::leer_kib)
 }
 
 fn reloj(v: &mut u16) -> egui::DragValue<'_> {
@@ -193,7 +193,7 @@ impl App {
 
     pub fn ajuste_control(&mut self, ui: &mut egui::Ui) {
         let nota = |ui: &mut egui::Ui, s: &str| ui.label(RichText::new(s).size(11.5).color(MUTED()));
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
             ui.label(msg_lang("Límite de velocidad de la cola:", "Queue speed limit:"));
             ui.add(kib(&mut self.settings.limite_kbps));
         });
@@ -205,13 +205,13 @@ impl App {
         let h: &mut Horario = &mut self.settings.horario;
         ui.checkbox(&mut h.activo, msg_lang("Bajar solo entre estas horas", "Only download between these hours"));
         if h.activo {
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 ui.label(msg_lang("De", "From"));
                 ui.add(reloj(&mut h.desde));
                 ui.label(msg_lang("a", "to"));
                 ui.add(reloj(&mut h.hasta));
             });
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 ui.label(msg_lang("El resto del día:", "The rest of the day:"));
                 let mut parar = h.fuera_kbps == 0;
                 if ui.radio_value(&mut parar, true, msg_lang("parar", "stop")).clicked() {

@@ -24,6 +24,8 @@ mod cola;
 mod control;
 mod control_ui;
 mod cookies;
+mod disco;
+mod disco_ui;
 mod ehentai;
 mod ehentai_red;
 mod gallery;
@@ -41,6 +43,8 @@ mod novedades;
 mod nube;
 mod paises;
 #[cfg(test)]
+mod pruebas_descarga;
+#[cfg(test)]
 mod pruebas_reanudar;
 #[cfg(test)]
 mod pruebas_mega;
@@ -48,6 +52,7 @@ mod receiver;
 mod red;
 mod emule;
 mod emule_ui;
+mod router;
 mod scripts;
 mod threads;
 mod torrents;
@@ -255,6 +260,12 @@ fn MUTED() -> Color32 {
 }
 
 fn main() -> eframe::Result<()> {
+    if disco::profundo::ayudante() {
+        return Ok(());
+    }
+    if let Some(ruta) = disco::clic_derecho::pedida() {
+        return disco_ui::ventana_suelta(ruta);
+    }
     // Enlace recibido por línea de comandos: al pulsar un magnet en el
     // navegador, Windows lanza el programa con la URL como argumento.
     // También acepta una ruta a un .torrent (arrastrar sobre el ejecutable).
@@ -765,17 +776,39 @@ impl Row {
     }
 }
 
+/// Otro nombre para la fila `i`, si ahora mismo hay otra bajando a ese mismo
+/// archivo: las dos escribirían en el mismo `.part`. Pasa con las capturas, que
+/// ponen el autor y el número de la publicación, y con un vídeo en dos calidades.
+fn nombre_que_choca(filas: &[Row], i: usize, dir_de: impl Fn(&Row) -> PathBuf) -> Option<String> {
+    let f = &filas[i];
+    if matches!(f.engine, Engine::GalleryDl | Engine::Cyberdrop) {
+        return None;
+    }
+    let dir = dir_de(f);
+    let otra = |r: &Row, n: &str| r.id != f.id && r.filename.eq_ignore_ascii_case(n) && dir_de(r) == dir;
+    filas.iter().any(|r| r.status.is_active() && otra(r, &f.filename)).then(|| {
+        numerar(&f.filename, |n| n == f.filename || filas.iter().any(|r| otra(r, n)) || dir.join(n).exists())
+    })
+}
+
 /// ¿El fallo es de la CARPETA (disco lleno, unidad que no está, sin permiso) y
 /// no de la descarga? Entonces reintentar tiene que ir a la carpeta que haya
 /// ahora en Ajustes, que es lo que se cambia para arreglarlo.
-fn fallo_de_carpeta(error: &str) -> bool {
+/// Dice cuál: el sistema lo cuenta en inglés y con un número.
+fn fallo_de_carpeta(error: &str) -> Option<&'static str> {
     // Códigos del sistema tal y como los escribe Rust: «(os error 28)». No
     // cambian con el idioma, y los de red son otros.
     #[cfg(windows)]
-    const CODIGOS: &[u32] = &[2, 3, 5, 19, 21, 39, 112]; // no existe, sin permiso, protegido, sin unidad, lleno
+    const CODIGOS: [&[u32]; 4] = [&[39, 112], &[5], &[19], &[2, 3, 21]];
     #[cfg(not(windows))]
-    const CODIGOS: &[u32] = &[2, 13, 20, 28, 30, 122]; // no existe, sin permiso, no es carpeta, lleno, solo lectura, cuota
-    CODIGOS.iter().any(|c| error.contains(&format!("(os error {c})")))
+    const CODIGOS: [&[u32]; 4] = [&[28, 122], &[13], &[30], &[2, 20]];
+    let cual = CODIGOS.iter().position(|v| v.iter().any(|c| error.contains(&format!("(os error {c})"))))?;
+    Some(match cual {
+        0 => msg_lang("No queda sitio en el disco", "The disk is full"),
+        1 => msg_lang("Sin permiso para escribir en la carpeta", "No permission to write to the folder"),
+        2 => msg_lang("El disco es de solo lectura", "The disk is read-only"),
+        _ => msg_lang("No se encuentra la carpeta", "The folder cannot be found"),
+    })
 }
 
 /// Un archivo resuelto por un hoster, para expandir la fila origen en varias
@@ -848,7 +881,7 @@ enum Ev {
     /// La sesión BitTorrent quedó lista (creada de forma perezosa al 1er torrent)
     /// y con ella los torrents que ha recuperado de la sesión anterior
     /// Lo que trae un torrent que aún no se ha añadido.
-    TorrentContenido(torrents::Contenido),
+    TorrentContenido(Box<torrents::Contenido>),
     /// El adaptador de la VPN ha desaparecido (`false`) o ha vuelto.
     TorrentVpn(String, bool),
     /// Lo que va contestando la búsqueda de eMule, y con quién se pudo hablar.
@@ -1747,6 +1780,7 @@ enum View {
     Kemono,
     Torrents,
     Emule,
+    Disco,
     Support,
     Done,
     Failed,
@@ -2255,7 +2289,7 @@ async fn run_kemono_archivo(client: &reqwest::Client, spec: DlSpec, tx: &Unbound
                         break;
                     }
                     let ms = if ultimo_error.contains("429") { 8000 } else { 3000 };
-                    mega::sleep_cancellable(Duration::from_millis(ms), &spec.cancel).await;
+                    mega::sleep_cancellable(Rechazo::espera_tras(&e, Duration::from_millis(ms)), &spec.cancel).await;
                 }
             }
         }
@@ -2876,7 +2910,8 @@ fn numerado(nombre: &str, n: usize) -> String {
 /// extensión no lo reconoce quien lo carga.
 fn sanitize_conservando_ext(nombre: &str, max: usize) -> String {
     match nombre.rsplit_once('.') {
-        Some((tronco, ext)) if !tronco.trim().is_empty() && (1..=12).contains(&ext.len()) => {
+        // Con alguna letra: «¿Qué es esto...?» no tiene extensión.
+        Some((tronco, ext)) if !tronco.trim().is_empty() && (1..=12).contains(&ext.len()) && ext.contains(char::is_alphanumeric) => {
             let ext = sanitize(ext, 12);
             let tronco = sanitize(tronco, max.saturating_sub(ext.chars().count() + 1).max(1));
             format!("{tronco}.{ext}")
@@ -2923,20 +2958,36 @@ fn numerar(nombre: &str, ocupado: impl Fn(&str) -> bool) -> String {
 }
 
 fn sanitize(name: &str, maxlen: usize) -> String {
-    let re = Regex::new(r#"[<>:"/\\|?*\x00-\x1f]"#).unwrap();
+    // Los que no admite Windows, los de control, y los que dan la vuelta al
+    // texto: con uno, «foto…gpj.exe» se lee «fotoexe.jpg».
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r#"[<>:"/\\|?*\p{Cc}\u{200e}\u{200f}\u{202a}-\u{202e}\u{2066}-\u{2069}]"#).unwrap());
     let s = re.replace_all(name, "").trim().to_string();
-    let s: String = s.chars().take(maxlen).collect();
+    // El disco no admite más de 255 por nombre, y no cuenta letras: bytes, o en
+    // Windows medias palabras. El resto es para «(2)», la extensión y `.part`.
+    let mut cabe = 220;
+    let s: String = s
+        .chars()
+        .take(maxlen)
+        .take_while(|c| {
+            let n = if cfg!(windows) { c.len_utf16() } else { c.len_utf8() };
+            let entra = cabe >= n;
+            cabe -= n.min(cabe);
+            entra
+        })
+        .collect();
     let s = s.trim_end_matches(['.', ' ']).to_string();
     if s.is_empty() {
         return "video".into();
     }
     // Nombres de dispositivo reservados en Windows (CON, NUL, COM1…)
     const RESERVED: &[&str] = &[
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5",
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5",
         "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4",
         "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
-    let stem = s.split('.').next().unwrap_or("").to_ascii_uppercase();
+    // Para Windows, «COM¹» y «CON .txt» también lo son.
+    let stem = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase().replace('¹', "1").replace('²', "2").replace('³', "3");
     if RESERVED.contains(&stem.as_str()) {
         format!("_{s}")
     } else {
@@ -3091,11 +3142,15 @@ struct App {
     torrent_client: Option<Arc<torrents::Client>>,
     /// La sesión se crea UNA vez aunque la pidan dos a la vez: la que recupera
     /// los torrents al abrir y un magnet que llegue mientras tanto.
-    torrent_celda: Arc<tokio::sync::OnceCell<Arc<torrents::Client>>>,
+    torrent_sesion: torrents_ui::Sesion,
     torrents: Vec<torrents::Handle>,
     next_torrent_id: u64,
     torrent_ui: torrents_ui::Estado,
     emule: emule_ui::Estado,
+    disco: disco_ui::Estado,
+    /// Si los magnet son nuestros, y cuándo se miró: en Windows es arrancar
+    /// `reg.exe`, y Ajustes lo hacía en cada fotograma.
+    magnet: Option<(Instant, bool)>,
     /// Ancla del desplazamiento automático con el botón central del ratón
     autoscroll: Option<egui::Pos2>,
     /// Textura del fondo personalizado y ruta con la que se cargó
@@ -3443,10 +3498,12 @@ impl App {
             thumbs_pending: std::collections::HashSet::new(),
             thumbs_malas: std::collections::HashSet::new(),
             torrent_client: None,
-            torrent_celda: Arc::new(tokio::sync::OnceCell::new()),
+            torrent_sesion: torrents_ui::Sesion::default(),
             torrents: Vec::new(),
             next_torrent_id: 0,
             torrent_ui: Default::default(),
+            disco: Default::default(),
+            magnet: None,
             emule: Default::default(),
             autoscroll: None,
             bg_texture: None,
@@ -3684,10 +3741,10 @@ impl App {
             ui.set_width(ui.available_width().min(760.0));
             ui.label(RichText::new(t(lang, "art.tag")).size(11.0).color(MUTED()).strong());
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 let te = ui.add_sized(
-                    [360.0, 32.0],
-                    egui::TextEdit::singleline(&mut self.art_tag)
+                    [360.0, 30.0],
+                    campo(&mut self.art_tag)
                         .hint_text(pista_gris("yukinoshita_yukino")),
                 );
                 if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -3731,7 +3788,11 @@ impl App {
                             }
                         }
                     });
-
+            });
+            ui.add_space(4.0);
+            // En su propia fila: con el de los ejemplos no cabían en la ventana
+            // más estrecha, y el de Weibo o Bilibili quedaba fuera de ella.
+            fila(ui, |ui| {
                 // Segundo desplegable: los mismos personajes EN CHINO, y sin
                 // pasar por ninguna etiqueta de booru.
                 //
@@ -4671,7 +4732,12 @@ impl App {
             Engine::GalleryDl => {
                 format!("{stem} {}", i18n::t(self.settings.lang, "label.gallery"))
             }
-            Engine::YtDlp => format!("{stem}.{}", calidad.ext()),
+            // El mismo vídeo en otra calidad se llama igual, y yt-dlp lo daría
+            // por bajado.
+            Engine::YtDlp => {
+                let carpeta = self.dir_de_alta(folder_author);
+                numerar(&format!("{stem}.{}", calidad.ext()), |n| self.nombre_en_cola(&carpeta, n))
+            }
             // Se resuelve al iniciar; el nombre real llega con cada archivo.
             Engine::FileHost => format!("{} ({})", stem, hosters::host_name(url)),
             Engine::Cyberdrop => format!("{stem} (cyberdrop-dl)"),
@@ -4928,6 +4994,11 @@ impl App {
 
     fn import_path(&mut self, path: &std::path::Path) {
         let lang = self.settings.lang;
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent")) {
+            self.view = View::Torrents;
+            self.add_torrent(path.to_string_lossy().into_owned());
+            return;
+        }
         let Ok(content) = std::fs::read_to_string(path) else {
             self.toast(i18n::read_error(lang, &path.display().to_string()));
             return;
@@ -5013,6 +5084,9 @@ impl App {
             && nube::dentro(&dir, &self.nubes))
         .then(|| Self::en_curso(&dir, &self.rows[i]));
 
+        if let Some(n) = nombre_que_choca(&self.rows, i, |r| self.dir_de(r)) {
+            self.rows[i].filename = n;
+        }
         let row = &mut self.rows[i];
         row.cancel = Arc::new(AtomicBool::new(false));
         row.status = Status::Waiting;
@@ -5168,7 +5242,10 @@ impl App {
                     if let Some(i) = self.idx(id) {
                         self.rows[i].status = st;
                         if let Status::Error(e) = &self.rows[i].status {
-                            if fallo_de_carpeta(e) || fallo_de_carpeta(&self.rows[i].error_full) {
+                            if let Some(que) = fallo_de_carpeta(e).or_else(|| fallo_de_carpeta(&self.rows[i].error_full)) {
+                                let entero = if self.rows[i].error_full.is_empty() { e.clone() } else { self.rows[i].error_full.clone() };
+                                self.rows[i].error_full = format!("{que}\n\n{entero}");
+                                self.rows[i].status = Status::Error(que.into());
                                 self.rows[i].dir = None;
                             }
                         }
@@ -5439,12 +5516,15 @@ impl App {
                     let msg = i18n::install_error(self.settings.lang, "cyberdrop-dl", &e);
                     self.toast(msg);
                 }
-                Ev::TorrentContenido(c) => self.torrent_contenido(c),
+                Ev::TorrentContenido(c) => self.torrent_contenido(*c),
                 Ev::TorrentVpn(cual, esta) if cual == self.settings.torrent.adaptador => {
                     if !esta {
                         self.torrent_ui.sin_vpn = true;
-                        // La sesión ya está cerrada: sus botones no harían nada.
-                        self.torrent_client = None;
+                        // La sesión ya está cerrada: sus botones no harían nada, y lo
+                        // que se añadiera con ella no llegaba a ninguna parte.
+                        if self.torrent_client.take().is_some() {
+                            self.torrent_soltar_sesion();
+                        }
                     } else if self.torrent_ui.sin_vpn {
                         self.torrent_ui.sin_vpn = false;
                         self.reabrir_torrents();
@@ -5462,7 +5542,13 @@ impl App {
                         self.next_torrent_id += 1;
                         self.torrents.push(torrents::Handle { id, inner, name: "torrent".into() });
                     }
+                    if c.perdidos > 0 {
+                        self.toast(i18n::torrents_perdidos(c.perdidos));
+                    }
                     self.torrent_client = Some(c);
+                    for de in std::mem::take(&mut self.torrent_ui.pendientes) {
+                        self.add_torrent(de);
+                    }
                 }
                 // Ya estaba en la lista (de la sesión anterior, casi siempre):
                 // pedirlo otra vez es querer que siga, no tenerlo dos veces.
@@ -5479,7 +5565,6 @@ impl App {
                     self.toast(t(self.settings.lang, "torrent.added"));
                 }
                 Ev::TorrentError(e) => {
-                    self.torrent_deja_de_mirar();
                     self.toast(i18n::torrent_error(self.settings.lang, &e));
                 }
                 Ev::GalleryResults(_, _, epoch) if epoch != self.gallery_epoch => {}
@@ -5889,14 +5974,21 @@ struct Intentos {
 impl Intentos {
     fn de(ruta: &std::path::Path) -> Self {
         let part = PathBuf::from(format!("{}.part", ruta.display()));
-        Intentos { mayor: std::fs::metadata(&part).map_or(0, |m| m.len()), part, fallos: 0 }
+        Intentos { mayor: Self::van(&part), part, fallos: 0 }
+    }
+
+    /// Cuánto hay bajado. Por trozos, el `.part` mide lo que el final desde el
+    /// principio: lo dice su estado.
+    fn van(part: &std::path::Path) -> u64 {
+        let tramos = std::fs::read_to_string(ruta_estado(part)).ok().and_then(|t| parsear_estado(&t, t.lines().nth(1)?.trim().parse().ok()?));
+        tramos.map_or_else(|| std::fs::metadata(part).map_or(0, |m| m.len()), |v| v.iter().map(|(i, c, _)| c - i).sum())
     }
 
     /// Ha fallado otra vez: cuántas van seguidas sin avanzar, o `None` si ya son
     /// demasiadas. Contra el MÁXIMO visto: quien no sabe reanudar empieza de cero
     /// cada vez, y bajar siempre lo mismo no es avanzar.
     fn otro(&mut self) -> Option<u32> {
-        let van = std::fs::metadata(&self.part).map_or(0, |m| m.len());
+        let van = Self::van(&self.part);
         self.fallos = if van > self.mayor { 1 } else { self.fallos + 1 };
         self.mayor = self.mayor.max(van);
         (self.fallos < MAX_RETRIES).then_some(self.fallos)
@@ -6056,7 +6148,7 @@ async fn download_task(
                     // tarde para un servidor de ficheros que cuenta las
                     // conexiones por dirección, como los de Kemono.
                     let ms = if last_err.contains("429") { 8000 } else { 1200 };
-                    if mega::sleep_cancellable(Duration::from_millis(ms * van as u64), &spec.cancel).await {
+                    if mega::sleep_cancellable(Rechazo::espera_tras(&e, Duration::from_millis(ms * van as u64)), &spec.cancel).await {
                         let _ = tx.send(Ev::Status(spec.id, Status::Paused));
                         return;
                     }
@@ -9614,6 +9706,18 @@ impl Cabeceras {
         }
     }
 
+    /// Para pedir directamente a donde redirigió el sitio. El token y las cookies
+    /// son de quien se pidieron, no del CDN: el cliente HTTP los quita solo al
+    /// seguir una redirección, y aquí se le pide la dirección final a mano.
+    fn hacia(mut self, spec: &DlSpec, url: &str) -> Self {
+        let quien = |u: &str| reqwest::Url::parse(u).ok().map(|u| (u.host_str().map(str::to_string), u.port_or_known_default()));
+        if quien(&spec.url) != quien(url) {
+            self.auth.clear();
+            self.cookie.clear();
+        }
+        self
+    }
+
     fn aplicar(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         // Sin compresión, y esto NO es opcional aquí. `reqwest` va compilado
         // con gzip y lo descomprime solo; si un servidor comprimiera una
@@ -9678,7 +9782,7 @@ async fn sondear(client: &reqwest::Client, spec: &DlSpec) -> anyhow::Result<Sond
         return Ok(Sondeo::Caducado(code));
     }
     if !resp.status().is_success() {
-        anyhow::bail!("HTTP {code}");
+        return Err(Rechazo::de(&resp).into());
     }
     // Un 200 aquí significa que el servidor IGNORÓ el Range y está mandando el
     // archivo entero. Es exactamente el caso que corrompería el resultado.
@@ -9862,6 +9966,7 @@ async fn bajar_tramo(
     fin: u64,
     bajados: &std::sync::atomic::AtomicU64,
     cancel: &Arc<AtomicBool>,
+    origen: &Origen,
 ) -> anyhow::Result<bool> {
     let inicio = cursor.load(Ordering::Relaxed);
     let pedido = cab.aplicar(client.get(url)).header(reqwest::header::RANGE, format!("bytes={inicio}-{fin}")).send();
@@ -9872,13 +9977,25 @@ async fn bajar_tramo(
     // detrás es el archivo entero desde el byte 0. Escribirlo dentro de este
     // tramo sería corrupción sin un solo mensaje de error.
     let code = resp.status().as_u16();
+    if !resp.status().is_success() {
+        return Err(Rechazo::de(&resp).into());
+    }
     if code != 206 {
         anyhow::bail!("el servidor dejó de aceptar rangos (HTTP {code})");
+    }
+    // Un tramo que se corta vuelve a pedir horas después de empezar: lo que hay
+    // en el servidor puede ser ya otro archivo.
+    if !origen.mismo_que(&Origen::de(&resp, total_de_rango(&resp).unwrap_or(0))) {
+        return Err(Cambiado.into());
+    }
+    if inicio_de_rango(&resp).is_some_and(|i| i != inicio) {
+        anyhow::bail!(msg_lang("el servidor ha dado un trozo que no es el pedido", "the server sent a different part than the one requested"));
     }
 
     let mut resp = resp;
     let mut buf: Vec<u8> = Vec::with_capacity(BUFER_ESCRITURA);
     let mut pos = inicio;
+    let mut escrito = Instant::now();
 
     loop {
         let trozo = match o_pausa(cancel, resp.chunk()).await {
@@ -9895,13 +10012,34 @@ async fn bajar_tramo(
             }
         };
         buf.extend_from_slice(&trozo);
-        tokio::time::sleep_until(limite::COLA.cobrar(trozo.len())).await;
-        if buf.len() >= BUFER_ESCRITURA {
+        limite::COLA.pasar(trozo.len(), cancel).await;
+        // O cada segundo: con una línea lenta, medio mega tarda, y mientras tanto
+        // la fila parecería parada.
+        if buf.len() >= BUFER_ESCRITURA || escrito.elapsed() >= Duration::from_secs(1) {
             volcar(arch, &mut pos, &mut buf, cursor, bajados).await?;
+            escrito = Instant::now();
         }
     }
     volcar(arch, &mut pos, &mut buf, cursor, bajados).await?;
     Ok(false)
+}
+
+/// Espera a que acabe algún tramo, para ocupar su conexión. `false` = no baja
+/// ninguno, y esperar no sirve.
+async fn relevo(cursores: &[std::sync::atomic::AtomicU64], fines: &[u64], bajados: &std::sync::atomic::AtomicU64, cancel: &AtomicBool) -> bool {
+    let quedan = || cursores.iter().zip(fines).filter(|(c, f)| c.load(Ordering::Relaxed) <= **f).count();
+    let (habia, mut van, mut quieto) = (quedan(), bajados.load(Ordering::Relaxed), Instant::now());
+    // El último no tiene a quién esperar.
+    while habia > 1 && quieto.elapsed() < Duration::from_secs(20) {
+        if mega::sleep_cancellable(Duration::from_millis(300), cancel).await || quedan() < habia {
+            return true;
+        }
+        let ahora = bajados.load(Ordering::Relaxed);
+        if ahora != van {
+            (van, quieto) = (ahora, Instant::now());
+        }
+    }
+    false
 }
 
 /// Descarga troceada completa: reparte, lanza los hilos, informa y ensambla.
@@ -9914,6 +10052,7 @@ async fn descarga_troceada(
     part: &std::path::Path,
     estado: &std::path::Path,
     tx: &UnboundedSender<Ev>,
+    origen: Origen,
 ) -> anyhow::Result<HttpOutcome> {
     use std::sync::atomic::AtomicU64;
 
@@ -9962,12 +10101,15 @@ async fn descarga_troceada(
 
     let _ = tx.send(Ev::Size(spec.id, total));
 
-    let cab = Cabeceras::de(spec);
+    let cab = Cabeceras::de(spec).hacia(spec, url);
+    let fines: Arc<Vec<u64>> = Arc::new(tramos.iter().map(|t| t.2).collect());
+    let origen = Arc::new(origen);
+    let cambiado = Arc::new(AtomicBool::new(false));
     let mut tareas = Vec::with_capacity(tramos.len());
     for (idx, (_, _, fin)) in tramos.iter().enumerate() {
         let (client, url, cab) = (client.clone(), url.to_string(), cab.clone());
-        let (arch, cursores, bajados) = (arch.clone(), cursores.clone(), bajados.clone());
-        let cancel = spec.cancel.clone();
+        let (arch, cursores, bajados, fines) = (arch.clone(), cursores.clone(), bajados.clone(), fines.clone());
+        let (cancel, origen, cambiado) = (spec.cancel.clone(), origen.clone(), cambiado.clone());
         let fin = *fin;
         tareas.push(tokio::spawn(async move {
             let mut fallos = 0u32;
@@ -9982,12 +10124,18 @@ async fn descarga_troceada(
                 // Ok(false) sin haber llegado al final = la conexión se cortó
                 // limpiamente antes de tiempo. Se reintenta desde el cursor.
                 let fallo = match bajar_tramo(
-                    &client, &url, &cab, &arch, &cursores[idx], fin, &bajados, &cancel,
+                    &client, &url, &cab, &arch, &cursores[idx], fin, &bajados, &cancel, &origen,
                 )
                 .await
                 {
                     Ok(true) => return Ok(true),
                     Ok(false) => None,
+                    // El disco no se arregla insistiendo.
+                    Err(e) if e.is::<std::io::Error>() => return Err(e),
+                    Err(e) if e.is::<Cambiado>() => {
+                        cambiado.store(true, Ordering::Relaxed);
+                        return Err(e);
+                    }
                     Err(e) => Some(e),
                 };
 
@@ -10002,8 +10150,15 @@ async fn descarga_troceada(
                 } else {
                     fallos += 1;
                     if fallos > MAX_RETRIES {
-                        return Err(fallo
-                            .unwrap_or_else(|| anyhow::anyhow!("el tramo {idx} no avanza")));
+                        // Hay sitios que no dan más de una o dos conexiones a la
+                        // vez: si los demás tramos bajan, se espera a que acabe uno.
+                        if !relevo(&cursores, &fines, &bajados, &cancel).await {
+                            return Err(fallo
+                                .unwrap_or_else(|| anyhow::anyhow!("el tramo {idx} no avanza")));
+                        }
+                        // Otra tanda, espaciada: el sitio puede tardar un momento
+                        // en dar por libre la conexión.
+                        fallos = 1;
                     }
                 }
                 mega::sleep_cancellable(Duration::from_millis(800 * fallos.max(1) as u64), &cancel).await;
@@ -10016,6 +10171,16 @@ async fn descarga_troceada(
     let mut ultimo_guardado = Instant::now();
     loop {
         tokio::time::sleep(Duration::from_millis(150)).await;
+        if cambiado.load(Ordering::Relaxed) {
+            // Los demás tramos son del archivo de antes: no valen, ni lo bajado.
+            tareas.iter().for_each(|t| t.abort());
+            for t in tareas {
+                let _ = t.await;
+            }
+            drop(arch);
+            descartar_part(part).await;
+            return Err(Cambiado.into());
+        }
         let hecho = bajados.load(Ordering::Relaxed);
         let vel = hecho.saturating_sub(ya) as f64 / t0.elapsed().as_secs_f64().max(0.001);
         let _ = tx.send(Ev::Progress(spec.id, hecho, vel));
@@ -10158,6 +10323,54 @@ impl Origen {
     }
 }
 
+/// El servidor ha dicho que no, y a lo mejor cuándo volver (`Retry-After`).
+#[derive(Debug)]
+struct Rechazo {
+    codigo: u16,
+    espera: Option<u64>,
+}
+
+impl Rechazo {
+    fn de(resp: &reqwest::Response) -> Self {
+        // En segundos, o la hora: «Wed, 21 Oct 2026 07:28:00 GMT».
+        let espera = resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| {
+            let v = v.trim();
+            v.parse().ok().or_else(|| {
+                let hasta = chrono::DateTime::parse_from_rfc2822(v).ok()?.timestamp();
+                u64::try_from(hasta).ok().map(|h| h.saturating_sub(mega::ahora()))
+            })
+        });
+        Rechazo { codigo: resp.status().as_u16(), espera }
+    }
+
+    /// Cuánto esperar para volver a intentarlo: lo que pida, si lo pide. Con un
+    /// tope, porque mientras tanto se ocupa un hueco de la cola.
+    fn espera_tras(e: &anyhow::Error, si_no: Duration) -> Duration {
+        let pide = e.downcast_ref::<Rechazo>().and_then(|r| r.espera);
+        pide.map_or(si_no, |s| Duration::from_secs(s.clamp(1, 120)))
+    }
+}
+
+impl std::fmt::Display for Rechazo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}", self.codigo)
+    }
+}
+
+impl std::error::Error for Rechazo {}
+
+/// El servidor ha cambiado el archivo por otro mientras se bajaba.
+#[derive(Debug)]
+struct Cambiado;
+
+impl std::fmt::Display for Cambiado {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(msg_lang("el archivo ha cambiado en el servidor mientras se bajaba", "the file changed on the server while it was downloading"))
+    }
+}
+
+impl std::error::Error for Cambiado {}
+
 /// Descarta lo que haya a medias de un archivo, con sus ficheros de estado.
 async fn descartar_part(part: &std::path::Path) {
     let _ = tokio::fs::remove_file(part).await;
@@ -10169,6 +10382,24 @@ async fn descartar_part(part: &std::path::Path) {
 fn total_de_rango(resp: &reqwest::Response) -> Option<u64> {
     let v = resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
     v.rsplit_once('/')?.1.trim().parse().ok()
+}
+
+/// Dónde empieza lo que manda: el 5 de `bytes 5-9/10`.
+fn inicio_de_rango(resp: &reqwest::Response) -> Option<u64> {
+    let v = resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
+    v.trim().strip_prefix("bytes")?.split('-').next()?.trim().parse().ok()
+}
+
+/// ¿Es que lo recibido no es un gzip desde el principio, y no la línea?
+fn no_se_descomprime(e: &reqwest::Error) -> bool {
+    let mut e: Option<&dyn std::error::Error> = Some(e);
+    while let Some(x) = e {
+        if x.downcast_ref::<std::io::Error>().is_some_and(|i| i.kind() == std::io::ErrorKind::InvalidData) {
+            return true;
+        }
+        e = x.source();
+    }
+    false
 }
 
 /// Por debajo de esto no se anota el origen ni se reanuda sin él: volver a
@@ -10210,8 +10441,7 @@ async fn try_http(
                     descartar_part(&part).await;
                 }
                 origen.guardar(&part).await;
-                return descarga_troceada(client, spec, &url_final, total, &part, &estado, tx)
-                    .await;
+                return descarga_troceada(client, spec, &url_final, total, &part, &estado, tx, origen).await;
             }
             // Hay un `.part` pero SIN fichero de estado: viene de la ruta de una
             // sola conexión. Se respeta y se reanuda por ahí, en vez de tirar lo
@@ -10249,6 +10479,8 @@ async fn try_http(
     // archivo, se pide entero desde el principio.
     let mut resp = loop {
         let mut req = identificarse(client.get(&spec.url), &spec.url);
+        // Sin comprimir, o no se sabría cuánto ocupa ni se podría reanudar.
+        req = req.header(reqwest::header::ACCEPT_ENCODING, "identity");
         // Referer correspondiente al CDN de destino (anti-hotlink)
         let referer = referer_for(&spec.url);
         if !referer.is_empty() {
@@ -10290,11 +10522,12 @@ async fn try_http(
             continue;
         }
         if !resp.status().is_success() {
-            anyhow::bail!("HTTP {code}");
+            return Err(Rechazo::de(&resp).into());
         }
         if code == 206 && offset > 0 {
             let ahora = Origen::de(&resp, total_de_rango(&resp).unwrap_or(0));
-            if antes.as_ref().is_some_and(|a| !a.mismo_que(&ahora)) {
+            // O no empieza donde se le ha dicho: detrás de lo que hay no encaja.
+            if antes.as_ref().is_some_and(|a| !a.mismo_que(&ahora)) || inicio_de_rango(&resp).is_some_and(|i| i != offset) {
                 offset = 0;
                 continue;
             }
@@ -10305,13 +10538,25 @@ async fn try_http(
     // Un enlace que ya no vale, muchos lo contestan con su página y un «todo
     // bien»: quedaría guardada con el nombre del archivo.
     let web = spec.path.extension().is_some_and(|e| e.to_string_lossy().to_lowercase().starts_with("htm"));
-    if spec.engine == Engine::FileHost && hosters::es_pagina(&resp) && !web {
-        anyhow::bail!(msg_lang("el sitio ha dado una página en vez del archivo", "the site returned a page instead of the file"));
+    let mut primero = None;
+    if hosters::es_pagina(&resp) && !web {
+        // Fuera de los sitios de compartir no basta con la etiqueta: PHP se la
+        // pone a todo lo que no diga otra cosa. Se mira cómo empieza.
+        if spec.engine != Engine::FileHost {
+            let Some(trozo) = o_pausa(&spec.cancel, resp.chunk()).await else { return Ok(HttpOutcome::Cancelled) };
+            primero = trozo?;
+        }
+        if primero.as_ref().is_none_or(|t| hosters::empieza_como_pagina(t)) {
+            anyhow::bail!(msg_lang("el sitio ha dado una página en vez del archivo", "the site returned a page instead of the file"));
+        }
     }
 
     let resuming = resp.status().as_u16() == 206 && offset > 0;
+    let sin_largo = !resp.headers().contains_key(reqwest::header::CONTENT_LENGTH);
     let base = if resuming { offset } else { 0 };
-    let total = resp.content_length().map(|len| base + len);
+    // El del archivo, si lo dice: hay servidores que dan menos de lo pedido, y
+    // contar solo lo que mandan daba por entero un archivo a falta del final.
+    let total = resuming.then(|| total_de_rango(&resp)).flatten().or_else(|| resp.content_length().map(|len| base + len));
     if let Some(total) = total {
         let _ = tx.send(Ev::Size(spec.id, total));
     }
@@ -10337,7 +10582,10 @@ async fn try_http(
     let mut last_emit = Instant::now();
 
     loop {
-        let trozo = o_pausa(&spec.cancel, resp.chunk()).await;
+        let trozo = match primero.take() {
+            Some(c) => Some(Ok(Some(c))),
+            None => o_pausa(&spec.cancel, resp.chunk()).await,
+        };
         let chunk = match trozo {
             Some(Ok(Some(c))) if !spec.cancel.load(Ordering::Relaxed) => c,
             Some(Ok(None)) => break,
@@ -10349,13 +10597,20 @@ async fn try_http(
             }
             Some(Err(e)) => {
                 file.flush().await.ok();
+                // Hay quien comprime aunque se le pida que no. Lo que hay a medias
+                // está descomprimido, y el rango cuenta bytes comprimidos: por ahí
+                // no se sigue nunca, hay que empezar otra vez.
+                if resuming && sin_largo && session_bytes == 0 && no_se_descomprime(&e) {
+                    drop(file);
+                    descartar_part(&part).await;
+                }
                 return Err(e.into());
             }
         };
         file.write_all(&chunk).await?;
         downloaded += chunk.len() as u64;
         session_bytes += chunk.len() as u64;
-        tokio::time::sleep_until(limite::COLA.cobrar(chunk.len())).await;
+        limite::COLA.pasar(chunk.len(), &spec.cancel).await;
 
         if last_emit.elapsed() >= Duration::from_millis(150) {
             let speed = session_bytes as f64 / t0.elapsed().as_secs_f64().max(0.001);
@@ -10365,6 +10620,9 @@ async fn try_http(
     }
     file.flush().await?;
     drop(file);
+    if let Some(t) = total.filter(|t| downloaded < *t) {
+        anyhow::bail!("{}: {downloaded} / {t} bytes", msg_lang("ha llegado incompleto", "it arrived incomplete"));
+    }
     tokio::fs::rename(&part, &spec.path).await?;
     if antes.is_some() || total.is_none_or(|t| t >= UMBRAL_ORIGEN) {
         let _ = tokio::fs::remove_file(Origen::ruta(&part)).await;
@@ -10604,7 +10862,9 @@ async fn ytdlp_exec_js(
 fn entregar_video(spec: &DlSpec, dir: &std::path::Path, stem: &str, trabajo: &str, r: &ExecOutcome, tx: &UnboundedSender<Ev>) {
     let ext = if r.ext.is_empty() { spec.calidad.ext() } else { &r.ext };
     let de = dir.join(format!("{trabajo}.{ext}"));
-    let nombre = if stem == short_hash(&spec.url) && !r.titulo.trim().is_empty() {
+    // «1a2b3c4d», o «1a2b3c4d (2)» si el mismo está también en otra calidad.
+    let es_codigo = stem.strip_prefix(&short_hash(&spec.url)).is_some_and(|x| x.is_empty() || x.starts_with(" ("));
+    let nombre = if es_codigo && !r.titulo.trim().is_empty() {
         // Un vídeo puede haber quedado en cualquiera de los contenedores; el
         // sonido solo choca con el de su formato.
         let otras: &[&str] = if spec.calidad.es_audio() { &[] } else { &["mp4", "mkv", "webm"] };
@@ -13292,6 +13552,7 @@ async fn run_filehost(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSen
             conexiones: if hosters::una_conexion(&spec.url) { 1 } else { spec.conexiones },
             ..spec.clone()
         };
+        let mut pide = None;
         let intentos = intentos.get_or_insert_with(|| Intentos::de(&s.path));
         let _ = tx.send(Ev::Status(spec.id, Status::Downloading));
         match try_http(client, &s, tx).await {
@@ -13304,10 +13565,14 @@ async fn run_filehost(client: &reqwest::Client, spec: &DlSpec, tx: &UnboundedSen
                 return;
             }
             Ok(HttpOutcome::Expired(codigo)) => fallo = format!("HTTP {codigo}"),
-            Err(e) => fallo = e.to_string(),
+            Err(e) => {
+                fallo = e.to_string();
+                pide = Some(e);
+            }
         }
         let Some(van) = intentos.otro() else { break };
-        if mega::sleep_cancellable(Duration::from_millis(1500 * van as u64), &spec.cancel).await {
+        let espera = Duration::from_millis(1500 * van as u64);
+        if mega::sleep_cancellable(pide.map_or(espera, |e| Rechazo::espera_tras(&e, espera)), &spec.cancel).await {
             let _ = tx.send(Ev::Status(spec.id, Status::Paused));
             return;
         }
@@ -14232,6 +14497,14 @@ fn fuentes_de_la_app(del_sistema: Vec<Vec<u8>>) -> egui::FontDefinitions {
         .entry(egui::FontFamily::Proportional)
         .or_default()
         .push("Hack".to_owned());
+    // Los dibujos, primero de `emoji-icon-font`: los de NotoEmoji salen torcidos
+    // y pequeños. Queda detrás para los que solo tiene ella.
+    for v in fonts.families.values_mut() {
+        let sitio = |v: &[String], n: &str| v.iter().position(|x| x == n);
+        if let (Some(noto), Some(iconos)) = (sitio(v, "NotoEmoji-Regular"), sitio(v, "emoji-icon-font")) {
+            v.swap(noto, iconos);
+        }
+    }
     for (i, data) in del_sistema.into_iter().enumerate() {
         let nombre = format!("sistema{i}");
         fonts.font_data.insert(nombre.clone(), egui::FontData::from_owned(data));
@@ -14513,7 +14786,9 @@ fn apply_theme(ctx: &egui::Context) {
     // Fondo de TextEdit / ProgressBar. Con el de la tarjeta, un campo vacío no
     // se veía: solo quedaba su rótulo.
     v.extreme_bg_color = CARD_HOVER();
-    v.faint_bg_color = Color32::from_rgb(25, 28, 36); // striped
+    // Las filas alternas, del color del tema: con uno fijo salían verdosas en los
+    // temas rosa y violeta.
+    v.faint_bg_color = CARD().lerp_to_gamma(BG(), 0.5);
     v.selection.bg_fill = ACCENT().gamma_multiply(0.35);
     v.selection.stroke = Stroke::new(1.0f32,ACCENT());
     v.slider_trailing_fill = true;
@@ -14526,7 +14801,9 @@ fn apply_theme(ctx: &egui::Context) {
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0f32,Color32::from_rgb(40, 45, 58));
 
     v.widgets.inactive.rounding = r;
-    v.widgets.inactive.weak_bg_fill = CARD(); // relleno de botones
+    // Relleno de botones. Con el color de la tarjeta, dentro de una no se veían:
+    // «Pegar» o «Archivo…» parecían texto suelto.
+    v.widgets.inactive.weak_bg_fill = aclara(CARD_HOVER(), 0.03);
     // Casillas y círculos sin marcar. Con el color de la tarjeta no se veían,
     // y parecía que solo existía la opción marcada.
     v.widgets.inactive.bg_fill = MUTED().gamma_multiply(0.45);
@@ -14534,7 +14811,7 @@ fn apply_theme(ctx: &egui::Context) {
     v.widgets.inactive.bg_stroke = Stroke::NONE;
 
     v.widgets.hovered.rounding = r;
-    v.widgets.hovered.weak_bg_fill = CARD_HOVER();
+    v.widgets.hovered.weak_bg_fill = aclara(CARD_HOVER(), 0.1);
     v.widgets.hovered.bg_fill = CARD_HOVER();
     v.widgets.hovered.fg_stroke = Stroke::new(1.2f32,Color32::WHITE);
     v.widgets.hovered.bg_stroke = Stroke::new(1.0f32,ACCENT().gamma_multiply(0.6));
@@ -14554,6 +14831,51 @@ fn apply_theme(ctx: &egui::Context) {
 }
 
 // ============================= Componentes UI =============================
+
+/// Una casilla de texto de una línea. Con `add_sized` egui dejaba lo escrito
+/// pegado al borde de arriba; el ejemplo en gris no hace caso de
+/// `vertical_align`, y por eso el margen es lo que falta hasta los 30 de alto.
+fn campo(texto: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(texto).vertical_align(egui::Align::Center).margin(Margin::symmetric(8.0, 6.0))
+}
+
+/// Una fila con cosas de distinto alto (rótulo, casilla, botón, desplegable),
+/// todas centradas. En un `horizontal` normal cada una más alta que la anterior
+/// quedaba más abajo, en escalera.
+fn fila<R>(ui: &mut egui::Ui, dentro: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = ALTO_FILA;
+        ui.horizontal(dentro).inner
+    })
+    .inner
+}
+
+/// Un botón que abre un menú, del alto de los `small_button` de al lado.
+fn menu_bajo(ui: &mut egui::Ui, texto: &str, dentro: impl FnOnce(&mut egui::Ui)) {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding.y = 0.0;
+        ui.menu_button(texto, dentro);
+    });
+}
+
+/// Lo que mide un botón normal con la letra de la interfaz.
+const ALTO_FILA: f32 = 31.0;
+
+/// Ancho para la columna que se lleva el resto de una tabla, dadas las `otras`.
+///
+/// `Column::remainder` crece pero no encoge: un nombre cortado ocupa justo el
+/// ancho que había, y ese es el mínimo que egui guarda para la vez siguiente.
+/// Al estrechar la ventana, los botones de cada fila se quedaban fuera.
+fn lo_que_queda(ui: &egui::Ui, otras: &[f32], minimo: f32) -> f32 {
+    let huecos = ui.spacing().item_spacing.x * otras.len() as f32 + ui.spacing().scroll.allocated_width();
+    (ui.available_width() - otras.iter().sum::<f32>() - huecos).floor().max(minimo)
+}
+
+/// El mismo color, con algo de blanco.
+fn aclara(c: Color32, parte: f32) -> Color32 {
+    let v = |x: u8| (f32::from(x) + (255.0 - f32::from(x)) * parte) as u8;
+    Color32::from_rgb(v(c.r()), v(c.g()), v(c.b()))
+}
 
 /// El ejemplo de dentro de un campo vacío, en gris: con el color normal
 /// parecía que ya había algo escrito.
@@ -14688,9 +15010,9 @@ fn card_frame() -> egui::Frame {
         .inner_margin(Margin::symmetric(16.0, 12.0))
 }
 
-fn stat_card(ui: &mut egui::Ui, value: String, label: &str, color: Color32) {
+fn stat_card(ui: &mut egui::Ui, ancho: f32, value: String, label: &str, color: Color32) {
     card_frame().show(ui, |ui| {
-        ui.set_min_width(120.0);
+        ui.set_width(ancho - 32.0);
         ui.vertical(|ui| {
             ui.label(RichText::new(value).size(22.0).strong().color(color));
             ui.label(RichText::new(label).size(11.5).color(MUTED()));
@@ -14714,7 +15036,10 @@ fn gloss_paint(ui: &egui::Ui, resp: &egui::Response) {
         se: 0.0,
     };
     let painter = ui.painter();
-    painter.rect_filled(top, top_round, Color32::from_white_alpha((26.0 * t) as u8));
+    // `from_white_alpha(26)` no es un 10 % de blanco sino mucho más, y con él no
+    // se leía la mitad de arriba del texto.
+    let luz = (20.0 * t) as u8;
+    painter.rect_filled(top, top_round, Color32::from_rgba_premultiplied(luz, luz, luz, luz));
     painter.rect_stroke(
         rect,
         Rounding::same(8.0),
@@ -14739,15 +15064,15 @@ fn soft_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     resp
 }
 
-fn status_pill(ui: &mut egui::Ui, status: &Status, lang: Lang, engine: Engine) {
+fn status_pill(ui: &mut egui::Ui, status: &Status, lang: Lang, engine: Engine) -> egui::Response {
+    // Pintada de una pieza: un `Frame` dentro de una celda de la tabla se estira
+    // al alto de la fila.
     let color = status.color();
-    egui::Frame::none()
-        .fill(color.gamma_multiply(0.15))
-        .rounding(Rounding::same(20.0))
-        .inner_margin(Margin::symmetric(10.0, 3.0))
-        .show(ui, |ui| {
-            ui.label(RichText::new(status.label(lang, engine)).size(12.0).color(color));
-        });
+    let galley = ui.painter().layout_no_wrap(status.label(lang, engine), egui::FontId::proportional(12.0), color);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + egui::vec2(20.0, 6.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, Rounding::same(20.0), color.gamma_multiply(0.15));
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+    resp
 }
 
 /// Un indicador de estado de la barra lateral: un punto y su texto.
@@ -14797,7 +15122,7 @@ fn nav_item(ui: &mut egui::Ui, selected: bool, icon: &str, label: &str, badge: u
         .wrap_mode(egui::TextWrapMode::Truncate)
         .fill(if selected { ACCENT().gamma_multiply(0.25) } else { Color32::TRANSPARENT })
         .rounding(Rounding::same(8.0))
-        .min_size(egui::vec2(176.0, 34.0));
+        .min_size(egui::vec2(176.0, ui.spacing().interact_size.y));
     let resp = ui.add(btn);
     gloss_paint(ui, &resp);
     resp.clicked()
@@ -14814,6 +15139,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.cerrar_cola();
         self.emule.cerrar();
+        self.cerrar_torrents();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -15012,8 +15338,13 @@ impl eframe::App for App {
                                 ui.label(RichText::new("Downloader").size(16.0).strong().color(CYAN()));
                             });
                         });
-                        ui.add_space(16.0);
+                        ui.add_space(12.0);
 
+                        // Las 13 entradas se aprietan antes que esconder Ajustes.
+                        let paso = ((ui.available_height() - 14.0) / 13.0).clamp(22.0, 42.0);
+                        ui.spacing_mut().interact_size.y = (paso - 1.0).min(34.0);
+                        ui.spacing_mut().button_padding.y = 2.0;
+                        ui.spacing_mut().item_spacing.y = paso - ui.spacing().interact_size.y;
                         if nav_item(ui, self.view == View::Downloads, "📥", t(lang, "nav.downloads"), n_queue + n_active) {
                             self.view = View::Downloads;
                         }
@@ -15029,7 +15360,7 @@ impl eframe::App for App {
                         if nav_item(ui, self.view == View::Booru, "🖼", t(lang, "nav.booru"), self.booru_posts.len()) {
                             self.view = View::Booru;
                         }
-                        if nav_item(ui, self.view == View::Kemono, "📂", t(lang, "nav.kemono"), self.kemono_resultados.len()) {
+                        if nav_item(ui, self.view == View::Kemono, "🗁", t(lang, "nav.kemono"), self.kemono_resultados.len()) {
                             self.view = View::Kemono;
                         }
                         if nav_item(ui, self.view == View::Torrents, "🌀", t(lang, "nav.torrents"), self.torrents.len()) {
@@ -15037,6 +15368,9 @@ impl eframe::App for App {
                         }
                         if nav_item(ui, self.view == View::Emule, "🐴", "eMule", self.emule.bajando()) {
                             self.view = View::Emule;
+                        }
+                        if nav_item(ui, self.view == View::Disco, "💾", t(lang, "nav.disk"), 0) {
+                            self.view = View::Disco;
                         }
                         if nav_item(ui, self.view == View::Done, "✅", t(lang, "nav.completed"), n_done) {
                             self.view = View::Done;
@@ -15125,6 +15459,21 @@ impl eframe::App for App {
                             .show(ui, |ui| self.support_ui(ui));
                     }
                     View::Emule => self.emule_ui(ui),
+                    View::Disco => {
+                        // Con una imagen de fondo, sobre un cristal como los demás:
+                        // el título y la lista iban directos sobre la foto.
+                        let mut disco = std::mem::take(&mut self.disco);
+                        let mut aviso = None;
+                        if self.hay_fondo() {
+                            self.cristal(ui, Margin::symmetric(16.0, 10.0), |_, ui| aviso = disco.ui(ui));
+                        } else {
+                            aviso = disco.ui(ui);
+                        }
+                        self.disco = disco;
+                        if let Some(t) = aviso {
+                            self.toast(t);
+                        }
+                    }
                     View::Torrents => {
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
@@ -15173,13 +15522,16 @@ impl App {
     fn queue_ui(&mut self, ui: &mut egui::Ui, n_active: usize, n_done: usize, n_failed: usize, global_speed: f64) {
         // Tarjetas de estadísticas
         let lg = self.settings.lang;
+        // Las cinco caben siempre: en la ventana más estrecha la última se salía.
+        let ancho = ((ui.available_width() - 40.0) / 5.0).floor().min(152.0);
         ui.horizontal(|ui| {
-            stat_card(ui, format!("{}", self.rows.len()), t(lg, "stat.total"), Color32::WHITE);
-            stat_card(ui, format!("{n_active}"), t(lg, "stat.active"), CYAN());
-            stat_card(ui, format!("{n_done}"), t(lg, "stat.completed"), GREEN());
-            stat_card(ui, format!("{n_failed}"), t(lg, "stat.errors"), if n_failed > 0 { RED() } else { MUTED() });
+            stat_card(ui, ancho, format!("{}", self.rows.len()), t(lg, "stat.total"), Color32::WHITE);
+            stat_card(ui, ancho, format!("{n_active}"), t(lg, "stat.active"), CYAN());
+            stat_card(ui, ancho, format!("{n_done}"), t(lg, "stat.completed"), GREEN());
+            stat_card(ui, ancho, format!("{n_failed}"), t(lg, "stat.errors"), if n_failed > 0 { RED() } else { MUTED() });
             stat_card(
                 ui,
+                ancho,
                 if global_speed > 0.0 { format!("{}/s", fmt_size(global_speed)) } else { "—".into() },
                 t(lg, "stat.speed"),
                 ACCENT(),
@@ -15211,7 +15563,13 @@ impl App {
 
         // Barra de acciones
         let lang = self.settings.lang;
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
+            // En una ventana estrecha se aprietan los botones para que quepa
+            // también la búsqueda, que si no caía encima de «Importar».
+            if ui.available_width() < 900.0 {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().button_padding.x = 9.0;
+            }
             match self.view {
                 View::Downloads => {
                     if primary_button(ui, t(lang, "btn.start_all")).clicked() {
@@ -15233,7 +15591,7 @@ impl App {
                     }
                     if soft_button(ui, t(lang, "btn.import")).clicked() {
                         if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("Exportación TikTok", &["txt", "json"])
+                            .add_filter(msg_lang("Exportación de TikTok", "TikTok export"), &["txt", "json"])
                             .pick_file()
                         {
                             self.import_path(&p);
@@ -15254,7 +15612,7 @@ impl App {
                     }
                 }
                 View::Settings | View::Profile | View::Capture | View::Torrents | View::Booru
-                | View::Kemono | View::Artistas | View::Support | View::Emule => {}
+                | View::Kemono | View::Artistas | View::Support | View::Emule | View::Disco => {}
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Suelta sobre la foto, la casilla necesita borde y letra clara.
@@ -15264,7 +15622,7 @@ impl App {
                     ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0f32, Color32::from_white_alpha(70));
                     pista = pista.color(TEXT());
                 }
-                ui.add_sized([200.0, 30.0], egui::TextEdit::singleline(&mut self.search).hint_text(pista));
+                ui.add_sized([ui.available_width().min(200.0), 30.0], campo(&mut self.search).hint_text(pista));
             });
         });
         ui.add_space(12.0);
@@ -15305,7 +15663,7 @@ impl App {
                 View::Done => r.status == Status::Done,
                 View::Failed => matches!(r.status, Status::Error(_)),
                 View::Settings | View::Profile | View::Capture | View::Torrents | View::Booru
-                | View::Kemono | View::Artistas | View::Support | View::Emule => false,
+                | View::Kemono | View::Artistas | View::Support | View::Emule | View::Disco => false,
             })
             .filter(|(_, r)| {
                 search.is_empty()
@@ -15350,6 +15708,9 @@ impl App {
                 bottom: 12.0,
             })
             .show(ui, |ui| {
+                let ultima = if view == View::Downloads { 106.0 } else { 78.0 };
+                let barra = if ui.available_width() < 800.0 { 110.0 } else { 150.0 };
+                let nombre = lo_que_queda(ui, &[80.0, barra, 90.0, 130.0, ultima], 140.0);
                 TableBuilder::new(ui)
                     .striped(true)
                     // La tabla gestiona su propio scroll. Antes iba envuelta en
@@ -15363,12 +15724,12 @@ impl App {
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                     // clip(true): los nombres largos se recortan en vez de empujar
                     // al resto de columnas fuera de la vista
-                    .column(Column::remainder().at_least(160.0).clip(true))
+                    .column(Column::exact(nombre).clip(true))
                     .column(Column::exact(80.0))
-                    .column(Column::exact(150.0))
+                    .column(Column::exact(barra))
                     .column(Column::exact(90.0))
                     .column(Column::exact(130.0))
-                    .column(Column::exact(if view == View::Downloads { 106.0 } else { 78.0 }))
+                    .column(Column::exact(ultima))
                     .header(26.0, |mut h| {
                         for key in ["col.file", "col.size", "col.progress", "col.speed", "col.status", ""] {
                             h.col(|ui| {
@@ -15468,9 +15829,15 @@ impl App {
                                     0.0
                                 };
                                 ui.add(
+                                    // Sin nada bajado, ni la punta: a 0 % egui
+                                    // pinta un redondel entero.
                                     egui::ProgressBar::new(frac)
-                                        .fill(if r.status == Status::Done { GREEN() } else { ACCENT() })
-                                        .show_percentage(),
+                                        .fill(match (r.status == Status::Done, frac > 0.0) {
+                                            (true, _) => GREEN(),
+                                            (_, true) => ACCENT(),
+                                            _ => Color32::TRANSPARENT,
+                                        })
+                                        .text(RichText::new(format!("{:.0}%", (frac * 100.0).floor())).color(if r.status == Status::Done { BG() } else { TEXT() })),
                                 );
                             });
                             row.col(|ui| {
@@ -15484,7 +15851,7 @@ impl App {
                                 );
                             });
                             row.col(|ui| {
-                                let resp = ui.scope(|ui| status_pill(ui, &r.status, lang, r.engine)).response;
+                                let resp = status_pill(ui, &r.status, lang, r.engine);
                                 // Detalle completo del fallo al pasar el ratón
                                 let detail = if !r.error_full.is_empty() {
                                     r.error_full.clone()
@@ -15514,7 +15881,7 @@ impl App {
                                         }
                                     }
                                     Status::Done => {
-                                        if ui.small_button("📁").on_hover_text(t(lang, "tip.open_folder")).clicked() {
+                                        if ui.small_button("🗀").on_hover_text(t(lang, "tip.open_folder")).clicked() {
                                             actions.push((i, RowAction::OpenDir));
                                         }
                                     }
@@ -15649,13 +16016,13 @@ impl App {
             ui.set_width(ui.available_width().min(720.0));
             ui.label(RichText::new(t(lang, "profile.url_label")).size(11.0).color(MUTED()).strong());
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 ui.add_sized(
                     [420.0, 30.0],
-                    egui::TextEdit::singleline(&mut self.profile_url)
+                    campo(&mut self.profile_url)
                         .hint_text(pista_gris(msg_lang(
-                            "https://www.tiktok.com/@usuario  ·  threads.com/@usuario  ·  weibo.com/u/…",
-                            "https://www.tiktok.com/@user  ·  threads.com/@user  ·  weibo.com/u/…",
+                            "https://www.tiktok.com/@usuario  ·  weibo.com/u/…",
+                            "https://www.tiktok.com/@user  ·  weibo.com/u/…",
                         ))),
                 );
                 if soft_button(ui, t(lang, "btn.paste")).clicked() {
@@ -16958,7 +17325,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     for (key, url, color) in &links {
                         let btn = egui::Button::new(
-                            RichText::new(t(lang, key)).size(14.0).color(Color32::WHITE).strong(),
+                            RichText::new(t(lang, key)).size(14.0).color(disco_ui::tinta_sobre(*color)).strong(),
                         )
                         .fill(*color)
                         .rounding(Rounding::same(10.0))
@@ -17076,7 +17443,9 @@ impl App {
 
             // Servicio
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(t(lang, "kemono.servicio")).size(12.0).color(MUTED()));
+                // Sin poder partirse en dos líneas: así queda a la altura de los demás.
+                ui.spacing_mut().interact_size.y = 27.0;
+                ui.add_sized([0.0, 27.0], egui::Label::new(RichText::new(t(lang, "kemono.servicio")).size(12.0).color(MUTED())).extend());
                 let todos = self.kemono_servicio.is_empty();
                 if ui.selectable_label(todos, RichText::new(t(lang, "kemono.todos")).size(12.0)).clicked() {
                     self.kemono_servicio.clear();
@@ -17093,10 +17462,10 @@ impl App {
             // Nombre del creador
             ui.label(RichText::new(t(lang, "kemono.creador")).size(11.0).color(MUTED()).strong());
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 let te = ui.add_sized(
                     [360.0, 30.0],
-                    egui::TextEdit::singleline(&mut self.kemono_busqueda).hint_text(pista_gris(t(lang, "kemono.creador_hint"))),
+                    campo(&mut self.kemono_busqueda).hint_text(pista_gris(t(lang, "kemono.creador_hint"))),
                 );
                 if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     buscar = true;
@@ -17111,15 +17480,15 @@ impl App {
 
             // Filtros de las publicaciones del creador que se abra
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
+            fila(ui, |ui| {
                 ui.label(RichText::new(t(lang, "kemono.filtros")).size(12.0).color(MUTED()));
                 ui.add_sized(
                     [220.0, 26.0],
-                    egui::TextEdit::singleline(&mut self.kemono_q).hint_text(pista_gris(t(lang, "kemono.q_hint"))),
+                    campo(&mut self.kemono_q).hint_text(pista_gris(t(lang, "kemono.q_hint"))),
                 );
                 ui.add_sized(
                     [160.0, 26.0],
-                    egui::TextEdit::singleline(&mut self.kemono_tag).hint_text(pista_gris(t(lang, "kemono.tag_hint"))),
+                    campo(&mut self.kemono_tag).hint_text(pista_gris(t(lang, "kemono.tag_hint"))),
                 );
             });
             ui.add_space(6.0);
@@ -17157,7 +17526,7 @@ impl App {
                         ui.label(
                             RichText::new(i18n::kemono_favoritos(lang, c.favoritos)).size(11.5).color(MUTED()),
                         );
-                        if ui.link(RichText::new("↗").size(12.0)).on_hover_text(c.url(sitio)).clicked() {
+                        if ui.link(RichText::new("↗").size(12.0).color(CYAN())).on_hover_text(c.url(sitio)).clicked() {
                             let _ = open::that(c.url(sitio));
                         }
                     });
@@ -17222,10 +17591,10 @@ impl App {
             // Etiquetas
             ui.label(RichText::new(t(lang, "booru.tags")).size(11.0).color(MUTED()).strong());
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 let te = ui.add_sized(
                     [420.0, 30.0],
-                    egui::TextEdit::singleline(&mut self.booru_tags)
+                    campo(&mut self.booru_tags)
                         .hint_text(pista_gris("landscape scenery 1girl  ·  rating:general")),
                 );
                 // Enter también busca
@@ -17265,7 +17634,7 @@ impl App {
 
             // Filtros
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
+            fila(ui, |ui| {
                 ui.label(RichText::new(t(lang, "booru.min_width")).size(12.0).color(MUTED()));
                 ui.add(egui::DragValue::new(&mut self.booru_min_w).suffix(" px").range(0..=8000));
                 ui.add_space(10.0);
@@ -17302,7 +17671,7 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.label(RichText::new(t(lang, "booru.api_sugerida")).size(11.5).color(AMBER()));
-                        if ui.link(RichText::new(t(lang, "booru.api_generar")).size(11.5)).clicked() {
+                        if ui.link(RichText::new(t(lang, "booru.api_generar")).size(11.5).color(CYAN())).clicked() {
                             let _ = open::that(url_clave);
                         }
                     });
@@ -17829,7 +18198,7 @@ impl App {
             ui.set_width(ui.available_width().min(640.0));
             ui.label(RichText::new(t(lang, "set.language")).size(11.0).color(MUTED()).strong());
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 ui.label(t(lang, "set.language_label"));
                 for l in Lang::ALL {
                     let selected = self.settings.lang == l;
@@ -17945,10 +18314,10 @@ impl App {
             ui.set_width(ui.available_width().min(640.0));
             ui.label(RichText::new(t(lang, "set.folder")).size(11.0).color(MUTED()).strong());
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 let mut dest = self.settings.dest.clone();
                 if ui
-                    .add_sized([380.0, 30.0], egui::TextEdit::singleline(&mut dest))
+                    .add_sized([380.0, 30.0], campo(&mut dest))
                     .changed()
                 {
                     self.settings.dest = dest;
@@ -17972,12 +18341,14 @@ impl App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(t(lang, "set.concurrency"));
-                ui.add(egui::Slider::new(&mut self.settings.concurrency, 1..=8));
+                ui.add(egui::Slider::new(&mut self.settings.concurrency, 1..=8).show_value(false));
+                ui.label(self.settings.concurrency.to_string());
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(t(lang, "set.conexiones"));
-                ui.add(egui::Slider::new(&mut self.settings.http_conexiones, 1..=8));
+                ui.add(egui::Slider::new(&mut self.settings.http_conexiones, 1..=8).show_value(false));
+                ui.label(self.settings.http_conexiones.to_string());
             });
             ui.label(RichText::new(t(lang, "set.conexiones_note")).size(11.5).color(MUTED()));
             ui.add_space(6.0);
@@ -18046,7 +18417,7 @@ impl App {
                 self.recv_enabled
                     .store(self.settings.receiver_enabled, Ordering::Relaxed);
             }
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 ui.label(t(lang, "set.receiver_port"));
                 ui.add(egui::DragValue::new(&mut self.settings.receiver_port).range(1024..=65535));
             });
@@ -18063,7 +18434,7 @@ impl App {
                 t(lang, "set.cookies_use"),
             );
             if self.settings.use_browser_cookies {
-                ui.horizontal(|ui| {
+                fila(ui, |ui| {
                     ui.label(t(lang, "set.cookies_browser"));
                     egui::ComboBox::from_id_source("cookies_browser")
                         .selected_text(&self.settings.cookies_browser)
@@ -18087,10 +18458,10 @@ impl App {
             }
             ui.add_space(6.0);
             ui.label(RichText::new(t(lang, "set.cookies_file")).size(11.5).color(MUTED()));
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 let mut f = self.settings.cookies_file.clone();
                 if ui
-                    .add_sized([300.0, 26.0], egui::TextEdit::singleline(&mut f).hint_text(pista_gris("cookies.txt")))
+                    .add_sized([300.0, 26.0], campo(&mut f).hint_text(pista_gris("cookies.txt")))
                     .changed()
                 {
                     self.settings.cookies_file = f;
@@ -18114,11 +18485,11 @@ impl App {
             ui.add_space(8.0);
             ui.separator();
             ui.label(RichText::new(t(lang, "set.ua")).size(11.0).color(MUTED()).strong());
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 let ancho = (ui.available_width() - 90.0).max(200.0);
                 ui.add_sized(
                     [ancho, 26.0],
-                    egui::TextEdit::singleline(&mut self.settings.user_agent)
+                    campo(&mut self.settings.user_agent)
                         .hint_text(pista_gris(UA)),
                 );
                 if soft_button(ui, t(lang, "set.ua_clear")).clicked() {
@@ -18311,19 +18682,19 @@ impl App {
             ui.add_space(4.0);
 
             if self.settings.v2ph_session.is_empty() {
-                ui.horizontal(|ui| {
+                fila(ui, |ui| {
                     ui.label(RichText::new(t(lang, "set.v2ph_user")).size(12.0).color(MUTED()));
                     ui.add_sized(
                         [200.0, 26.0],
-                        egui::TextEdit::singleline(&mut self.settings.v2ph_user),
+                        campo(&mut self.settings.v2ph_user),
                     );
                 });
-                ui.horizontal(|ui| {
+                fila(ui, |ui| {
                     ui.label(RichText::new(t(lang, "set.v2ph_pass")).size(12.0).color(MUTED()));
                     // password(true): ni a la vista ni en una captura de pantalla
                     ui.add_sized(
                         [200.0, 26.0],
-                        egui::TextEdit::singleline(&mut self.v2ph_pass).password(true),
+                        campo(&mut self.v2ph_pass).password(true),
                     );
                 });
                 ui.horizontal(|ui| {
@@ -18427,7 +18798,7 @@ impl App {
                     t(lang, "set.booru_hint_user")
                 };
                 let c = self.settings.booru_creds.entry(site.key.to_string()).or_default();
-                ui.horizontal(|ui| {
+                fila(ui, |ui| {
                     // Ancho fijo para que las cuatro casillas queden en
                     // columna y no escalonadas según lo largo del nombre.
                     ui.add_sized(
@@ -18436,15 +18807,15 @@ impl App {
                             .selectable(false),
                     );
                     ui.add_sized(
-                        [140.0, 24.0],
-                        egui::TextEdit::singleline(&mut c.user).hint_text(pista_gris(pista)),
+                        [140.0, 30.0],
+                        campo(&mut c.user).hint_text(pista_gris(pista)),
                     );
                     // password(true): la clave no queda a la vista de nadie
                     // que mire la pantalla ni en una captura — que es
                     // justamente como se filtran.
                     ui.add_sized(
-                        [200.0, 24.0],
-                        egui::TextEdit::singleline(&mut c.key)
+                        [200.0, 30.0],
+                        campo(&mut c.key)
                             .password(true)
                             .hint_text(pista_gris(t(lang, "set.booru_hint_key"))),
                     );
@@ -18479,14 +18850,14 @@ impl App {
             ui.set_width(ui.available_width().min(640.0));
             ui.label(RichText::new(t(lang, "set.hf")).size(11.0).color(MUTED()).strong());
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 ui.label(RichText::new(t(lang, "set.hf_token")).size(12.0).color(MUTED()));
                 // password(true): un token es una credencial, y no tiene por
                 // qué quedar a la vista de quien mire la pantalla ni en una
                 // captura de las que acabas mandando para pedir ayuda.
                 ui.add_sized(
                     [300.0, 26.0],
-                    egui::TextEdit::singleline(&mut self.settings.hf_token).password(true),
+                    campo(&mut self.settings.hf_token).password(true),
                 );
             });
             ui.label(RichText::new(t(lang, "set.hf_note")).size(11.5).color(MUTED()));
@@ -18494,14 +18865,18 @@ impl App {
         ui.add_space(12.0);
 
         // ---- Manejador de enlaces magnet ----
+        // Solo en Windows: en los demás el botón no puede hacer nada.
+        if cfg!(windows) {
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width().min(640.0));
             ui.label(RichText::new(t(lang, "set.magnet")).size(11.0).color(MUTED()).strong());
             ui.add_space(4.0);
-            let is_handler = is_magnet_handler();
+            let mirado = self.magnet.filter(|m| m.0.elapsed() < Duration::from_secs(5));
+            let (_, is_handler) = *self.magnet.insert(mirado.unwrap_or_else(|| (Instant::now(), is_magnet_handler())));
             if is_handler {
                 ui.label(RichText::new(t(lang, "set.magnet_on")).color(GREEN()));
                 if soft_button(ui, t(lang, "set.magnet_unregister")).clicked() {
+                    self.magnet = None;
                     match set_magnet_handler(false) {
                         Ok(()) => self.toast(t(lang, "set.magnet_removed")),
                         Err(e) => self.toast(e.to_string()),
@@ -18510,6 +18885,7 @@ impl App {
             } else {
                 ui.label(RichText::new(t(lang, "set.magnet_off")).color(AMBER()));
                 if primary_button(ui, t(lang, "set.magnet_register")).clicked() {
+                    self.magnet = None;
                     match set_magnet_handler(true) {
                         Ok(()) => self.toast(t(lang, "set.magnet_done")),
                         Err(e) => self.toast(e.to_string()),
@@ -18526,6 +18902,7 @@ impl App {
             }
         });
         ui.add_space(12.0);
+        }
 
         // ---- cyberdrop-dl (opcional, hosters difíciles) ----
         card_frame().show(ui, |ui| {
@@ -18770,6 +19147,82 @@ mod tests {
     }
 
     #[test]
+    fn los_dibujos_salen_de_la_fuente_que_no_los_tuerce() {
+        for v in fuentes_de_la_app(Vec::new()).families.values() {
+            let sitio = |n: &str| v.iter().position(|x| x == n);
+            assert!(sitio("emoji-icon-font") < sitio("NotoEmoji-Regular"), "{v:?}");
+        }
+        // Estas dos carpetas solo las tiene NotoEmoji.
+        for (f, s) in [("main", include_str!("main.rs")), ("i18n", include_str!("i18n.rs")), ("disco_ui", include_str!("disco_ui.rs")), ("torrents_ui", include_str!("torrents_ui.rs")), ("emule_ui", include_str!("emule_ui.rs")), ("anadir", include_str!("anadir.rs"))] {
+            assert!(!s.contains(['\u{1F4C1}', '\u{1F4C2}']), "{f}");
+        }
+    }
+
+    #[test]
+    fn el_estado_no_se_estira_al_alto_de_la_fila_y_un_boton_se_ve_en_su_tarjeta() {
+        let ctx = egui::Context::default();
+        let mut alto = 0.0;
+        for _ in 0..2 {
+            let _ = ctx.run(Default::default(), |ctx| {
+                apply_theme(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(130.0, 54.0), egui::Layout::left_to_right(egui::Align::Center).with_main_justify(true), |ui| {
+                        alto = status_pill(ui, &Status::Paused, Lang::Es, Engine::Http).rect.height();
+                    });
+                });
+            });
+        }
+        assert!(alto > 10.0 && alto < 26.0, "{alto}");
+        assert_ne!(ctx.style().visuals.widgets.inactive.weak_bg_fill, CARD());
+        assert_ne!(ctx.style().visuals.widgets.inactive.weak_bg_fill, CARD_HOVER());
+    }
+
+    #[test]
+    fn la_tabla_encoge_con_la_ventana() {
+        let ctx = egui::Context::default();
+        let mut derecha = 0.0;
+        for ancho in [1200.0, 1200.0, 1200.0, 700.0, 700.0, 700.0] {
+            let entrada = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(ancho, 400.0))), ..Default::default() };
+            let _ = ctx.run(entrada, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let nombre = lo_que_queda(ui, &[80.0, 106.0], 140.0);
+                    TableBuilder::new(ui).column(Column::exact(nombre).clip(true)).column(Column::exact(80.0)).column(Column::exact(106.0)).body(|b| {
+                        b.rows(20.0, 1, |mut f| {
+                            f.col(|ui| {
+                                ui.add(egui::Label::new("nombre larguísimo ".repeat(40)).truncate());
+                            });
+                            f.col(|_| {});
+                            derecha = f.col(|_| {}).1.rect.right();
+                        });
+                    });
+                });
+            });
+            assert!(derecha <= ancho && derecha > ancho - 40.0, "{derecha} de {ancho}");
+        }
+    }
+
+    #[test]
+    fn lo_de_una_fila_queda_centrado() {
+        let ctx = egui::Context::default();
+        let mut centros = Vec::new();
+        for _ in 0..2 {
+            centros.clear();
+            let _ = ctx.run(Default::default(), |ctx| {
+                apply_theme(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    fila(ui, |ui| {
+                        centros.push(ui.label("Puerto:").rect.center().y);
+                        centros.push(ui.add_sized([200.0, 30.0], campo(&mut String::new())).rect.center().y);
+                        centros.push(ui.add(egui::DragValue::new(&mut 5)).rect.center().y);
+                        centros.push(egui::ComboBox::from_id_source("c").selected_text("Weibo").show_ui(ui, |_| {}).response.rect.center().y);
+                    });
+                });
+            });
+        }
+        assert!(centros.iter().all(|c| (c - centros[0]).abs() <= 1.0), "{centros:?}");
+    }
+
+    #[test]
     fn el_cristal_ensena_el_trozo_de_fondo_que_tapa() {
         let r = |x, y, w, h| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
         let todo = r(200.0, 0.0, 1000.0, 500.0);
@@ -18800,7 +19253,7 @@ mod tests {
         assert!(fuentes.len() >= 3, "egui trae sus fuentes");
         let es_cjk = |c: char| matches!(c as u32, 0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF);
         let mut faltan = std::collections::BTreeSet::new();
-        for (nombre, texto) in [("i18n.rs", include_str!("i18n.rs")), ("main.rs", include_str!("main.rs"))] {
+        for (nombre, texto) in [("i18n.rs", include_str!("i18n.rs")), ("disco_ui.rs", include_str!("disco_ui.rs")), ("main.rs", include_str!("main.rs"))] {
             // Solo el código de la aplicación: las pruebas no se pintan.
             let codigo = texto.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(texto);
             for (n, linea) in codigo.lines().enumerate() {

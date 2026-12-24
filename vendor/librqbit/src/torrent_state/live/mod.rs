@@ -134,6 +134,7 @@ pub(crate) struct TorrentStateLocked {
     fatal_errors_tx: Option<tokio::sync::oneshot::Sender<anyhow::Error>>,
 
     unflushed_bitv_bytes: u64,
+    flushed_bitv_at: Instant,
 }
 
 impl TorrentStateLocked {
@@ -166,11 +167,15 @@ impl TorrentStateLocked {
         } else {
             trace!("flushed bitfield");
             self.unflushed_bitv_bytes = 0;
+            self.flushed_bitv_at = Instant::now();
         }
     }
 }
 
 const FLUSH_BITV_EVERY_BYTES: u64 = 16 * 1024 * 1024;
+/// Todo Downloader: y cada pocos segundos, que despacio 16 MB son muchos minutos
+/// y no siempre se puede cerrar con calma.
+const FLUSH_BITV_EVERY: Duration = Duration::from_secs(5);
 
 pub enum AddIncomingPeerResult {
     Added,
@@ -279,6 +284,7 @@ impl TorrentStateLive {
                 file_priorities,
                 fatal_errors_tx: Some(fatal_errors_tx),
                 unflushed_bitv_bytes: 0,
+                flushed_bitv_at: Instant::now(),
             }),
             files: paused.files,
             stats: AtomicStats {
@@ -789,6 +795,8 @@ impl TorrentStateLive {
 
         // It should be impossible to make a fatal error after pausing.
         g.fatal_errors_tx.take();
+        // Todo Downloader: si no, al cerrar se olvidaba lo bajado desde la última vez.
+        g.try_flush_bitv(&self.shared, false);
 
         let piece_tracker = g
             .pieces
@@ -796,11 +804,23 @@ impl TorrentStateLive {
             .context("bug: pausing already paused torrent")?;
         // into_chunks() will requeue any in-flight pieces
         let chunk_tracker = piece_tracker.into_chunks();
+        let files = self.files.take()?;
+        // Todo Downloader: en pausa se suelta todo. Si se pausa justo al acabar, aún
+        // no se ha dicho que está entero.
+        for (idx, fi) in self.metadata.file_infos.iter().enumerate() {
+            if !fi.attrs.padding
+                && chunk_tracker.is_file_finished(fi)
+                && let Err(e) = files.on_file_completed(idx)
+            {
+                warn!(id=self.shared.id, "error finishing file {:?}: {e:#}", fi.relative_filename);
+            }
+        }
+        files.release_files();
 
         Ok(TorrentStatePaused {
             shared: self.shared.clone(),
             metadata: self.metadata.clone(),
-            files: self.files.take()?,
+            files,
             chunk_tracker,
             streams: self.streams.clone(),
         })
@@ -861,27 +881,46 @@ impl TorrentStateLive {
         if let Err(e) = self.files.on_piece_completed(id) {
             debug!(?id, "file storage errored in on_piece_completed(): {e:#}");
         }
+        // Todo Downloader: fuera del cerrojo, que abrir y cerrar puede tardar.
+        for idx in self.count_completed_piece(id)? {
+            if let Err(e) = self.files.on_file_completed(idx) {
+                warn!(id=self.shared.id, file=idx, "error finishing file: {e:#}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Los archivos que con esta pieza quedan enteros.
+    fn count_completed_piece(&self, id: ValidPieceIndex) -> anyhow::Result<Vec<usize>> {
+        let mut completed = Vec::new();
         let mut g = self.lock_write("on_piece_completed");
         let locked = &mut **g;
         let pieces = locked.get_pieces_mut()?;
 
-        // if we have all the pieces of the file, reopen it read only
         for (idx, file_info) in self
             .metadata
             .file_infos
             .iter()
             .enumerate()
+            // Todo Downloader: los vacíos no están en ninguna pieza, y uno en medio
+            // cortaba la cuenta: el de detrás no llegaba nunca al 100 %.
+            .filter(|(_, fi)| fi.len > 0)
             .skip_while(|(_, fi)| !fi.piece_range.contains(&id.get()))
             .take_while(|(_, fi)| fi.piece_range.contains(&id.get()))
         {
-            let _remaining = pieces.update_file_have_on_piece_completed(id, idx, file_info);
+            let remaining = pieces.update_file_have_on_piece_completed(id, idx, file_info);
+            if remaining == 0 && !file_info.attrs.padding {
+                completed.push(idx);
+            }
         }
 
         self.streams
             .wake_streams_on_piece_completed(id, self.metadata.lengths());
 
         locked.unflushed_bitv_bytes += self.metadata.lengths().piece_length(id) as u64;
-        if locked.unflushed_bitv_bytes >= FLUSH_BITV_EVERY_BYTES {
+        if locked.unflushed_bitv_bytes >= FLUSH_BITV_EVERY_BYTES
+            || locked.flushed_bitv_at.elapsed() >= FLUSH_BITV_EVERY
+        {
             locked.try_flush_bitv(&self.shared, true)
         }
 
@@ -901,7 +940,7 @@ impl TorrentStateLive {
                 self.disconnect_all_peers_that_have_full_torrent();
             }
         }
-        Ok(())
+        Ok(completed)
     }
 
     fn disconnect_all_peers_that_have_full_torrent(&self) {

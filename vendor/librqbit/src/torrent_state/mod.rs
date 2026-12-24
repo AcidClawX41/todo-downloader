@@ -40,7 +40,7 @@ use tracing::warn;
 use crate::Session;
 use crate::chunk_tracker::ChunkTracker;
 use crate::file_info::FileInfo;
-use crate::file_ops::CheckPaused;
+use crate::file_ops::{CheckPaused, check_files_present};
 use crate::limits::LimitsConfig;
 use crate::session::TorrentId;
 use crate::spawn_utils::BlockingSpawner;
@@ -149,11 +149,26 @@ impl TorrentMetadata {
         torrent_bytes: Bytes,
         info_bytes: Bytes,
     ) -> anyhow::Result<Self> {
+        // Todo Downloader: con nombres que se puedan guardar en este equipo. Los de relleno
+        // no se guardan, y se llaman todos igual.
+        let mut names = crate::safe_names::safe_paths(
+            info.iter_file_details()
+                .filter(|f| !f.attrs().padding)
+                .map(|f| f.filename.iter_components().collect()),
+            cfg!(windows),
+            cfg!(any(windows, target_os = "macos")),
+        )
+        .into_iter();
         let file_infos = info
             .iter_file_details_ext()
             .map(|fd| {
+                let name = if fd.details.attrs().padding {
+                    None
+                } else {
+                    names.next()
+                };
                 Ok::<_, anyhow::Error>(FileInfo {
-                    relative_filename: fd.details.filename.to_pathbuf(),
+                    relative_filename: name.unwrap_or_else(|| fd.details.filename.to_pathbuf()),
                     offset_in_torrent: fd.offset,
                     piece_range: fd.pieces,
                     len: fd.details.len,
@@ -395,7 +410,7 @@ impl ManagedTorrent {
                             };
 
                             match check_result {
-                                Ok(paused) => {
+                                Ok(mut paused) => {
                                     if let ManagedTorrentState::Initializing(_) = &g.state {
                                     } else {
                                         debug!(
@@ -413,6 +428,10 @@ impl ManagedTorrent {
                                     } else {
                                         peer_rx.or_else(|| session.make_peer_rx_managed_torrent(&t, true))
                                     };
+                                    // Todo Downloader: lo elegido mientras se comprobaba.
+                                    if let Some(o) = &g.only_files {
+                                        paused.update_only_files(&o.iter().copied().collect())?;
+                                    }
                                     g.state = ManagedTorrentState::Paused(paused);
                                     t.state_change_notify.notify_waiters();
                                     _start(&t, peer_rx, start_paused, session, Some(g), token)
@@ -439,6 +458,18 @@ impl ManagedTorrent {
                         return Ok(());
                     }
                     let paused = g.state.take().assert_paused();
+                    // Todo Downloader: en pausa los archivos están sueltos y se han
+                    // podido borrar. Decirlo, en vez de «compartir» lo que no hay.
+                    if let Err(e) = check_files_present(
+                        &paused.files,
+                        &paused.metadata.file_infos,
+                        paused.metadata.lengths().default_piece_length(),
+                        paused.chunk_tracker.get_have_pieces().as_slice(),
+                    ) {
+                        g.state = ManagedTorrentState::Error(e.into());
+                        t.state_change_notify.notify_waiters();
+                        return Ok(());
+                    }
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let live = TorrentStateLive::new(paused, tx, token.clone())?;
                     g.state = ManagedTorrentState::Live(live.clone());
@@ -653,7 +684,8 @@ impl ManagedTorrent {
 
         let mut g = self.locked.write();
         match &mut g.state {
-            ManagedTorrentState::Initializing(_) => bail!("can't update initializing torrent"),
+            // Todo Downloader: se aplica al acabar la comprobación.
+            ManagedTorrentState::Initializing(_) => {}
             ManagedTorrentState::Error(_) => {}
             ManagedTorrentState::None => {}
             ManagedTorrentState::Paused(p) => {

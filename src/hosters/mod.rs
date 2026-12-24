@@ -248,6 +248,10 @@ fn parametro(url: &str, cual: &str) -> Option<String> {
 
 /// Los `%XX`.
 fn descifrar(s: &str) -> String {
+    String::from_utf8_lossy(&descifrar_bytes(s)).into_owned()
+}
+
+fn descifrar_bytes(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
     let mut v = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -256,7 +260,7 @@ fn descifrar(s: &str) -> String {
         v.push(x.unwrap_or(b[i]));
         i += if x.is_some() { 3 } else { 1 };
     }
-    String::from_utf8_lossy(&v).into_owned()
+    v
 }
 
 fn cifrar(s: &str) -> String {
@@ -297,15 +301,36 @@ fn sin_html(s: &str) -> String {
 
 /// El nombre que da el servidor con el archivo.
 fn nombre_de(r: &reqwest::Response) -> Option<String> {
-    let h = String::from_utf8_lossy(r.headers().get("content-disposition")?.as_bytes()).into_owned();
-    capture(r"(?i)filename\*=UTF-8''([^;]+)", &h)
-        .map(|n| descifrar(n.trim()))
-        .or_else(|| capture(r#"(?i)filename="([^"]+)""#, &h))
-        .or_else(|| capture(r"(?i)filename=([^;]+)", &h))
+    leer_disposicion(r.headers().get("content-disposition")?.as_bytes())
+}
+
+fn leer_disposicion(h: &[u8]) -> Option<String> {
+    // Muchos servidores viejos mandan el nombre en Latin-1, sin decirlo.
+    let latin1 = |b: &[u8]| b.iter().map(|b| *b as char).collect::<String>();
+    let h = String::from_utf8(h.to_vec()).unwrap_or_else(|_| latin1(h));
+    // `filename*=UTF-8'es'%C3%B1.zip`: juego de letras, idioma y nombre.
+    let amplio = Regex::new(r#"(?i)filename\*\s*=\s*"?([\w-]+)'[^']*'([^;"]+)"#).ok()?.captures(&h).map(|c| {
+        let b = descifrar_bytes(c[2].trim());
+        if c[1].eq_ignore_ascii_case("iso-8859-1") { latin1(&b) } else { String::from_utf8_lossy(&b).into_owned() }
+    });
+    let nombre = amplio
+        .or_else(|| Some(capture(r#"(?i)filename\s*=\s*"((?:[^"\\]|\\.)+)""#, &h)?.replace("\\\"", "\"").replace(r"\\", r"\")))
+        .or_else(|| capture(r#"(?i)filename\s*=\s*([^;"]+)"#, &h))?;
+    // Alguno manda la ruta que tenía en su disco.
+    let nombre = nombre.rsplit(['/', '\\']).next()?.trim();
+    (!nombre.is_empty()).then(|| nombre.to_string())
 }
 
 pub fn es_pagina(r: &reqwest::Response) -> bool {
     r.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.contains("text/html"))
+}
+
+/// Lo mismo, por dentro.
+pub fn empieza_como_pagina(b: &[u8]) -> bool {
+    let b = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b).trim_ascii_start();
+    ["<!doctype html", "<html", "<head", "<body", "<script", "<meta", "<title", "<!--"]
+        .iter()
+        .any(|p| b.len() >= p.len() && b[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
 }
 
 #[cfg(test)]
@@ -358,6 +383,27 @@ mod tests {
         assert_eq!(sin_html("Tom &amp; Jerry&#39;s &#xF1; & &raro; <b>"), "Tom & Jerry's ñ & &raro; <b>");
         assert_eq!(parametro("https://a.b/?x=1&rlkey=a%2Fb+c#z", "rlkey").as_deref(), Some("a/b c"));
         assert_eq!((ruta("https://a.b/c/d?e#f"), ruta("https://a.b?x")), ("/c/d", "/"));
+    }
+
+    #[test]
+    fn el_nombre_que_da_el_servidor_se_lee_en_todas_sus_formas() {
+        for (h, n) in [
+            ("attachment; filename=\"plain.zip\"; filename*=UTF-8''%C3%B1and%C3%BA%20%3B1.zip", "ñandú ;1.zip"),
+            ("attachment; filename*=utf-8'es'%C3%B1.zip", "ñ.zip"),
+            ("attachment; filename*=\"UTF-8''%C3%B1.zip\"", "ñ.zip"),
+            ("attachment; filename*=ISO-8859-1''caf%E9.zip", "café.zip"),
+            ("attachment; filename=\"a \\\"b\\\"; c.zip\"", "a \"b\"; c.zip"),
+            ("attachment; filename = suelto.zip ; x=1", "suelto.zip"),
+            ("attachment; filename=\"../../.config/autostart/x.desktop\"", "x.desktop"),
+            ("attachment; filename=\"C:\\\\fotos\\\\a.jpg\"", "a.jpg"),
+            ("attachment; filename=\"\"; filename*=UTF-8''b.zip", "b.zip"),
+        ] {
+            assert_eq!(leer_disposicion(h.as_bytes()).as_deref(), Some(n), "{h}");
+        }
+        assert_eq!(leer_disposicion(b"attachment; filename=\"caf\xE9.zip\"").as_deref(), Some("café.zip"));
+        for h in ["attachment", "attachment; filename=\"\"", "attachment; filename=\"/\""] {
+            assert_eq!(leer_disposicion(h.as_bytes()), None, "{h}");
+        }
     }
 
     /// `cargo test hosters_reales -- --ignored --nocapture --test-threads 1`, con

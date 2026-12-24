@@ -19,6 +19,50 @@ use crate::{
     type_aliases::{BF, FileInfos, PeerHandle},
 };
 
+/// Todo Downloader: los archivos de los que se tenía algo y ya no están (o se han
+/// quedado cortos). Alguien los ha borrado o movido: se dice, y no se vuelven a
+/// bajar hasta que se pida.
+#[derive(Debug)]
+pub struct FilesMissing(pub Vec<std::path::PathBuf>);
+
+impl std::fmt::Display for FilesMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "missing file: {}", self.0[0].display())
+    }
+}
+
+impl std::error::Error for FilesMissing {}
+
+/// De cada archivo se lee un byte que se tiene, no el último: de uno que no se ha
+/// elegido solo hay el trozo que comparte pieza con el de al lado.
+pub(crate) fn check_files_present(
+    files: &dyn TorrentStorage,
+    infos: &FileInfos,
+    piece_length: u32,
+    have: &crate::type_aliases::BS,
+) -> Result<(), FilesMissing> {
+    let mut missing = Vec::new();
+    for (idx, fi) in infos.iter().enumerate() {
+        if fi.attrs.padding || fi.len == 0 {
+            continue;
+        }
+        let range = fi.piece_range_usize();
+        let Some(first) = have.get(range.clone()).and_then(|h| h.first_one()) else {
+            continue;
+        };
+        let at = ((range.start + first) as u64 * u64::from(piece_length))
+            .saturating_sub(fi.offset_in_torrent);
+        if files.pread_exact(idx, at, &mut [0u8]).is_err() {
+            missing.push(fi.relative_filename.clone());
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(FilesMissing(missing))
+    }
+}
+
 /// Todo Downloader: la comprobación se ha dejado a medias porque se ha pedido.
 #[derive(Debug, thiserror::Error)]
 #[error("initial check paused")]

@@ -2,16 +2,19 @@
 //! conectado, y las opciones de privacidad.
 
 use super::*;
-use torrents::{AlTerminar, Archivo, Client, Contenido, Handle, Opciones, Par, Snapshot, State};
+use torrents::{AlTerminar, Archivo, Client, Contenido, Handle, Opciones, Par, Snapshot, State, Visto};
 
 /// Lo que necesita la pestaña entre un repintado y el siguiente.
 #[derive(Default)]
 pub struct Estado {
     entrada: String,
-    /// Se está mirando qué trae uno nuevo; se puede dejar de esperar.
-    mirando: Option<tokio::task::AbortHandle>,
-    /// Ya se sabe lo que trae: falta elegir.
-    elegir: Option<Contenido>,
+    /// Se está mirando qué traen los nuevos; se puede dejar de esperar.
+    mirando: Vec<(String, tokio::task::AbortHandle)>,
+    /// Los que se estaban mirando al cambiar de sesión: se miran con la nueva.
+    pub pendientes: Vec<String>,
+    /// Ya se sabe lo que traen: falta elegir. De uno en uno, que se pueden pegar
+    /// varios a la vez, y con los bytes libres en el destino.
+    elegir: std::collections::VecDeque<(Contenido, Option<u64>)>,
     /// El que tiene los detalles abiertos (su hash) y en qué apartado.
     abierto: Option<(String, Detalle)>,
     pares: Pares,
@@ -36,6 +39,68 @@ pub struct Estado {
 enum Detalle {
     Pares,
     Archivos,
+}
+
+/// La sesión, que se abre al hacer falta y una sola vez. Al cambiarla por otra,
+/// la que estuviera a medio abrir se deja: si acababa después, salían dos veces
+/// los mismos torrents, y seguía en marcha con las opciones de antes.
+pub struct Sesion<T = Arc<Client>> {
+    celda: Arc<tokio::sync::OnceCell<T>>,
+    vale: tokio::sync::watch::Sender<()>,
+}
+
+impl<T> Default for Sesion<T> {
+    fn default() -> Self {
+        Self { celda: Arc::default(), vale: tokio::sync::watch::channel(()).0 }
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> Sesion<T> {
+    fn abriendo(&self) -> bool {
+        !self.celda.initialized() && self.vale.receiver_count() > 0
+    }
+
+    /// `None` = ya no es esta.
+    fn abrir<F>(&self, como: impl FnOnce() -> F + Send + 'static) -> impl std::future::Future<Output = Option<anyhow::Result<T>>> + Send + 'static
+    where
+        F: std::future::Future<Output = anyhow::Result<T>> + Send,
+    {
+        let (celda, mut vale) = (self.celda.clone(), self.vale.subscribe());
+        async move {
+            tokio::select! {
+                biased;
+                _ = vale.changed() => None,
+                r = celda.get_or_try_init(como) => Some(r.cloned()),
+            }
+        }
+    }
+}
+
+impl Estado {
+    /// Devuelve el que se puede añadir ya, sin preguntar.
+    fn recibir(&mut self, c: Contenido, libre: Option<u64>) -> Option<Contenido> {
+        // Si no cabe se pregunta, aunque solo haya un archivo: lleno, el disco
+        // para a medias este y todo lo demás.
+        if c.archivos.len() > 1 || libre.is_some_and(|l| c.elegido() > l) {
+            self.elegir.push_back((c, libre));
+            return None;
+        }
+        Some(c)
+    }
+
+    /// Cuántos se están mirando todavía.
+    fn cuantos_mirando(&mut self) -> usize {
+        self.mirando.retain(|(_, t)| !t.is_finished());
+        self.mirando.len()
+    }
+
+    fn aplazar(&mut self) {
+        self.cuantos_mirando();
+        self.pendientes.extend(self.mirando.drain(..).map(|(de, t)| {
+            t.abort();
+            de
+        }));
+    }
 }
 
 /// Los conectados de un torrent, mirados una vez por segundo: hace falta la
@@ -94,38 +159,36 @@ impl App {
     /// La sesión BitTorrent, creándola si hace falta. `None` = no ha abierto, y
     /// ya se ha dicho por qué.
     pub fn sesion_torrent(&mut self) -> impl std::future::Future<Output = Option<Arc<Client>>> + Send + 'static {
-        let celda = self.torrent_celda.clone();
         let folder = self.settings.torrent_folder();
         let limits = self.limites_torrent();
         let memoria = self.memoria_torrents();
         let tx = self.tx.clone();
         let o = self.settings.torrent.clone();
         let proxy = aviso_proxy(&o, &self.settings.proxy_url);
-        if !celda.initialized() {
+        if !self.torrent_sesion.celda.initialized() {
             self.torrent_ui.abierta_con = Some((o.clone(), proxy.clone().ok().flatten()));
             self.torrent_ui.limites = limits;
         }
+        let ev = tx.clone();
+        let sesion = self.torrent_sesion.abrir(move || async move {
+            let proxy = proxy.map_err(|e| anyhow::anyhow!(e))?;
+            let vpn = o.adaptador.clone();
+            if !torrents::hay_vpn(&vpn) {
+                tokio::spawn(vigilar_vpn(std::sync::Weak::new(), vpn.clone(), tx.clone()));
+                anyhow::bail!(i18n::vpn_no_esta(&vpn));
+            }
+            let c = Arc::new(Client::new(folder, limits, o, proxy, memoria).await?);
+            if !vpn.is_empty() {
+                tokio::spawn(vigilar_vpn(Arc::downgrade(&c), vpn, tx.clone()));
+            }
+            let _ = tx.send(Ev::TorrentClientReady(c.clone(), c.recordados()));
+            anyhow::Ok(c)
+        });
         async move {
-            let r = celda
-                .get_or_try_init(|| async {
-                    let proxy = proxy.map_err(|e| anyhow::anyhow!(e))?;
-                    let vpn = o.adaptador.clone();
-                    if !torrents::hay_vpn(&vpn) {
-                        tokio::spawn(vigilar_vpn(std::sync::Weak::new(), vpn.clone(), tx.clone()));
-                        anyhow::bail!(i18n::vpn_no_esta(&vpn));
-                    }
-                    let c = Arc::new(Client::new(folder, limits, o, proxy, memoria).await?);
-                    if !vpn.is_empty() {
-                        tokio::spawn(vigilar_vpn(Arc::downgrade(&c), vpn, tx.clone()));
-                    }
-                    let _ = tx.send(Ev::TorrentClientReady(c.clone(), c.recordados()));
-                    anyhow::Ok(c)
-                })
-                .await;
-            match r {
-                Ok(c) => Some(c.clone()),
+            match sesion.await? {
+                Ok(c) => Some(c),
                 Err(e) => {
-                    let _ = tx.send(Ev::TorrentError(format!("{e:#}")));
+                    let _ = ev.send(Ev::TorrentError(format!("{e:#}")));
                     None
                 }
             }
@@ -141,7 +204,7 @@ impl App {
         }
         let vieja = self.torrent_client.take();
         self.torrents.clear();
-        self.torrent_celda = Arc::new(tokio::sync::OnceCell::new());
+        self.torrent_soltar_sesion();
         let sesion = self.sesion_torrent();
         self.rt.spawn(async move {
             if let Some(v) = vieja {
@@ -149,6 +212,22 @@ impl App {
             }
             sesion.await
         });
+    }
+
+    /// La de ahora ya no sirve: la próxima vez se abre otra.
+    pub fn torrent_soltar_sesion(&mut self) {
+        self.torrent_ui.aplazar();
+        self.torrent_sesion = Sesion::default();
+    }
+
+    /// Al cerrar la aplicación: que quede apuntado lo bajado y lo compartido. Con
+    /// tope, que un disco atascado no la deje abierta.
+    pub fn cerrar_torrents(&mut self) {
+        self.torrent_ui.guardar_en = None;
+        self.atender_torrents();
+        if let Some(c) = self.torrent_client.take() {
+            let _ = self.rt.block_on(async { tokio::time::timeout(Duration::from_secs(4), c.parar()).await });
+        }
     }
 
     /// Mira qué trae un magnet, una URL .torrent o un archivo. Si solo trae un
@@ -160,27 +239,24 @@ impl App {
         }
         let tx = self.tx.clone();
         let sesion = self.sesion_torrent();
+        let de = src.clone();
+        let id = self.next_torrent_id;
+        self.next_torrent_id += 1;
         let tarea = self.rt.spawn(async move {
             let Some(client) = sesion.await else { return };
-            let _ = tx.send(match client.mirar(&src).await {
-                Ok(c) => Ev::TorrentContenido(c),
-                Err(e) => Ev::TorrentError(format!("{e:#}")),
+            let _ = tx.send(match client.ver(&src).await {
+                Ok(Visto::Nuevo(c)) => Ev::TorrentContenido(Box::new(c)),
+                Ok(Visto::Ya(h)) => Ev::TorrentAdded(id, h, "torrent".into()),
+                Err(e) => Ev::TorrentError(torrents::decir(&e)),
             });
         });
-        self.torrent_ui.mirando = Some(tarea.abort_handle());
+        self.torrent_ui.mirando.push((de, tarea.abort_handle()));
     }
 
     pub fn torrent_contenido(&mut self, c: Contenido) {
-        self.torrent_ui.mirando = None;
-        if c.archivos.len() > 1 {
-            self.torrent_ui.elegir = Some(c);
-        } else {
+        if let Some(c) = self.torrent_ui.recibir(c, torrents::libre_en(&self.settings.torrent_folder())) {
             self.anadir_contenido(c);
         }
-    }
-
-    pub fn torrent_deja_de_mirar(&mut self) {
-        self.torrent_ui.mirando = None;
     }
 
     fn anadir_contenido(&mut self, c: Contenido) {
@@ -198,7 +274,7 @@ impl App {
             let Some(client) = sesion.await else { return };
             let _ = tx.send(match client.add(c, fuera.to_string_lossy().into_owned()).await {
                 Ok(h) => Ev::TorrentAdded(id, h, nombre),
-                Err(e) => Ev::TorrentError(format!("{e:#}")),
+                Err(e) => Ev::TorrentError(torrents::decir(&e)),
             });
         });
     }
@@ -217,12 +293,10 @@ impl App {
             }
             let hash = h.hash();
             let subido = self.torrent_ui.compartido.sumar(&hash, s.uploaded);
-            let cumplido = match self.settings.torrent.al_terminar {
-                AlTerminar::Compartir => false,
-                AlTerminar::Parar => true,
-                AlTerminar::Hasta(r) => subido as f64 >= s.total as f64 * f64::from(r) / 100.0,
-            };
-            if s.finished && cumplido && self.torrent_ui.ya_parados.insert(hash) {
+            if !s.finished {
+                // Se le han pedido más archivos: cuando acabe, a parar otra vez.
+                self.torrent_ui.ya_parados.remove(&hash);
+            } else if self.settings.torrent.al_terminar.cumplido(subido, s.total) && self.torrent_ui.ya_parados.insert(hash) {
                 if let Some(c) = self.torrent_client.clone() {
                     let h = h.inner.clone();
                     self.rt.spawn(async move { c.pause(&h).await });
@@ -259,7 +333,8 @@ impl App {
 
         if self.torrents.is_empty() {
             ui.add_space(40.0);
-            self.mensaje_vacio(ui, "🌀", t(lang, "torrent.empty"));
+            let nada = if self.torrent_sesion.abriendo() { msg_lang("Abriendo la conexión…", "Opening the connection…") } else { t(lang, "torrent.empty") };
+            self.mensaje_vacio(ui, "🌀", nada);
         }
         for h in self.torrents.clone() {
             self.torrent_tarjeta(ui, &h);
@@ -276,10 +351,10 @@ impl App {
             ui.set_width(ui.available_width().min(760.0));
             ui.label(RichText::new(t(lang, "torrent.add_label")).size(11.0).color(MUTED()).strong());
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 ui.add_sized(
                     [440.0, 30.0],
-                    egui::TextEdit::singleline(&mut self.torrent_ui.entrada)
+                    campo(&mut self.torrent_ui.entrada)
                         .hint_text(pista_gris(msg_lang("magnet:?xt=…   ·   https://…/archivo.torrent", "magnet:?xt=…   ·   https://…/file.torrent"))),
                 );
                 if soft_button(ui, t(lang, "btn.paste")).clicked() {
@@ -288,28 +363,27 @@ impl App {
                     }
                 }
                 if soft_button(ui, t(lang, "torrent.pick_file")).clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("torrent", &["torrent"]).pick_file() {
-                        self.torrent_ui.entrada = p.to_string_lossy().into_owned();
+                    if let Some(p) = rfd::FileDialog::new().add_filter("torrent", &["torrent"]).pick_files() {
+                        for r in p {
+                            self.add_torrent(r.to_string_lossy().into_owned());
+                        }
                     }
                 }
             });
             ui.add_space(8.0);
-            if let Some(tarea) = &self.torrent_ui.mirando {
-                let mut dejar = false;
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(
-                        RichText::new(msg_lang("Buscando a alguien que lo tenga…", "Looking for someone who has it…")).color(CYAN()),
-                    );
-                    dejar = ui.small_button(msg_lang("Cancelar", "Cancel")).clicked();
-                });
-                if dejar {
-                    tarea.abort();
-                    self.torrent_ui.mirando = None;
-                }
-            } else if primary_button(ui, t(lang, "torrent.add_btn")).clicked() {
+            if primary_button(ui, t(lang, "torrent.add_btn")).clicked() {
                 let src = std::mem::take(&mut self.torrent_ui.entrada);
                 self.add_torrent(src);
+            }
+            let n = self.torrent_ui.cuantos_mirando();
+            if n > 0 {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(i18n::torrent_buscando(n)).color(CYAN()));
+                    if ui.small_button(msg_lang("Cancelar", "Cancel")).clicked() {
+                        self.torrent_ui.mirando.drain(..).for_each(|(_, t)| t.abort());
+                    }
+                });
             }
             ui.label(RichText::new(t(lang, "torrent.legal")).size(11.0).color(AMBER()));
         });
@@ -320,9 +394,9 @@ impl App {
         ui.add_space(4.0);
         ui.label(RichText::new(t(lang, "torrent.folder_label")).size(11.0).color(MUTED()).strong());
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
             let mut dir = self.settings.torrent_folder().to_string_lossy().into_owned();
-            if ui.add_sized([380.0, 28.0], egui::TextEdit::singleline(&mut dir)).changed() {
+            if ui.add_sized([380.0, 28.0], campo(&mut dir)).changed() {
                 self.settings.torrent_dir = dir;
             }
             if soft_button(ui, t(lang, "btn.browse")).clicked() {
@@ -337,7 +411,7 @@ impl App {
         ui.add_space(8.0);
         ui.label(RichText::new(t(lang, "torrent.limits_label")).size(11.0).color(MUTED()).strong());
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
             let kib = |v| egui::DragValue::new(v).suffix(" KiB/s").range(0..=1_000_000);
             ui.label(RichText::new(format!("↓ {}", t(lang, "torrent.down_limit"))).size(12.0).color(MUTED()));
             ui.add(kib(&mut self.settings.torrent_down_kbps));
@@ -349,7 +423,7 @@ impl App {
         ui.add_space(8.0);
         ui.label(RichText::new(msg_lang("CUANDO ESTÉ ENTERO", "ONCE COMPLETE")).size(11.0).color(MUTED()).strong());
         let al = &mut self.settings.torrent.al_terminar;
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
             ui.radio_value(al, AlTerminar::Compartir, msg_lang("Seguir compartiendo", "Keep sharing"));
             let mut r = if let AlTerminar::Hasta(r) = *al { r } else { 100 };
             if ui.radio(matches!(al, AlTerminar::Hasta(_)), msg_lang("Compartir hasta el", "Share up to")).clicked() {
@@ -373,7 +447,7 @@ impl App {
     }
 
     fn torrent_privacidad(&mut self, ui: &mut egui::Ui) {
-        ui.set_max_width(760.0);
+        ui.set_max_width(ui.available_width().min(760.0)); // a secas, en una ventana estrecha ensancha la página
         ui.add_space(4.0);
         let nota = |ui: &mut egui::Ui, es, en| {
             ui.label(RichText::new(msg_lang(es, en)).size(11.0).color(MUTED()));
@@ -391,7 +465,7 @@ impl App {
             "Everything goes through the proxy. What a SOCKS5 cannot carry (DHT, UDP trackers, incoming connections) is switched off, because it would show your address; a magnet with no web trackers will find nobody.",
         );
 
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
             ui.label(msg_lang("Solo con esta VPN:", "Only with this VPN:"));
             if self.torrent_ui.adaptadores_a.is_none_or(|a| a.elapsed() > Duration::from_secs(2)) {
                 self.torrent_ui.adaptadores = torrents::adaptadores();
@@ -437,7 +511,7 @@ impl App {
             ui.checkbox(&mut o.lan, msg_lang("Anunciarse en la red local", "Announce on the local network"));
             ui.checkbox(&mut o.entrantes, msg_lang("Aceptar conexiones que llegan", "Accept incoming connections"));
             ui.add_enabled_ui(o.entrantes, |ui| {
-                ui.horizontal(|ui| {
+                fila(ui, |ui| {
                     ui.add_space(22.0);
                     ui.checkbox(&mut o.upnp, msg_lang("Pedir al router que abra el puerto (UPnP)", "Ask the router to open the port (UPnP)"));
                     ui.label(msg_lang("Puerto:", "Port:"));
@@ -445,16 +519,19 @@ impl App {
                 });
             });
         });
+        let pide = o.upnp && o.entrantes && libre;
+        let router = self.torrent_client.as_ref().and_then(|c| Some((c.router()?, c.puerto()?)));
+        estado_router(ui, pide, !o.adaptador.is_empty(), router);
         nota(
             ui,
             "Con el puerto abierto se conecta con más gente y suele ir más rápido. 0 = uno distinto cada vez.",
             "With the port open you reach more people and it is usually faster. 0 = a different one each time.",
         );
 
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
             ui.label(msg_lang("Lista de bloqueo:", "Blocklist:"));
             ui.add(
-                egui::TextEdit::singleline(&mut o.bloqueo)
+                campo(&mut o.bloqueo)
                     .hint_text(pista_gris(msg_lang("https://… o un archivo", "https://… or a file")))
                     .desired_width(330.0),
             );
@@ -502,9 +579,14 @@ impl App {
         self.cristal(ui, Margin::symmetric(16.0, 12.0), |app, ui| {
             ui.set_width(ui.available_width().min(880.0));
             ui.horizontal(|ui| {
-                let name: String = h.display_name().chars().take(72).collect();
-                ui.label(RichText::new(name).size(14.0).color(TEXT()).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| app.torrent_botones(ui, h, &snap));
+                // Los botones primero: el nombre se queda con lo que sobre, y si
+                // no cabe acaba en puntos suspensivos y entero al pasar el ratón.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    app.torrent_botones(ui, h, &snap);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(h.display_name()).size(14.0).color(TEXT()).strong()).truncate());
+                    });
+                });
             });
             ui.add_space(6.0);
             ui.add(
@@ -571,11 +653,16 @@ impl App {
                 Some(Detalle::Pares) => {
                     app.torrent_ui.pares.mirar(hash, || h.pares());
                     let via = msg_lang("VÍA", "VIA");
-                    tabla_pares(ui, &app.torrent_ui.pares.lista, &mut app.torrent_ui.banderas, via);
+                    if snap.state == State::Live {
+                        tabla_pares(ui, &app.torrent_ui.pares.lista, &mut app.torrent_ui.banderas, via);
+                    } else {
+                        ui.label(RichText::new(msg_lang("Parado: no está conectado con nadie.", "Stopped: not connected to anyone.")).size(12.0).color(MUTED()));
+                    }
                 }
                 Some(Detalle::Archivos) => {
                     let mut v = h.archivos();
-                    if lista_archivos(ui, &mut v, true) {
+                    let sesion = app.torrent_client.is_some();
+                    if ui.add_enabled_ui(sesion, |ui| lista_archivos(ui, &mut v, true)).inner {
                         let elegidos: Vec<usize> = v.iter().filter(|a| a.elegido).map(|a| a.n).collect();
                         if let (Some(c), false) = (app.torrent_client.clone(), elegidos.is_empty()) {
                             let (h, tx) = (h.inner.clone(), app.tx.clone());
@@ -594,27 +681,50 @@ impl App {
 
     fn torrent_botones(&mut self, ui: &mut egui::Ui, h: &Handle, snap: &Snapshot) {
         let lang = self.settings.lang;
-        ui.menu_button("🗑", |ui| {
-            if ui.button(t(lang, "torrent.remove")).clicked() {
-                self.quitar_torrent(h.id, false);
-                ui.close_menu();
-            }
-            if ui.button(msg_lang("Quitar y borrar los archivos…", "Remove and delete the files…")).clicked() {
-                self.torrent_ui.borrar = Some(h.id);
-                ui.close_menu();
-            }
+        // Sin la VPN no hay sesión: lo quitado volvía con ella, y ▶ no hacía nada.
+        let sesion = self.torrent_client.is_some();
+        ui.add_enabled_ui(sesion, |ui| {
+            menu_bajo(ui, "🗑", |ui| {
+                if ui.button(t(lang, "torrent.remove")).clicked() {
+                    self.quitar_torrent(h.id, false);
+                    ui.close_menu();
+                }
+                if ui.button(msg_lang("Quitar y borrar los archivos…", "Remove and delete the files…")).clicked() {
+                    self.torrent_ui.borrar = Some(h.id);
+                    ui.close_menu();
+                }
+            });
         });
-        if ui.small_button("📁").on_hover_text(msg_lang("Abrir la carpeta", "Open the folder")).clicked() {
+        if ui.small_button("🔗").on_hover_text(msg_lang("Copiar el enlace magnet", "Copy the magnet link")).clicked() {
+            match h.magnet() {
+                Some(m) => {
+                    ui.ctx().copy_text(m);
+                    self.toast(msg_lang("Enlace copiado.", "Link copied."));
+                }
+                None => self.toast(msg_lang(
+                    "Es de un tracker privado: el enlace no serviría a otros y llevaría tu clave.",
+                    "It is from a private tracker: the link would not work for others and would carry your key.",
+                )),
+            }
+        }
+        if ui.small_button("🗀").on_hover_text(msg_lang("Abrir la carpeta", "Open the folder")).clicked() {
             let _ = open::that(h.inner.output_folder());
         }
-        let parado = snap.state == State::Paused;
+        // Con error también está parado: sin ▶ no había forma de seguir.
+        let parado = matches!(snap.state, State::Paused | State::Error);
         let pista = match (parado, snap.finished) {
             (true, true) => msg_lang("Compartir", "Share"),
             (true, false) => t(lang, "tip.start"),
             (false, true) => msg_lang("Dejar de compartir", "Stop sharing"),
             (false, false) => t(lang, "tip.pause"),
         };
-        if ui.small_button(if parado { "▶" } else { "⏸" }).on_hover_text(pista).clicked() {
+        if ui.add_enabled(sesion, egui::Button::new(if parado { "▶" } else { "⏸" }).small()).on_hover_text(pista).clicked() {
+            // Pedido a mano es querer compartir, también después de reiniciar: si
+            // no, «Parar» lo volvía a parar a los dos segundos.
+            let hash = h.hash();
+            if parado && snap.finished && self.settings.torrent.al_terminar.cumplido(self.torrent_ui.compartido.total(&hash), snap.total) {
+                self.torrent_ui.ya_parados.insert(hash);
+            }
             if let Some(c) = self.torrent_client.clone() {
                 let i = h.inner.clone();
                 self.rt.spawn(async move { if parado { c.resume(&i).await } else { c.pause(&i).await } });
@@ -629,18 +739,22 @@ impl App {
     }
 
     fn quitar_torrent(&mut self, id: u64, borrar: bool) {
+        let Some(c) = self.torrent_client.clone() else { return };
         let Some(i) = self.torrents.iter().position(|h| h.id == id) else { return };
         let h = self.torrents.remove(i);
         self.torrent_ui.compartido.olvidar(&h.hash());
         self.torrent_ui.ya_parados.remove(&h.hash());
-        if let Some(c) = self.torrent_client.clone() {
-            self.rt.spawn(async move { c.remove(&h.inner, borrar).await });
-        }
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            if let Some(r) = c.remove(&h.inner, borrar).await.first() {
+                let _ = tx.send(Ev::TorrentError(i18n::torrent_sin_borrar(&r.to_string_lossy())));
+            }
+        });
     }
 
     fn torrent_ventana_borrar(&mut self, ctx: &egui::Context) {
         let Some(id) = self.torrent_ui.borrar else { return };
-        let Some(h) = self.torrents.iter().find(|h| h.id == id) else {
+        let Some(h) = self.torrents.iter().find(|h| h.id == id).filter(|_| self.torrent_client.is_some()) else {
             self.torrent_ui.borrar = None;
             return;
         };
@@ -664,11 +778,15 @@ impl App {
     }
 
     fn torrent_ventana_elegir(&mut self, ctx: &egui::Context) {
-        let Some(mut c) = self.torrent_ui.elegir.take() else { return };
+        let Some((mut c, libre)) = self.torrent_ui.elegir.pop_front() else { return };
+        let detras = self.torrent_ui.elegir.len();
         let mut abierta = true;
         let mut empezar = false;
-        egui::Window::new(msg_lang("Elegir archivos", "Choose files")).collapsible(false).open(&mut abierta).default_width(620.0).show(ctx, |ui| {
+        egui::Window::new(msg_lang("Elegir archivos", "Choose files")).collapsible(false).open(&mut abierta).default_width(620.0).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center()).show(ctx, |ui| {
             ui.label(RichText::new(&c.nombre).strong());
+            if detras > 0 {
+                ui.label(RichText::new(i18n::torrent_detras(detras)).size(12.0).color(MUTED()));
+            }
             ui.horizontal(|ui| {
                 for (texto, si) in [(msg_lang("Todos", "All"), true), (msg_lang("Ninguno", "None"), false)] {
                     if ui.small_button(texto).clicked() {
@@ -681,12 +799,17 @@ impl App {
             let (n, bytes) = elegidos.fold((0, 0), |(n, b), a| (n + 1, b + a.bytes));
             ui.add_space(4.0);
             ui.label(RichText::new(i18n::torrent_elegidos(n, &fmt_size(bytes as f64))).size(12.0).color(MUTED()));
+            if let Some(l) = libre {
+                let cabe = bytes <= l;
+                let texto = i18n::torrent_sitio(&fmt_size(bytes as f64), &fmt_size(l as f64), cabe);
+                ui.label(RichText::new(texto).size(12.0).color(if cabe { MUTED() } else { AMBER() }));
+            }
             ui.add_enabled_ui(n > 0, |ui| empezar = primary_button(ui, msg_lang("⬇  Descargar", "⬇  Download")).clicked());
         });
         if empezar {
             self.anadir_contenido(c);
         } else if abierta {
-            self.torrent_ui.elegir = Some(c);
+            self.torrent_ui.elegir.push_front((c, libre));
         }
     }
 }
@@ -710,6 +833,32 @@ async fn vigilar_vpn(c: std::sync::Weak<Client>, adaptador: String, tx: Unbounde
     }
     torrents::esperar_vpn(&adaptador, true).await;
     let _ = tx.send(Ev::TorrentVpn(adaptador, true));
+}
+
+/// Debajo de la casilla del router: qué ha pasado al pedírselo. Lo usan
+/// Torrent y eMule.
+pub fn estado_router(ui: &mut egui::Ui, pide: bool, con_vpn: bool, router: Option<(crate::router::Estado, u16)>) {
+    if !pide {
+        return;
+    }
+    let (texto, bien) = match router {
+        _ if con_vpn => (
+            msg_lang(
+                "Con «Solo con esta VPN» no se le pide: abriría tu conexión de casa, no la de la VPN.",
+                "Not asked while “Only with this VPN” is set: it would open your home connection, not the VPN's.",
+            )
+            .to_string(),
+            None,
+        ),
+        Some((e, puerto)) => i18n::router(&e, puerto),
+        None => return,
+    };
+    let color = match bien {
+        Some(true) => GREEN(),
+        Some(false) => AMBER(),
+        None => MUTED(),
+    };
+    ui.label(RichText::new(texto).size(11.5).color(color));
 }
 
 /// Chip compacto (texto) con fondo tenue del color dado.
@@ -858,7 +1007,7 @@ fn lista_archivos(ui: &mut egui::Ui, v: &mut [Archivo], con_progreso: bool) -> b
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut s = fmt_size(a.bytes as f64);
                     if con_progreso && a.elegido {
-                        s = format!("{:.0}%   {s}", (a.bajado as f64 * 100.0 / a.bytes.max(1) as f64).floor());
+                        s = format!("{}   {s}", porciento(a.parte()));
                     }
                     ui.add_space(12.0); // el sitio de la barra
                     ui.label(RichText::new(s).size(11.5).color(MUTED()));
@@ -917,6 +1066,49 @@ mod tests {
                 assert!(todo[i + 1..].iter().all(|b| !a.shrink(0.5).intersects(b.shrink(0.5))), "se pisan a {ancho}");
             }
         }
+    }
+
+    /// Se pegan tres de golpe: hay que poder elegir en los tres. El último tapaba
+    /// a los otros, que se perdían sin decir nada.
+    #[test]
+    fn varios_a_la_vez_esperan_su_turno_para_elegir() {
+        let c = |nombre: &str, n: usize| {
+            let a = |n| Archivo { n, nombre: n.to_string(), bytes: 100, bajado: 0, elegido: true };
+            Contenido::de_prueba(nombre, (0..n).map(a).collect())
+        };
+        let mut e = Estado::default();
+        assert!(e.recibir(c("a", 2), None).is_none());
+        assert!(e.recibir(c("suelto", 1), Some(100)).is_some());
+        assert!(e.recibir(c("no cabe", 1), Some(99)).is_none());
+        assert!(e.recibir(c("b", 3), None).is_none());
+        assert_eq!(e.elegir.iter().map(|(c, _)| c.nombre.as_str()).collect::<Vec<_>>(), ["a", "no cabe", "b"]);
+    }
+
+    /// «Aplicar y reconectar» cuando la anterior no había acabado de abrir, por
+    /// una lista de bloqueo que no contesta: la vieja se deja, y no llega nunca.
+    #[tokio::test]
+    async fn la_sesion_que_se_cambia_a_medio_abrir_se_deja() {
+        let abiertas = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lenta = |n: usize, ms| {
+            let a = abiertas.clone();
+            move || async move {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                a.fetch_add(1, Ordering::SeqCst);
+                anyhow::Ok(n)
+            }
+        };
+        let mut s = Sesion::<usize>::default();
+        // La que abre y otra que espera a la misma: tampoco puede abrirla ella.
+        let (a, b) = (tokio::spawn(s.abrir(lenta(1, 200))), tokio::spawn(s.abrir(lenta(1, 200))));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(s.abriendo());
+        s = Sesion::default();
+        assert!(!s.abriendo());
+        assert_eq!(s.abrir(lenta(2, 0)).await.unwrap().unwrap(), 2);
+        assert!(a.await.unwrap().is_none() && b.await.unwrap().is_none());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(abiertas.load(Ordering::SeqCst), 1);
+        assert_eq!(s.abrir(lenta(3, 0)).await.unwrap().unwrap(), 2);
     }
 
     #[test]

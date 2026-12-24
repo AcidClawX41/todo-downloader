@@ -270,10 +270,10 @@ impl App {
         egui::ScrollArea::vertical().id_source("emule_descargas").auto_shrink([false, false]).show(ui, |ui| {
             card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width().min(880.0));
-                ui.horizontal(|ui| {
+                fila(ui, |ui| {
                     ui.add_sized(
                         [440.0, 30.0],
-                        egui::TextEdit::singleline(&mut self.emule.enlace).hint_text(pista_gris("ed2k://|file|…")),
+                        campo(&mut self.emule.enlace).hint_text(pista_gris("ed2k://|file|…")),
                     );
                     if soft_button(ui, t(self.settings.lang, "btn.paste")).clicked() {
                         if let Ok(txt) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
@@ -344,15 +344,15 @@ impl App {
     }
 
     fn emule_opciones(&mut self, ui: &mut egui::Ui) {
-        ui.set_max_width(760.0);
+        ui.set_max_width(ui.available_width().min(760.0)); // a secas, en una ventana estrecha ensancha la página
         let nota = |ui: &mut egui::Ui, es, en| {
             ui.label(RichText::new(msg_lang(es, en)).size(11.0).color(MUTED()));
             ui.add_space(4.0);
         };
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
             let mut dir = self.settings.emule_folder().to_string_lossy().into_owned();
-            if ui.add_sized([380.0, 28.0], egui::TextEdit::singleline(&mut dir)).changed() {
+            if ui.add_sized([380.0, 28.0], campo(&mut dir)).changed() {
                 self.settings.emule_dir = dir;
             }
             if soft_button(ui, t(self.settings.lang, "btn.browse")).clicked() {
@@ -363,7 +363,7 @@ impl App {
         });
         ui.add_space(6.0);
         let o = &mut self.settings.emule;
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
             let kib = |v| egui::DragValue::new(v).suffix(" KiB/s").range(0..=1_000_000);
             ui.label(msg_lang("↓ Bajada:", "↓ Download:"));
             ui.add(kib(&mut o.baja_kbps));
@@ -384,11 +384,14 @@ impl App {
             "Encuentra más gente, y sigue funcionando si se caen los servidores. Con un proxy no se usa: no pasaría por él.",
             "Finds more people, and keeps working if the servers go down. Not used with a proxy: it would bypass it.",
         );
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
             ui.label(msg_lang("Puerto:", "Port:"));
             ui.add(egui::DragValue::new(&mut o.puerto).range(0..=65535));
             ui.checkbox(&mut o.upnp, msg_lang("Pedir al router que lo abra (UPnP)", "Ask the router to open it (UPnP)"));
         });
+        let (pide, con_vpn) = (o.upnp && !self.settings.torrent.proxy, !self.settings.torrent.adaptador.is_empty());
+        let router = self.emule.motor.as_ref().map(|m| m.red()).and_then(|r| Some((r.router?, r.puerto)));
+        torrents_ui::estado_router(ui, pide, con_vpn, router);
         nota(
             ui,
             "0 = uno distinto cada vez. Se respetan la VPN y el proxy elegidos en Torrent; con un proxy el ID es siempre bajo.",
@@ -482,7 +485,7 @@ impl App {
     }
 
     fn emule_botones(&mut self, ui: &mut egui::Ui, v: &Vista, m: &Motor) {
-        ui.menu_button("🗑", |ui| {
+        menu_bajo(ui, "🗑", |ui| {
             if ui.button(msg_lang("Quitar de la lista", "Remove from the list")).clicked() {
                 // Lo que está a medias no se puede dejar: sin su ficha no
                 // sirve. Que se confirme.
@@ -503,7 +506,7 @@ impl App {
             ui.ctx().copy_text(emule::enlace_de(&v.nombre, v.bytes, &v.hash));
             self.toast(msg_lang("Enlaces copiados.", "Links copied."));
         }
-        if ui.small_button("📁").on_hover_text(msg_lang("Abrir la carpeta", "Open the folder")).clicked() {
+        if ui.small_button("🗀").on_hover_text(msg_lang("Abrir la carpeta", "Open the folder")).clicked() {
             if let Some(d) = v.ruta.parent() {
                 let _ = open::that(d);
             }
@@ -555,10 +558,10 @@ impl App {
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width().min(900.0));
             let mut ir = false;
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 let r = ui.add_sized(
                     [380.0, 30.0],
-                    egui::TextEdit::singleline(&mut self.emule.palabras)
+                    campo(&mut self.emule.palabras)
                         .hint_text(pista_gris(msg_lang("Palabras que busques", "Words to look for"))),
                 );
                 ir = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -620,7 +623,7 @@ impl App {
                 self.emule_buscar();
             }
             egui::CollapsingHeader::new(RichText::new(msg_lang("Lista de servidores", "Server list")).size(12.0).color(MUTED())).show(ui, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.settings.emule_lista).hint_text(pista_gris(emule::LISTA)).desired_width(480.0));
+                ui.add(campo(&mut self.settings.emule_lista).hint_text(pista_gris(emule::LISTA)).desired_width(480.0));
                 ui.label(
                     RichText::new(msg_lang(
                         "Un server.met. Si no se puede bajar, se usan ocho servidores conocidos.",
@@ -662,6 +665,7 @@ impl App {
     fn emule_tabla(&mut self, ui: &mut egui::Ui) {
         let mut bajar = None;
         let Estado { juntos, marcados, vistas, .. } = &mut self.emule;
+        let nombre = lo_que_queda(ui, &[26.0, 90.0, 80.0, 80.0, 64.0, 44.0], 200.0);
         TableBuilder::new(ui)
             .striped(true)
             .auto_shrink([false, false])
@@ -669,7 +673,7 @@ impl App {
             .min_scrolled_height(0.0)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::exact(26.0))
-            .column(Column::remainder().at_least(200.0).clip(true))
+            .column(Column::exact(nombre).clip(true))
             .column(Column::exact(90.0))
             .column(Column::exact(80.0))
             .column(Column::exact(80.0))

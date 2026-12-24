@@ -248,16 +248,38 @@ impl Archivo {
         if a.ficha.acabada {
             return Ok(a);
         }
-        let hay = std::fs::metadata(a.ficha.en_curso()).map_or(0, |m| m.len());
-        for p in 0..a.ficha.partes() {
-            let perdido: Vec<_> = a.ficha.de_parte(p).filter(|b| b.fin > hay && a.ficha.esta(b.n)).collect();
+        a.mirar_disco();
+        Ok(a)
+    }
+
+    /// Olvida lo que ya no está en el disco. `false` = no está ni la carpeta, que
+    /// puede ser de un disco sin enchufar: no se olvida nada.
+    pub fn mirar_disco(&mut self) -> bool {
+        self.f = None;
+        if self.ficha.acabada {
+            return true;
+        }
+        if self.ficha.bajado() > 0 && self.ficha.ruta.parent().is_some_and(|d| !d.exists()) {
+            return false;
+        }
+        let mide = |r: &Path| std::fs::metadata(r).map(|m| m.len());
+        let hay = mide(&self.ficha.en_curso());
+        // Se cortó después de quitarle el `.part` y antes de apuntarlo.
+        if hay.is_err() && self.todo_bueno() && mide(&self.ficha.ruta).is_ok_and(|n| n == self.ficha.bytes) {
+            self.ficha.acabada = true;
+            self.sucia = true;
+            return true;
+        }
+        let hay = hay.unwrap_or(0);
+        for p in 0..self.ficha.partes() {
+            let perdido: Vec<_> = self.ficha.de_parte(p).filter(|b| b.fin > hay && self.ficha.esta(b.n)).collect();
             if !perdido.is_empty() {
-                a.ficha.buenas[p] = false;
-                perdido.iter().for_each(|b| a.ficha.poner(b.n, false));
-                a.sucia = true;
+                self.ficha.buenas[p] = false;
+                perdido.iter().for_each(|b| self.ficha.poner(b.n, false));
+                self.sucia = true;
             }
         }
-        Ok(a)
+        true
     }
 
     pub fn guardar(&mut self, ruta: &Path) -> Result<()> {
@@ -282,6 +304,12 @@ impl Archivo {
             File::options().read(true).write(true).create(true).truncate(false).open(r)?
         };
         Ok(self.f.insert(Arc::new(f)).clone())
+    }
+
+    /// Lo cierra hasta que vuelva a hacer falta: abierto, Windows no deja mover su
+    /// carpeta ni quitar el disco.
+    pub fn cerrar(&mut self) {
+        self.f = None;
     }
 
     /// Las huellas de las partes. Solo valen si juntas dan la del archivo.
@@ -499,6 +527,15 @@ pub fn escribir_en(f: &File, mut b: &[u8], mut a: u64) -> std::io::Result<()> {
 
 #[cfg(test)]
 impl Ficha {
+    /// Con todas las partes buenas, y a falta de quitarle el `.part`.
+    pub fn sin_acabar(ruta: &Path) -> Self {
+        let mut f = Self::entera(ruta);
+        f.acabada = false;
+        f.buenas.fill(true);
+        f.bloques.fill(255);
+        f
+    }
+
     /// La de un archivo que ya está entero.
     pub fn entera(ruta: &Path) -> Self {
         let d = std::fs::read(ruta).unwrap();

@@ -13,14 +13,18 @@ pub struct LimitsConfig {
 }
 
 struct Limit {
-    limiter: ArcSwapOption<RateLimiter>,
+    limiter: ArcSwapOption<(RateLimiter, NonZeroU32)>,
     current_bps: std::sync::atomic::AtomicU32,
+    changed: tokio::sync::Notify,
 }
 
 impl Limit {
-    fn new_inner(bps: Option<NonZeroU32>) -> Option<Arc<RateLimiter>> {
+    fn new_inner(bps: Option<NonZeroU32>) -> Option<Arc<(RateLimiter, NonZeroU32)>> {
         let bps = bps?;
-        Some(Arc::new(RateLimiter::direct(Quota::per_second(bps))))
+        Some(Arc::new((
+            RateLimiter::direct(Quota::per_second(bps)),
+            bps,
+        )))
     }
 
     fn new(bps: Option<NonZeroU32>) -> Self {
@@ -28,13 +32,31 @@ impl Limit {
         Self {
             limiter: ArcSwapOption::new(Self::new_inner(bps)),
             current_bps: AtomicU32::new(bps.map(|v| v.get()).unwrap_or(0)),
+            changed: Default::default(),
         }
     }
 
     async fn acquire(&self, size: NonZeroU32) -> crate::Result<()> {
-        let lim = self.limiter.load().clone();
-        if let Some(rl) = lim.as_ref() {
-            rl.until_n_ready(size).await?;
+        // Todo Downloader: de una vez no deja pasar más que lo de un segundo, y pedirlo
+        // da error. Con un límite por debajo de lo que mide un trozo (16 KiB) se
+        // cortaba con todos. Y si el límite cambia, a los que esperan les vale ya.
+        let mut left = size.get();
+        while left > 0 {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let Some(lim) = self.limiter.load_full() else {
+                return Ok(());
+            };
+            let (rl, bps) = &*lim;
+            let n = NonZeroU32::new(left).map_or(*bps, |l| l.min(*bps));
+            tokio::select! {
+                r = rl.until_n_ready(n) => {
+                    r?;
+                    left -= n.get();
+                }
+                () = changed => {}
+            }
         }
         Ok(())
     }
@@ -45,6 +67,7 @@ impl Limit {
         self.limiter.swap(new);
         self.current_bps
             .store(limit.map(|v| v.get()).unwrap_or(0), Ordering::Relaxed);
+        self.changed.notify_waiters();
     }
 
     fn get(&self) -> Option<NonZeroU32> {
