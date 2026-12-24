@@ -100,7 +100,9 @@ async fn insistir(sp: &DlSpec, veces: usize) -> Result<Vec<u8>, String> {
 /// La descarga entera, con sus reintentos y sus esperas. Devuelve cómo acaba.
 async fn hasta_el_final(sp: DlSpec) -> Status {
     let (tx, mut rx) = unbounded_channel();
-    tokio::spawn(download_task(cliente(), sp, None, tx, None, None, None));
+    // Con sus propios huecos: los de la cola son uno para todas las pruebas.
+    let turno = control::Turnos::nuevo(1).pedir(sp.orden.clone());
+    tokio::spawn(download_task(cliente(), sp, Some(turno), tx, None, None, None));
     let mut fin = Status::Queued;
     while let Some(ev) = rx.recv().await {
         if let Ev::Status(_, s) = ev {
@@ -283,4 +285,21 @@ async fn se_espera_lo_que_pide_el_servidor() {
         let s = Rechazo::espera_tras(&e, Duration::ZERO).as_secs();
         assert!(bien.contains(&s) && e.to_string() == "HTTP 429", "{ruta}: {s}");
     }
+}
+
+/// El `.part` de una descarga por trozos mide lo que el final desde el primer
+/// momento: lo que avanza está en su estado.
+#[test]
+fn por_trozos_tambien_se_ve_que_avanza() {
+    let c = Caso::nuevo("avanza");
+    let part = c.0.join("x.zip.part");
+    let pon = |a: u64, b: u64| std::fs::write(ruta_estado(&part), serializar_estado(1000, &[(0, a, 499), (500, 500 + b, 999)])).unwrap();
+    std::fs::write(&part, [0; 1000]).unwrap();
+    pon(10, 0);
+    let mut i = Intentos::de(&c.0.join("x.zip"));
+    for n in 1..20 {
+        pon(10 + n, n);
+        assert_eq!(i.otro(), Some(1));
+    }
+    assert_eq!((i.otro(), i.otro()), (Some(2), None));
 }

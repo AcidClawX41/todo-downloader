@@ -5916,14 +5916,21 @@ struct Intentos {
 impl Intentos {
     fn de(ruta: &std::path::Path) -> Self {
         let part = PathBuf::from(format!("{}.part", ruta.display()));
-        Intentos { mayor: std::fs::metadata(&part).map_or(0, |m| m.len()), part, fallos: 0 }
+        Intentos { mayor: Self::van(&part), part, fallos: 0 }
+    }
+
+    /// Cuánto hay bajado. Por trozos, el `.part` mide lo que el final desde el
+    /// principio: lo dice su estado.
+    fn van(part: &std::path::Path) -> u64 {
+        let tramos = std::fs::read_to_string(ruta_estado(part)).ok().and_then(|t| parsear_estado(&t, t.lines().nth(1)?.trim().parse().ok()?));
+        tramos.map_or_else(|| std::fs::metadata(part).map_or(0, |m| m.len()), |v| v.iter().map(|(i, c, _)| c - i).sum())
     }
 
     /// Ha fallado otra vez: cuántas van seguidas sin avanzar, o `None` si ya son
     /// demasiadas. Contra el MÁXIMO visto: quien no sabe reanudar empieza de cero
     /// cada vez, y bajar siempre lo mismo no es avanzar.
     fn otro(&mut self) -> Option<u32> {
-        let van = std::fs::metadata(&self.part).map_or(0, |m| m.len());
+        let van = Self::van(&self.part);
         self.fallos = if van > self.mayor { 1 } else { self.fallos + 1 };
         self.mayor = self.mayor.max(van);
         (self.fallos < MAX_RETRIES).then_some(self.fallos)
@@ -9953,6 +9960,24 @@ async fn bajar_tramo(
     }
     volcar(arch, &mut pos, &mut buf, cursor, bajados).await?;
     Ok(false)
+}
+
+/// Espera a que acabe algún tramo, para ocupar su conexión. `false` = no baja
+/// ninguno, y esperar no sirve.
+async fn relevo(cursores: &[std::sync::atomic::AtomicU64], fines: &[u64], bajados: &std::sync::atomic::AtomicU64, cancel: &AtomicBool) -> bool {
+    let quedan = || cursores.iter().zip(fines).filter(|(c, f)| c.load(Ordering::Relaxed) <= **f).count();
+    let (habia, mut van, mut quieto) = (quedan(), bajados.load(Ordering::Relaxed), Instant::now());
+    // El último no tiene a quién esperar.
+    while habia > 1 && quieto.elapsed() < Duration::from_secs(20) {
+        if mega::sleep_cancellable(Duration::from_millis(300), cancel).await || quedan() < habia {
+            return true;
+        }
+        let ahora = bajados.load(Ordering::Relaxed);
+        if ahora != van {
+            (van, quieto) = (ahora, Instant::now());
+        }
+    }
+    false
 }
 
 /// Descarga troceada completa: reparte, lanza los hilos, informa y ensambla.
