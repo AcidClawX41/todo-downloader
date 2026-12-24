@@ -17286,7 +17286,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     for (key, url, color) in &links {
                         let btn = egui::Button::new(
-                            RichText::new(t(lang, key)).size(14.0).color(Color32::WHITE).strong(),
+                            RichText::new(t(lang, key)).size(14.0).color(disco_ui::tinta_sobre(*color)).strong(),
                         )
                         .fill(*color)
                         .rounding(Rounding::same(10.0))

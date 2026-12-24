@@ -1132,7 +1132,7 @@ fn clase_de(a: &Arbol, mut n: u32) -> Clase {
 }
 
 /// Negro o blanco, lo que más se lea encima.
-fn tinta_sobre(k: Color32) -> Color32 {
+pub fn tinta_sobre(k: Color32) -> Color32 {
     let [r, g, b, _] = k.to_array().map(|v| (f32::from(v) / 255.0).powf(2.2));
     if 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.27 { Color32::from_rgb(12, 14, 18) } else { Color32::WHITE }
 }
