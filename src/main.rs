@@ -14996,9 +14996,9 @@ fn card_frame() -> egui::Frame {
         .inner_margin(Margin::symmetric(16.0, 12.0))
 }
 
-fn stat_card(ui: &mut egui::Ui, value: String, label: &str, color: Color32) {
+fn stat_card(ui: &mut egui::Ui, ancho: f32, value: String, label: &str, color: Color32) {
     card_frame().show(ui, |ui| {
-        ui.set_min_width(120.0);
+        ui.set_width(ancho - 32.0);
         ui.vertical(|ui| {
             ui.label(RichText::new(value).size(22.0).strong().color(color));
             ui.label(RichText::new(label).size(11.5).color(MUTED()));
@@ -15022,7 +15022,10 @@ fn gloss_paint(ui: &egui::Ui, resp: &egui::Response) {
         se: 0.0,
     };
     let painter = ui.painter();
-    painter.rect_filled(top, top_round, Color32::from_white_alpha((26.0 * t) as u8));
+    // `from_white_alpha(26)` no es un 10 % de blanco sino mucho más, y con él no
+    // se leía la mitad de arriba del texto.
+    let luz = (20.0 * t) as u8;
+    painter.rect_filled(top, top_round, Color32::from_rgba_premultiplied(luz, luz, luz, luz));
     painter.rect_stroke(
         rect,
         Rounding::same(8.0),
@@ -15047,15 +15050,15 @@ fn soft_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     resp
 }
 
-fn status_pill(ui: &mut egui::Ui, status: &Status, lang: Lang, engine: Engine) {
+fn status_pill(ui: &mut egui::Ui, status: &Status, lang: Lang, engine: Engine) -> egui::Response {
+    // Pintada de una pieza: un `Frame` dentro de una celda de la tabla se estira
+    // al alto de la fila.
     let color = status.color();
-    egui::Frame::none()
-        .fill(color.gamma_multiply(0.15))
-        .rounding(Rounding::same(20.0))
-        .inner_margin(Margin::symmetric(10.0, 3.0))
-        .show(ui, |ui| {
-            ui.label(RichText::new(status.label(lang, engine)).size(12.0).color(color));
-        });
+    let galley = ui.painter().layout_no_wrap(status.label(lang, engine), egui::FontId::proportional(12.0), color);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + egui::vec2(20.0, 6.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, Rounding::same(20.0), color.gamma_multiply(0.15));
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+    resp
 }
 
 /// Un indicador de estado de la barra lateral: un punto y su texto.
@@ -15324,7 +15327,7 @@ impl eframe::App for App {
                         ui.add_space(12.0);
 
                         // Las 13 entradas se aprietan antes que esconder Ajustes.
-                        let paso = ((ui.available_height() - 14.0) / 13.0).clamp(29.0, 42.0);
+                        let paso = ((ui.available_height() - 14.0) / 13.0).clamp(22.0, 42.0);
                         ui.spacing_mut().interact_size.y = (paso - 1.0).min(34.0);
                         ui.spacing_mut().button_padding.y = 2.0;
                         ui.spacing_mut().item_spacing.y = paso - ui.spacing().interact_size.y;
@@ -15495,13 +15498,16 @@ impl App {
     fn queue_ui(&mut self, ui: &mut egui::Ui, n_active: usize, n_done: usize, n_failed: usize, global_speed: f64) {
         // Tarjetas de estadísticas
         let lg = self.settings.lang;
+        // Las cinco caben siempre: en la ventana más estrecha la última se salía.
+        let ancho = ((ui.available_width() - 40.0) / 5.0).floor().min(152.0);
         ui.horizontal(|ui| {
-            stat_card(ui, format!("{}", self.rows.len()), t(lg, "stat.total"), Color32::WHITE);
-            stat_card(ui, format!("{n_active}"), t(lg, "stat.active"), CYAN());
-            stat_card(ui, format!("{n_done}"), t(lg, "stat.completed"), GREEN());
-            stat_card(ui, format!("{n_failed}"), t(lg, "stat.errors"), if n_failed > 0 { RED() } else { MUTED() });
+            stat_card(ui, ancho, format!("{}", self.rows.len()), t(lg, "stat.total"), Color32::WHITE);
+            stat_card(ui, ancho, format!("{n_active}"), t(lg, "stat.active"), CYAN());
+            stat_card(ui, ancho, format!("{n_done}"), t(lg, "stat.completed"), GREEN());
+            stat_card(ui, ancho, format!("{n_failed}"), t(lg, "stat.errors"), if n_failed > 0 { RED() } else { MUTED() });
             stat_card(
                 ui,
+                ancho,
                 if global_speed > 0.0 { format!("{}/s", fmt_size(global_speed)) } else { "—".into() },
                 t(lg, "stat.speed"),
                 ACCENT(),
@@ -15561,7 +15567,7 @@ impl App {
                     }
                     if soft_button(ui, t(lang, "btn.import")).clicked() {
                         if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("Exportación TikTok", &["txt", "json"])
+                            .add_filter(msg_lang("Exportación de TikTok", "TikTok export"), &["txt", "json"])
                             .pick_file()
                         {
                             self.import_path(&p);
@@ -15678,6 +15684,9 @@ impl App {
                 bottom: 12.0,
             })
             .show(ui, |ui| {
+                let ultima = if view == View::Downloads { 106.0 } else { 78.0 };
+                let barra = if ui.available_width() < 800.0 { 110.0 } else { 150.0 };
+                let nombre = lo_que_queda(ui, &[80.0, barra, 90.0, 130.0, ultima], 140.0);
                 TableBuilder::new(ui)
                     .striped(true)
                     // La tabla gestiona su propio scroll. Antes iba envuelta en
@@ -15691,12 +15700,12 @@ impl App {
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                     // clip(true): los nombres largos se recortan en vez de empujar
                     // al resto de columnas fuera de la vista
-                    .column(Column::remainder().at_least(160.0).clip(true))
+                    .column(Column::exact(nombre).clip(true))
                     .column(Column::exact(80.0))
-                    .column(Column::exact(150.0))
+                    .column(Column::exact(barra))
                     .column(Column::exact(90.0))
                     .column(Column::exact(130.0))
-                    .column(Column::exact(if view == View::Downloads { 106.0 } else { 78.0 }))
+                    .column(Column::exact(ultima))
                     .header(26.0, |mut h| {
                         for key in ["col.file", "col.size", "col.progress", "col.speed", "col.status", ""] {
                             h.col(|ui| {
@@ -15796,9 +15805,15 @@ impl App {
                                     0.0
                                 };
                                 ui.add(
+                                    // Sin nada bajado, ni la punta: a 0 % egui
+                                    // pinta un redondel entero.
                                     egui::ProgressBar::new(frac)
-                                        .fill(if r.status == Status::Done { GREEN() } else { ACCENT() })
-                                        .show_percentage(),
+                                        .fill(match (r.status == Status::Done, frac > 0.0) {
+                                            (true, _) => GREEN(),
+                                            (_, true) => ACCENT(),
+                                            _ => Color32::TRANSPARENT,
+                                        })
+                                        .text(RichText::new(format!("{:.0}%", (frac * 100.0).floor())).color(if r.status == Status::Done { BG() } else { TEXT() })),
                                 );
                             });
                             row.col(|ui| {
@@ -15812,7 +15827,7 @@ impl App {
                                 );
                             });
                             row.col(|ui| {
-                                let resp = ui.scope(|ui| status_pill(ui, &r.status, lang, r.engine)).response;
+                                let resp = status_pill(ui, &r.status, lang, r.engine);
                                 // Detalle completo del fallo al pasar el ratón
                                 let detail = if !r.error_full.is_empty() {
                                     r.error_full.clone()

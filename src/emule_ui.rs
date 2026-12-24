@@ -665,6 +665,7 @@ impl App {
     fn emule_tabla(&mut self, ui: &mut egui::Ui) {
         let mut bajar = None;
         let Estado { juntos, marcados, vistas, .. } = &mut self.emule;
+        let nombre = lo_que_queda(ui, &[26.0, 90.0, 80.0, 80.0, 64.0, 44.0], 200.0);
         TableBuilder::new(ui)
             .striped(true)
             .auto_shrink([false, false])
@@ -672,7 +673,7 @@ impl App {
             .min_scrolled_height(0.0)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::exact(26.0))
-            .column(Column::remainder().at_least(200.0).clip(true))
+            .column(Column::exact(nombre).clip(true))
             .column(Column::exact(90.0))
             .column(Column::exact(80.0))
             .column(Column::exact(80.0))
