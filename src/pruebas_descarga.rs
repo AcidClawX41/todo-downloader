@@ -287,6 +287,36 @@ async fn se_espera_lo_que_pide_el_servidor() {
     }
 }
 
+/// Hay sitios que no dan más de una o dos conexiones a la vez, y contestan 503 a las
+/// demás. Los tramos rechazados tienen que esperar a que acabe otro.
+#[tokio::test(flavor = "multi_thread")]
+async fn con_menos_conexiones_de_las_pedidas_tambien_acaba() {
+    let c = Caso::nuevo("dos");
+    let d = Arc::new(datos(16 << 20, 1));
+    let (d2, dentro, rechazos) = (d.clone(), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let r2 = rechazos.clone();
+    let url = servir(move |p, s| {
+        if dentro.fetch_add(1, Ordering::SeqCst) >= 1 {
+            r2.fetch_add(1, Ordering::Relaxed);
+            let _ = write!(s, "HTTP/1.1 503 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        } else if let Some((i, Some(f))) = p.rango {
+            let _ = write!(s, "HTTP/1.1 206 X\r\nContent-Range: bytes {i}-{f}/{}\r\nContent-Length: {}\r\nETag: \"a\"\r\nConnection: close\r\n\r\n", d2.len(), f + 1 - i);
+            for t in d2[i..=f].chunks(256 << 10) {
+                let _ = s.write_all(t);
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        }
+        dentro.fetch_sub(1, Ordering::SeqCst);
+    });
+    let sp = spec(&format!("{url}/x.zip"), c.0.join("x.zip"), 4);
+    let ruta = sp.path.clone();
+    let fin = hasta_el_final(sp).await;
+    assert!(fin == Status::Done, "{}", fin.brief());
+    assert!(std::fs::read(ruta).unwrap() == *d);
+    let r = rechazos.load(Ordering::Relaxed);
+    assert!(r < 50, "sin insistir a lo loco: {r}");
+}
+
 /// El `.part` de una descarga por trozos mide lo que el final desde el primer
 /// momento: lo que avanza está en su estado.
 #[test]

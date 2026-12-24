@@ -10040,12 +10040,13 @@ async fn descarga_troceada(
     let _ = tx.send(Ev::Size(spec.id, total));
 
     let cab = Cabeceras::de(spec).hacia(spec, url);
+    let fines: Arc<Vec<u64>> = Arc::new(tramos.iter().map(|t| t.2).collect());
     let origen = Arc::new(origen);
     let cambiado = Arc::new(AtomicBool::new(false));
     let mut tareas = Vec::with_capacity(tramos.len());
     for (idx, (_, _, fin)) in tramos.iter().enumerate() {
         let (client, url, cab) = (client.clone(), url.to_string(), cab.clone());
-        let (arch, cursores, bajados) = (arch.clone(), cursores.clone(), bajados.clone());
+        let (arch, cursores, bajados, fines) = (arch.clone(), cursores.clone(), bajados.clone(), fines.clone());
         let (cancel, origen, cambiado) = (spec.cancel.clone(), origen.clone(), cambiado.clone());
         let fin = *fin;
         tareas.push(tokio::spawn(async move {
@@ -10085,8 +10086,15 @@ async fn descarga_troceada(
                 } else {
                     fallos += 1;
                     if fallos > MAX_RETRIES {
-                        return Err(fallo
-                            .unwrap_or_else(|| anyhow::anyhow!("el tramo {idx} no avanza")));
+                        // Hay sitios que no dan más de una o dos conexiones a la
+                        // vez: si los demás tramos bajan, se espera a que acabe uno.
+                        if !relevo(&cursores, &fines, &bajados, &cancel).await {
+                            return Err(fallo
+                                .unwrap_or_else(|| anyhow::anyhow!("el tramo {idx} no avanza")));
+                        }
+                        // Otra tanda, espaciada: el sitio puede tardar un momento
+                        // en dar por libre la conexión.
+                        fallos = 1;
                     }
                 }
                 mega::sleep_cancellable(Duration::from_millis(800 * fallos.max(1) as u64), &cancel).await;
