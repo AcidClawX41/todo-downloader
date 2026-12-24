@@ -32,11 +32,8 @@ pub fn recorrer(raiz: &Path, avance: &Avance) -> std::io::Result<Option<Vec<Entr
     #[cfg(unix)]
     let dev = {
         use std::os::unix::fs::MetadataExt;
-        let suyo = std::fs::metadata(raiz)?.dev();
-        // macOS reparte su disco en dos, el sistema y los datos, y enseña los datos
-        // dentro del primero: Usuarios, Aplicaciones… Sin el segundo no saldrían.
-        let datos = if cfg!(target_os = "macos") && raiz == Path::new("/") { std::fs::metadata(DATOS).map_or(suyo, |m| m.dev()) } else { suyo };
-        [suyo, datos]
+        // El segundo, si en un Mac se mira el disco entero (ver `ya_sale`).
+        [std::fs::metadata(raiz)?.dev(), u64::from(cfg!(target_os = "macos") && raiz == Path::new("/"))]
     };
     // En NTFS cada archivo tiene su número; en los demás no es de fiar.
     #[cfg(windows)]
@@ -145,9 +142,15 @@ fn carpeta(n: u32, ruta: &Path, dev: [u64; 2], comun: &Mutex<Comun>, avance: &Av
     mas
 }
 
-/// Dónde monta macOS el volumen de los datos.
+/// macOS tiene los datos en otro volumen, y sus carpetas (`/Users`,
+/// `/Applications`…) salen en su sitio y otra vez donde está montado, con el mismo
+/// número. Aquí cuentan las primeras; de lo segundo, solo lo que no está en otra parte.
 #[cfg(unix)]
-const DATOS: &str = "/System/Volumes/Data";
+fn ya_sale(ruta: &Path, m: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(r) = ruta.strip_prefix("/System/Volumes/Data") else { return false };
+    !r.as_os_str().is_empty() && std::fs::symlink_metadata(Path::new("/").join(r)).is_ok_and(|x| (x.dev(), x.ino()) == (m.dev(), m.ino()))
+}
 
 type Una = (Entrada, bool, Option<(u64, u64)>);
 
@@ -177,9 +180,11 @@ fn una(e: &std::fs::DirEntry, padre: u32, dev: [u64; 2]) -> Option<Una> {
         marcas |= CARPETA;
     }
     // Otro disco montado dentro no es de este.
-    // Los datos de macOS ya salen en su sitio: por aquí sería contarlos dos veces.
-    let repe = dev[0] != dev[1] && nombre == "Data" && e.path() == Path::new(DATOS);
-    let mismo = dev.contains(&m.dev()) && !repe;
+    let repe = dev[1] == 1 && m.is_dir() && ya_sale(&e.path(), &m);
+    if repe {
+        marcas |= ENLACE;
+    }
+    let mismo = m.dev() == dev[0] && !repe;
     let bytes = if mismo { m.blocks() * 512 } else { 0 };
     let ino = (m.is_file() && m.nlink() > 1).then(|| (m.dev(), m.ino()));
     let entrar = m.is_dir() && mismo && raro == 0;
@@ -381,7 +386,7 @@ mod tests {
         std::fs::remove_dir_all(larga(&d)).unwrap();
     }
 
-    /// En un Mac, lo de `/Users` y `/Applications` está en otro volumen.
+    /// En un Mac, `/Users` y `/Applications` salen también en el volumen de los datos.
     #[cfg(target_os = "macos")]
     #[test]
     fn el_disco_de_un_mac_sale_con_los_datos_y_una_vez() {

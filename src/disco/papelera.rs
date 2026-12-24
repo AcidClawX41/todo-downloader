@@ -236,7 +236,12 @@ pub fn a_la_papelera(reglas: &Reglas, p: &Pedido) -> Result<(), Fallo> {
 
 #[cfg(not(windows))]
 fn mandar(ruta: &Path) -> Result<(), Fallo> {
-    trash::delete(ruta).map_err(|e| Fallo::Otro(e.to_string()))
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut t = trash::TrashContext::new();
+    // Pidiéndoselo al Finder, macOS exige antes un permiso, y sin él no se borra nada.
+    #[cfg(target_os = "macos")]
+    trash::macos::TrashContextExtMacos::set_delete_method(&mut t, trash::macos::DeleteMethod::NsFileManager);
+    t.delete(ruta).map_err(|e| Fallo::Otro(e.to_string()))
 }
 
 #[cfg(windows)]
@@ -387,7 +392,9 @@ mod tests {
     }
 
     fn sitio(n: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("td-papelera-{n}-{}", std::process::id()));
+        // La temporal de un Mac está en /private/var, que no se toca.
+        let base = if cfg!(target_os = "macos") { std::env::var_os("HOME").unwrap().into() } else { std::env::temp_dir() };
+        let d = base.join(format!("td-papelera-{n}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
     }

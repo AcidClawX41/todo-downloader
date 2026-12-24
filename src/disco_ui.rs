@@ -1354,7 +1354,7 @@ mod tests {
 
     fn estado() -> Estado {
         let e = |padre, nombre: &str, bytes, marcas| Entrada { padre, nombre: nombre.into(), bytes, logico: bytes, marcas, fecha: 1_600_000_000 };
-        let raiz = std::env::temp_dir().join("td-inventada");
+        let raiz = if cfg!(target_os = "macos") { "/Users/ana/td-inventada".into() } else { std::env::temp_dir().join("td-inventada") };
         let v = vec![e(0, "", 0, CARPETA), e(0, "fotos", 0, CARPETA), e(1, "a.jpg", 5000, 0), e(1, "viaje", 0, CARPETA), e(3, "b.mp4", 90_000, OCULTO), e(0, "c.iso", 200_000, 0)];
         Estado { arbol: Some(Arbol::montar(raiz, v)), reglas: Some(Reglas::nuevas()), abiertas: [0].into(), ..Default::default() }
     }

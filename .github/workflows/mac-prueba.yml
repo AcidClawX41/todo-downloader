@@ -27,12 +27,13 @@ jobs:
           cat /usr/share/firmlinks
       - uses: dtolnay/rust-toolchain@stable
       - name: Pruebas de Disco
-        run: cargo test disco
-      - name: El disco de un Mac
-        run: cargo test el_disco_de_un_mac -- --nocapture
-      - name: El disco entero
+        run: cargo test disco -- --skip el_disco_de_un_mac
+      - name: La papelera de un Mac
         if: always()
-        run: cargo test disco_de_verdad -- --ignored --nocapture
+        run: ls ~/.Trash; cargo test un_archivo_se_va -- --nocapture; ls -la ~/.Trash || true
+      - name: El disco de un Mac
+        if: always()
+        run: cargo test el_disco_de_un_mac -- --nocapture
   windows:
     runs-on: windows-latest
     timeout-minutes: 45
