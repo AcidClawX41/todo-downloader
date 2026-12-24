@@ -22,9 +22,8 @@ struct Pila {
 
 struct Comun {
     entradas: Vec<Entrada>,
-    /// En Linux y macOS, los archivos con varios nombres que ya se han contado.
-    #[cfg(unix)]
-    vistos: std::collections::HashSet<(u64, u64)>,
+    /// Los archivos que pueden tener varios nombres y ya se han contado, y dónde.
+    vistos: std::collections::HashMap<(u64, u64), u32>,
 }
 
 /// `None` si se ha parado. Falla si no se puede leer ni la primera.
@@ -35,11 +34,11 @@ pub fn recorrer(raiz: &Path, avance: &Avance) -> std::io::Result<Option<Vec<Entr
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(raiz)?.dev()
     };
+    // En NTFS cada archivo tiene su número; en los demás no es de fiar.
     #[cfg(windows)]
-    let dev = 0;
+    let dev = u64::from(unidades().iter().any(|u| u.sistema == "NTFS" && raiz.starts_with(&u.ruta)));
     let comun = Mutex::new(Comun {
         entradas: vec![Entrada { marcas: CARPETA, ..Default::default() }],
-        #[cfg(unix)]
         vistos: Default::default(),
     });
     let pila = Mutex::new(Pila { porver: vec![(0, raiz.to_path_buf())], mirando: 0 });
@@ -82,9 +81,20 @@ pub fn recorrer(raiz: &Path, avance: &Avance) -> std::io::Result<Option<Vec<Entr
 /// Mira una carpeta y devuelve las que tiene dentro.
 fn carpeta(n: u32, ruta: &Path, dev: u64, comun: &Mutex<Comun>, avance: &Avance) -> Vec<(u32, PathBuf)> {
     let mut v = Vec::new();
-    let mut cerrada = false;
-    match std::fs::read_dir(larga(ruta)) {
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut cerrada;
+    #[cfg(windows)]
+    match lista_ampliada(ruta).or_else(|_| lista_corriente(ruta)) {
+        Ok((l, entera)) => {
+            cerrada = !entera;
+            v.extend(l.into_iter().map(|f| una(f, n, ruta, dev == 1)));
+        }
+        Err(_) => cerrada = true,
+    }
+    #[cfg(unix)]
+    match std::fs::read_dir(ruta) {
         Ok(l) => {
+            cerrada = false;
             for e in l {
                 if avance.parar.load(Ordering::Relaxed) {
                     return Vec::new();
@@ -108,12 +118,15 @@ fn carpeta(n: u32, ruta: &Path, dev: u64, comun: &Mutex<Comun>, avance: &Avance)
     avance.cosas.fetch_add(v.len() as u64, Ordering::Relaxed);
     let mut mas = Vec::new();
     let mut suma = 0;
-    #[cfg_attr(windows, allow(unused_mut, unused_variables))]
     for (mut e, entrar, ino) in v {
-        // En Windows no se sabe sin abrir cada uno: ahí lo hace el escaneo profundo.
-        #[cfg(unix)]
         if let Some(i) = ino {
-            if !c.vistos.insert(i) {
+            let aqui = c.entradas.len() as u32;
+            let primero = *c.vistos.entry(i).or_insert(aqui);
+            if primero != aqui {
+                // Windows solo pone al día el nombre por el que se escribió: vale
+                // el que diga más.
+                let p = &mut c.entradas[primero as usize];
+                p.bytes = p.bytes.max(e.bytes);
                 e.bytes = 0;
                 e.marcas |= ENLACE;
             }
@@ -131,6 +144,7 @@ fn carpeta(n: u32, ruta: &Path, dev: u64, comun: &Mutex<Comun>, avance: &Avance)
 type Una = (Entrada, bool, Option<(u64, u64)>);
 
 /// El nombre, y si se ha podido leer tal cual.
+#[cfg(unix)]
 fn nombre(e: &std::fs::DirEntry) -> (String, u16) {
     match e.file_name().into_string() {
         Ok(s) => (s, 0),
@@ -162,42 +176,128 @@ fn una(e: &std::fs::DirEntry, padre: u32, dev: u64) -> Option<Una> {
     Some((Entrada { padre, nombre, bytes, logico: if m.is_file() { m.len() } else { 0 }, marcas, fecha: fecha(&m) }, entrar, ino))
 }
 
+/// Lo que dice Windows de un archivo en la lista de su carpeta.
 #[cfg(windows)]
-fn una(e: &std::fs::DirEntry, padre: u32, _dev: u64) -> Option<Una> {
-    use std::os::windows::fs::MetadataExt;
-    // De la propia lista de la carpeta: sin abrir nada, y por eso va rápido.
-    let m = e.metadata().ok()?;
-    let a = m.file_attributes();
-    let (nombre, raro) = nombre(e);
-    let mut marcas = raro;
-    for (bit, marca) in [(2, OCULTO), (4, SISTEMA)] {
-        if a & bit != 0 {
-            marcas |= marca;
-        }
-    }
-    let enlace = m.is_symlink();
-    if enlace {
-        marcas |= ENLACE;
-    } else if m.is_dir() {
-        marcas |= CARPETA;
-    }
+struct Ficha {
+    nombre: std::ffi::OsString,
+    atributos: u32,
+    /// Enlace o unión: lleva a otro sitio.
+    enlace: bool,
+    mide: u64,
+    /// Lo reservado en el disco, si la lista lo dice.
+    ocupa: Option<u64>,
+    fecha: u32,
+    id: u64,
+}
+
+#[cfg(windows)]
+fn una(f: Ficha, padre: u32, carpeta: &Path, ids: bool) -> Una {
+    let a = f.atributos;
+    let es_carpeta = a & 0x10 != 0 && !f.enlace;
+    let ruta = || carpeta.join(&f.nombre);
     // OFFLINE, RECALL_ON_OPEN y RECALL_ON_DATA_ACCESS: está en la nube. Abrir
     // esas carpetas haría que se bajara su lista.
     let nube = a & (0x1000 | 0x4_0000 | 0x40_0000) != 0;
-    // Disperso, comprimido o con algo especial: lo que mide no es lo que ocupa.
-    let bytes = if enlace || m.is_dir() {
+    let bytes = if f.enlace || a & 0x10 != 0 {
         0
+    // Disperso, comprimido o con algo especial: la lista no siempre lo tiene al día.
     } else if nube || a & (0x200 | 0x800 | 0x400) != 0 {
-        ocupa(&e.path()).unwrap_or(if nube { 0 } else { m.len() })
+        ocupa(&ruta()).or(f.ocupa).unwrap_or(if nube { 0 } else { f.mide })
     } else {
-        // A trozos de 4 KB, que es lo que se reserva. Lo más pequeño cabe en el índice.
-        if m.len() <= 700 { 0 } else { m.len().div_ceil(4096) * 4096 }
+        // Sin saberlo, a trozos de 4 KB, que es lo que se reserva. Lo más pequeño
+        // cabe en el índice.
+        f.ocupa.unwrap_or(if f.mide <= 700 { 0 } else { f.mide.div_ceil(4096) * 4096 })
     };
-    if nube && bytes == 0 {
-        marcas |= EN_LA_NUBE;
+    let entrar = es_carpeta && a & 0x4_0000 == 0;
+    let id = (ids && f.id != 0 && a & 0x10 == 0 && !f.enlace).then_some((0, f.id));
+    let (nombre, raro) = match f.nombre.into_string() {
+        Ok(s) => (s, 0),
+        Err(o) => (o.to_string_lossy().into_owned(), RARO),
+    };
+    let mut marcas = raro;
+    for (si, marca) in [(a & 2 != 0, OCULTO), (a & 4 != 0, SISTEMA), (f.enlace, ENLACE), (es_carpeta, CARPETA), (nube && bytes == 0, EN_LA_NUBE)] {
+        if si {
+            marcas |= marca;
+        }
     }
-    let entrar = m.is_dir() && !enlace && raro == 0 && a & 0x4_0000 == 0;
-    Some((Entrada { padre, nombre, bytes, logico: if m.is_dir() { 0 } else { m.len() }, marcas, fecha: fecha(&m) }, entrar, None))
+    let logico = if a & 0x10 != 0 { 0 } else { f.mide };
+    (Entrada { padre, nombre, bytes, logico, marcas, fecha: f.fecha }, entrar && raro == 0, id)
+}
+
+/// La lista ampliada de una carpeta: con lo que ocupa cada archivo y su número en
+/// el disco, de una vez y sin abrir ninguno. `Err` = no se puede abrir, o ese
+/// disco no la da (algunos de red). El `bool` es si ha llegado entera.
+#[cfg(windows)]
+fn lista_ampliada(ruta: &Path) -> std::io::Result<(Vec<Ficha>, bool)> {
+    use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, GetFileInformationByHandleEx, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY};
+    const ES_ENLACE: u32 = 0x2000_0000; // en la etiqueta: «lleva a otro nombre»
+    let d = std::fs::OpenOptions::new().access_mode(FILE_LIST_DIRECTORY).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(larga(ruta))?;
+    // De ocho en ocho bytes, que es como Windows alinea cada ficha.
+    let mut buf = vec![0u64; 8 << 10];
+    let largo = buf.len() * 8;
+    let mut v = Vec::new();
+    let mut clase = FileIdBothDirectoryRestartInfo;
+    loop {
+        // SAFETY: el identificador vive mientras viva `d`, y el tamaño es el de `buf`.
+        if unsafe { GetFileInformationByHandleEx(d.as_raw_handle() as _, clase, buf.as_mut_ptr().cast(), largo as u32) } == 0 {
+            let e = std::io::Error::last_os_error();
+            return match e.raw_os_error() {
+                Some(18) => Ok((v, true)), // no hay más
+                Some(2) if v.is_empty() => Ok((v, true)), // la raíz de un disco vacío
+                _ if clase == FileIdBothDirectoryRestartInfo => Err(e),
+                _ => Ok((v, false)),
+            };
+        }
+        clase = FileIdBothDirectoryInfo;
+        let mut en = 0usize;
+        loop {
+            let letras = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+            if en % 8 != 0 || en + std::mem::size_of::<FILE_ID_BOTH_DIR_INFO>() > largo {
+                return Ok((v, false));
+            }
+            // SAFETY: se acaba de comprobar que cabe entera y que está alineada.
+            let f = unsafe { &*buf.as_ptr().cast::<u8>().add(en).cast::<FILE_ID_BOTH_DIR_INFO>() };
+            let n = f.FileNameLength as usize;
+            if en + letras + n > largo {
+                return Ok((v, false));
+            }
+            // SAFETY: las letras van detrás de la ficha, y también caben.
+            let nombre = std::ffi::OsString::from_wide(unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>().add(en + letras).cast::<u16>(), n / 2) });
+            if nombre != "." && nombre != ".." {
+                v.push(Ficha {
+                    nombre,
+                    atributos: f.FileAttributes,
+                    // Con la marca 0x400, ahí va la etiqueta de lo especial que tiene.
+                    enlace: f.FileAttributes & 0x400 != 0 && f.EaSize & ES_ENLACE != 0,
+                    mide: f.EndOfFile.max(0) as u64,
+                    ocupa: Some(f.AllocationSize.max(0) as u64),
+                    fecha: u32::try_from((f.LastWriteTime / 10_000_000 - 11_644_473_600).max(0)).unwrap_or(u32::MAX),
+                    id: f.FileId as u64,
+                });
+            }
+            if f.NextEntryOffset == 0 {
+                break;
+            }
+            en += f.NextEntryOffset as usize;
+        }
+    }
+}
+
+/// La de siempre, para los discos que no dan la otra.
+#[cfg(windows)]
+fn lista_corriente(ruta: &Path) -> std::io::Result<(Vec<Ficha>, bool)> {
+    use std::os::windows::fs::MetadataExt;
+    let mut entera = true;
+    let mut v = Vec::new();
+    for e in std::fs::read_dir(larga(ruta))? {
+        let Ok((e, m)) = e.and_then(|e| e.metadata().map(|m| (e, m))) else {
+            entera = false;
+            continue;
+        };
+        v.push(Ficha { nombre: e.file_name(), atributos: m.file_attributes(), enlace: m.is_symlink(), mide: m.len(), ocupa: None, fecha: fecha(&m), id: 0 });
+    }
+    Ok((v, entera))
 }
 
 #[cfg(windows)]
@@ -247,8 +347,8 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&d, d.join("vuelta")).unwrap();
-            std::fs::hard_link(d.join(".oculto"), d.join("otro nombre")).unwrap();
         }
+        std::fs::hard_link(d.join(".oculto"), d.join("otro nombre")).unwrap();
         let av = Avance::default();
         let a = Arbol::montar(d.clone(), recorrer(&d, &av).unwrap().unwrap());
         let g = a.grandes(9, |_, _| true);
@@ -273,6 +373,22 @@ mod tests {
         let visto = t.elapsed();
         let a = Arbol::montar(raiz.clone(), e);
         println!("{} cosas, {} bytes, {} sin abrir; {visto:?} + {:?} montar; {:?}", a.total(), a.bytes(0), av.cerradas.load(Ordering::Relaxed), t.elapsed() - visto, espacio(&raiz));
+        // Contra lo que dice Windows de cada uno, abriéndolo.
+        #[cfg(windows)]
+        {
+            let (mut iguales, mut mal, mut de_mas) = (0, Vec::new(), 0i64);
+            for i in a.grandes(20_000, |_, _| true) {
+                match ocupa(&a.ruta(i)) {
+                    Some(b) if b == a.bytes(i) => iguales += 1,
+                    Some(b) => {
+                        de_mas += a.bytes(i) as i64 - b as i64;
+                        mal.push((a.bytes(i), b, a.ruta(i)));
+                    }
+                    None => {}
+                }
+            }
+            println!("{iguales} iguales, {} distintos ({de_mas} de más): {:#?}", mal.len(), &mal[..mal.len().min(12)]);
+        }
         for i in a.grandes(10, |_, _| true) {
             println!("  {} {}", a.bytes(i), a.ruta(i).display());
         }
