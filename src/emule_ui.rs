@@ -344,7 +344,7 @@ impl App {
     }
 
     fn emule_opciones(&mut self, ui: &mut egui::Ui) {
-        ui.set_max_width(760.0);
+        ui.set_max_width(ui.available_width().min(760.0)); // a secas, en una ventana estrecha ensancha la página
         let nota = |ui: &mut egui::Ui, es, en| {
             ui.label(RichText::new(msg_lang(es, en)).size(11.0).color(MUTED()));
             ui.add_space(4.0);
