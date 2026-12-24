@@ -857,7 +857,7 @@ enum Ev {
     /// La sesión BitTorrent quedó lista (creada de forma perezosa al 1er torrent)
     /// y con ella los torrents que ha recuperado de la sesión anterior
     /// Lo que trae un torrent que aún no se ha añadido.
-    TorrentContenido(torrents::Contenido),
+    TorrentContenido(Box<torrents::Contenido>),
     /// El adaptador de la VPN ha desaparecido (`false`) o ha vuelto.
     TorrentVpn(String, bool),
     /// Lo que va contestando la búsqueda de eMule, y con quién se pudo hablar.
@@ -5456,7 +5456,7 @@ impl App {
                     let msg = i18n::install_error(self.settings.lang, "cyberdrop-dl", &e);
                     self.toast(msg);
                 }
-                Ev::TorrentContenido(c) => self.torrent_contenido(c),
+                Ev::TorrentContenido(c) => self.torrent_contenido(*c),
                 Ev::TorrentVpn(cual, esta) if cual == self.settings.torrent.adaptador => {
                     if !esta {
                         self.torrent_ui.sin_vpn = true;

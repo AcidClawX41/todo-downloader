@@ -245,7 +245,7 @@ impl App {
         let tarea = self.rt.spawn(async move {
             let Some(client) = sesion.await else { return };
             let _ = tx.send(match client.ver(&src).await {
-                Ok(Visto::Nuevo(c)) => Ev::TorrentContenido(c),
+                Ok(Visto::Nuevo(c)) => Ev::TorrentContenido(Box::new(c)),
                 Ok(Visto::Ya(h)) => Ev::TorrentAdded(id, h, "torrent".into()),
                 Err(e) => Ev::TorrentError(torrents::decir(&e)),
             });

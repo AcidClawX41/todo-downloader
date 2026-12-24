@@ -580,9 +580,7 @@ impl Client {
     pub async fn mirar(&self, source: &str) -> anyhow::Result<Contenido> {
         let src = source.trim();
         let web = |p: &str| src.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p));
-        let add = if es_magnet(src) {
-            AddTorrent::from_url(en_minusculas(src))
-        } else if web("http://") || web("https://") {
+        let add = if es_magnet(src) || web("http://") || web("https://") {
             AddTorrent::from_url(en_minusculas(src))
         } else {
             AddTorrent::from_bytes(tokio::fs::read(src).await?)
