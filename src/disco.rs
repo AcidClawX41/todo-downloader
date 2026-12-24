@@ -394,7 +394,8 @@ pub fn espacio(ruta: &Path) -> Option<(u64, u64)> {
     Some(((t - f + a) * k, a * k))
 }
 
-#[cfg(windows)]
+/// Solo para comprobar las cuentas: la interfaz lo toma de `unidades`.
+#[cfg(all(windows, test))]
 pub fn espacio(ruta: &Path) -> Option<(u64, u64)> {
     let r = ruta.ancestors().last()?;
     unidades().into_iter().find(|u| u.ruta == r).map(|u| (u.total, u.libre))

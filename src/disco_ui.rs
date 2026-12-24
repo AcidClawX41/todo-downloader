@@ -1012,10 +1012,17 @@ impl Estado {
                     );
                 }
                 ui.label(
-                    RichText::new(msg_lang(
-                        "Podrás recuperarlo desde la papelera. El sitio no vuelve hasta que la vacíes. Si algo no cabe en ella, Windows te preguntará.",
-                        "You can get it back from the Recycle Bin. The space does not come back until you empty it. If something does not fit, Windows will ask.",
-                    ))
+                    RichText::new(if cfg!(windows) {
+                        msg_lang(
+                            "Podrás recuperarlo desde la papelera. El sitio no vuelve hasta que la vacíes. Si algo no cabe en ella, Windows te preguntará.",
+                            "You can get it back from the Recycle Bin. The space does not come back until you empty it. If something does not fit, Windows will ask.",
+                        )
+                    } else {
+                        msg_lang(
+                            "Podrás recuperarlo desde la papelera. El sitio no vuelve hasta que la vacíes.",
+                            "You can get it back from the trash. The space does not come back until you empty it.",
+                        )
+                    })
                     .size(12.0)
                     .color(MUTED()),
                 );
