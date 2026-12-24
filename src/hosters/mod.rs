@@ -308,6 +308,14 @@ pub fn es_pagina(r: &reqwest::Response) -> bool {
     r.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.contains("text/html"))
 }
 
+/// Lo mismo, por dentro.
+pub fn empieza_como_pagina(b: &[u8]) -> bool {
+    let b = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b).trim_ascii_start();
+    ["<!doctype html", "<html", "<head", "<body", "<script", "<meta", "<title", "<!--"]
+        .iter()
+        .any(|p| b.len() >= p.len() && b[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

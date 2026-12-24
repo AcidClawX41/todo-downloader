@@ -10402,8 +10402,17 @@ async fn try_http(
     // Un enlace que ya no vale, muchos lo contestan con su página y un «todo
     // bien»: quedaría guardada con el nombre del archivo.
     let web = spec.path.extension().is_some_and(|e| e.to_string_lossy().to_lowercase().starts_with("htm"));
-    if spec.engine == Engine::FileHost && hosters::es_pagina(&resp) && !web {
-        anyhow::bail!(msg_lang("el sitio ha dado una página en vez del archivo", "the site returned a page instead of the file"));
+    let mut primero = None;
+    if hosters::es_pagina(&resp) && !web {
+        // Fuera de los sitios de compartir no basta con la etiqueta: PHP se la
+        // pone a todo lo que no diga otra cosa. Se mira cómo empieza.
+        if spec.engine != Engine::FileHost {
+            let Some(trozo) = o_pausa(&spec.cancel, resp.chunk()).await else { return Ok(HttpOutcome::Cancelled) };
+            primero = trozo?;
+        }
+        if primero.as_ref().is_none_or(|t| hosters::empieza_como_pagina(t)) {
+            anyhow::bail!(msg_lang("el sitio ha dado una página en vez del archivo", "the site returned a page instead of the file"));
+        }
     }
 
     let resuming = resp.status().as_u16() == 206 && offset > 0;
@@ -10437,7 +10446,10 @@ async fn try_http(
     let mut last_emit = Instant::now();
 
     loop {
-        let trozo = o_pausa(&spec.cancel, resp.chunk()).await;
+        let trozo = match primero.take() {
+            Some(c) => Some(Ok(Some(c))),
+            None => o_pausa(&spec.cancel, resp.chunk()).await,
+        };
         let chunk = match trozo {
             Some(Ok(Some(c))) if !spec.cancel.load(Ordering::Relaxed) => c,
             Some(Ok(None)) => break,

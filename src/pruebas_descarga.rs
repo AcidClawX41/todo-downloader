@@ -223,3 +223,31 @@ const PAGINA: &str = "\n<!DOCTYPE html><html><body>Your link has expired</body><
 fn pagina(s: &mut TcpStream) {
     let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAGINA}", PAGINA.len());
 }
+
+/// «Su enlace ha caducado» con un 200 se guardaba como si fuera el vídeo, y
+/// encima se llevaba por delante lo que ya había bajado.
+#[tokio::test(flavor = "multi_thread")]
+async fn una_pagina_de_error_no_se_guarda_como_el_archivo() {
+    let c = Caso::nuevo("pagina");
+    let d = datos(3_000_000, 1);
+    let url = servir(|_, s| pagina(s));
+    let sp = spec(&format!("{url}/x.mp4"), c.0.join("x.mp4"), 1);
+    let part = c.0.join("x.mp4.part");
+    std::fs::write(&part, &d[..2_000_000]).unwrap();
+    Origen { total: 3_000_000, etag: "a".into(), ..Default::default() }.guardar(&part).await;
+    assert!(insistir(&sp, 1).await.is_err());
+    assert!(!sp.path.exists());
+    assert_eq!(std::fs::metadata(&part).unwrap().len(), 2_000_000, "lo que ya había se conserva");
+
+    // Una página que se pide como página sí se guarda...
+    let sp = spec(&format!("{url}/x.html"), c.0.join("x.html"), 1);
+    assert!(insistir(&sp, 1).await.unwrap() == PAGINA.as_bytes());
+    // ...y un archivo mal etiquetado, que es lo que hace PHP si no se le dice nada, también.
+    let d2 = d.clone();
+    let php = servir(move |_, s| {
+        let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", d2.len());
+        let _ = s.write_all(&d2);
+    });
+    let sp = spec(&format!("{php}/x.png"), c.0.join("x.png"), 1);
+    assert!(insistir(&sp, 1).await.unwrap() == d);
+}
