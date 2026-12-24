@@ -27,7 +27,7 @@ pub enum Mover {
 pub fn kib(v: &mut u32) -> egui::DragValue<'_> {
     egui::DragValue::new(v).speed(25).range(0..=1_000_000).custom_formatter(|n, _| {
         if n < 1.0 { msg_lang("sin límite", "no limit").into() } else { format!("{n:.0} KB/s") }
-    }).custom_parser(|s| s.trim_end_matches(|c: char| !c.is_ascii_digit()).trim().parse().ok())
+    }).custom_parser(control::leer_kib)
 }
 
 fn reloj(v: &mut u16) -> egui::DragValue<'_> {

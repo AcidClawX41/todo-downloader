@@ -160,6 +160,18 @@ pub fn leer_hora(s: &str) -> Option<u16> {
     (h < 24 && m < 60).then_some(h * 60 + m)
 }
 
+/// Una velocidad escrita a mano, en KiB/s: «500», «500 KB/s», «2 MB/s», «1,5 mb».
+pub fn leer_kib(s: &str) -> Option<f64> {
+    let s = s.trim().to_lowercase().replace(',', ".");
+    let (n, unidad) = s.split_at(s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len()));
+    let por = match unidad.trim_start().chars().next() {
+        Some('m') => 1024.0,
+        Some('g') => 1024.0 * 1024.0,
+        _ => 1.0,
+    };
+    Some(n.parse::<f64>().ok()? * por)
+}
+
 // ------------------------------------------------------------- historial
 
 /// Lo que ya se ha bajado alguna vez, para avisar de los repetidos.
@@ -418,6 +430,15 @@ mod tests {
         assert_eq!([leer_hora("24:00"), leer_hora("3:60"), leer_hora("ñañ"), leer_hora("")], [None; 4]);
         assert_eq!(hora(150), "02:30");
         assert!(minuto_del_dia() < 1440);
+    }
+
+    /// «2 MB/s» se quedaba en 2 KB/s: la cola parecía muerta.
+    #[test]
+    fn la_velocidad_se_lee_con_su_unidad() {
+        for (s, v) in [("500", 500.0), ("500 KB/s", 500.0), ("2 MB/s", 2048.0), ("1,5mb", 1536.0), (" 1 GiB/s", 1048576.0), ("0", 0.0)] {
+            assert_eq!(leer_kib(s), Some(v), "{s}");
+        }
+        assert_eq!([leer_kib("sin límite"), leer_kib(""), leer_kib("mucho 3")], [None; 3]);
     }
 
     #[test]
