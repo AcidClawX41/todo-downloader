@@ -148,6 +148,8 @@ and grew into something that handles 1000+ sites:
   SOCKS5 proxy.
 - **A complete torrent client**: seeders and leechers with their country, file
   selection, VPN-only mode, SOCKS5 without leaks, blocklist and share ratio.
+- **A Disk tab** that shows what fills a drive, hidden files included, and moves what you
+  tick to the Recycle Bin.
 - **An eMule tab** that searches and downloads from the eD2k network, through its
   servers and **Kad**, with nothing else installed.
 - **Queue control**: speed limit, schedule, order, a warning for what you already
@@ -435,6 +437,8 @@ The Moebooru pair are deliberately not queried for profiles: they expose a
 A **Disk** tab, written for this app, that looks at a whole drive or a folder — hidden
 files included — and shows what fills it: a list by folders, a **map** where each file is as
 big as the space it takes, the biggest files, and the total by type. Scanning changes nothing.
+
+![The Disk tab: folders with the space they take, and a map with every file](docs/media/screenshot-disk.png)
 
 - **Deep scan** (Windows, NTFS): reads the drive's index (the MFT) in one go instead of
   opening every folder, so it also sees what Windows will not let you open, such as files

@@ -268,6 +268,8 @@ here, download it again: the app will not tell you, because the number is the sa
 - **The queue waits for as long as the server asks** (`Retry-After`), copes with sites that
   allow fewer connections, and says in plain words that the disk is full. A speed limit
   written as "2 MB/s" is understood.
+- **Everything fits in the smallest window**: nothing overlaps, the tables shrink with it
+  and long names end in dots instead of hiding buttons. Icons are no longer crooked.
 - **A download that keeps advancing is not given up.** Three cuts of the line ended
   it in error, even with hundreds of megabytes gained each time. Now only attempts
   that gain nothing count (direct links, MEGA, file hosts, Kemono).

@@ -959,7 +959,7 @@ impl Estado {
         orden.sort_by_key(|c| std::cmp::Reverse(v[*c as usize].0));
         ui.add_space(6.0);
         egui::Grid::new("disco_tipos").num_columns(5).spacing([18.0, 10.0]).show(ui, |ui| {
-            for c in orden {
+            for c in orden.into_iter().filter(|c| v[*c as usize].1 > 0) {
                 let (bytes, cuantos) = v[c as usize];
                 muestra(ui, c, nombre_clase(c));
                 let (r, _) = ui.allocate_exact_size(egui::vec2((ui.ctx().available_rect().width() * 0.3).clamp(160.0, 520.0), 14.0), egui::Sense::hover());
