@@ -7,6 +7,8 @@
 
 pub mod clic_derecho;
 pub mod mapa;
+// Solo se usa en Windows; en los demás, para sus pruebas.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub mod mft;
 pub mod papelera;
 pub mod profundo;
