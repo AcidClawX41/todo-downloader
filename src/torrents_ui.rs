@@ -363,8 +363,10 @@ impl App {
                     }
                 }
                 if soft_button(ui, t(lang, "torrent.pick_file")).clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("torrent", &["torrent"]).pick_file() {
-                        self.torrent_ui.entrada = p.to_string_lossy().into_owned();
+                    if let Some(p) = rfd::FileDialog::new().add_filter("torrent", &["torrent"]).pick_files() {
+                        for r in p {
+                            self.add_torrent(r.to_string_lossy().into_owned());
+                        }
                     }
                 }
             });
@@ -688,6 +690,18 @@ impl App {
                 }
             });
         });
+        if ui.small_button("🔗").on_hover_text(msg_lang("Copiar el enlace magnet", "Copy the magnet link")).clicked() {
+            match h.magnet() {
+                Some(m) => {
+                    ui.ctx().copy_text(m);
+                    self.toast(msg_lang("Enlace copiado.", "Link copied."));
+                }
+                None => self.toast(msg_lang(
+                    "Es de un tracker privado: el enlace no serviría a otros y llevaría tu clave.",
+                    "It is from a private tracker: the link would not work for others and would carry your key.",
+                )),
+            }
+        }
         if ui.small_button("📁").on_hover_text(msg_lang("Abrir la carpeta", "Open the folder")).clicked() {
             let _ = open::that(h.inner.output_folder());
         }

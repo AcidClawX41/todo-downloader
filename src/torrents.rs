@@ -161,6 +161,23 @@ pub struct Archivo {
 }
 
 impl Handle {
+    /// Para pasárselo a otro. `None` si es de un tracker privado: su dirección
+    /// lleva la clave de cada uno, y sin ella no se encuentra a nadie.
+    pub fn magnet(&self) -> Option<String> {
+        if self.inner.with_metadata(|m| m.info.info().private).unwrap_or(false) {
+            return None;
+        }
+        let mut u = reqwest::Url::parse("magnet:").ok()?;
+        let mut q = u.query_pairs_mut();
+        q.append_pair("dn", &self.display_name());
+        let mut trackers: Vec<_> = self.inner.shared().trackers.iter().map(|t| t.as_str()).collect();
+        trackers.sort_unstable();
+        q.extend_pairs(trackers.iter().map(|t| ("tr", t)));
+        drop(q);
+        // El + de los espacios no lo entienden todos.
+        Some(format!("magnet:?xt=urn:btih:{}&{}", self.hash(), u.query()?.replace('+', "%20")))
+    }
+
     /// Lee el estado actual (barato y síncrono).
     pub fn snapshot(&self) -> Snapshot {
         let s = self.inner.stats();
@@ -1607,6 +1624,33 @@ mod tests {
         assert!(!ya(format!("magnet:?xt=urn:btih:{}&tr={tr}", "ab".repeat(20))).await);
         c.remove(&h.inner, false).await;
         assert!(matches!(c.ver(&t).await.unwrap(), Visto::Nuevo(_)));
+        c.parar().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// El enlace que se copia se puede volver a pegar: trae el nombre, aunque
+    /// lleve signos, y los trackers. El de uno privado no se da.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn el_magnet_copiado_vale() {
+        let dir = carpeta("magnet");
+        std::fs::write(dir.join("Uno & dos + ñ.bin"), datos(100_000, 1)).unwrap();
+        let tr = ["http://127.0.0.1:1/announce?a=b&c=d", "udp://127.0.0.1:1/"];
+        let t = torrent_de(&dir.join("Uno & dos + ñ.bin"), tr.map(String::from).to_vec()).await;
+        let c = cliente(&dir, Limits::default(), Opciones { trackers: true, ..cerrado() }, None).await;
+        let h = handle(c.add(c.mirar(&t).await.unwrap(), texto(&dir)).await.unwrap());
+        let m = h.magnet().unwrap();
+        assert!(!m.contains(' ') && !m.contains('+'), "{m}");
+        let v = librqbit::Magnet::parse(&m).unwrap();
+        assert_eq!((v.as_id20().unwrap(), v.name.as_deref()), (h.inner.info_hash(), Some("Uno & dos + ñ.bin")));
+        assert_eq!(v.trackers, tr);
+        // El mismo, con la marca de privado.
+        let mut b = std::fs::read(&t).unwrap();
+        let i = b.windows(8).position(|w| w == b"6:pieces").unwrap();
+        let fin = i + 8 + 3 + 40;
+        b.splice(fin..fin, *b"7:privatei1e");
+        std::fs::write(&t, b).unwrap();
+        let h = handle(c.add(c.mirar(&t).await.unwrap(), texto(&dir)).await.unwrap());
+        assert_eq!(h.magnet(), None);
         c.parar().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
