@@ -270,10 +270,10 @@ impl App {
         egui::ScrollArea::vertical().id_source("emule_descargas").auto_shrink([false, false]).show(ui, |ui| {
             card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width().min(880.0));
-                ui.horizontal(|ui| {
+                fila(ui, |ui| {
                     ui.add_sized(
                         [440.0, 30.0],
-                        egui::TextEdit::singleline(&mut self.emule.enlace).hint_text(pista_gris("ed2k://|file|…")),
+                        campo(&mut self.emule.enlace).hint_text(pista_gris("ed2k://|file|…")),
                     );
                     if soft_button(ui, t(self.settings.lang, "btn.paste")).clicked() {
                         if let Ok(txt) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
@@ -350,9 +350,9 @@ impl App {
             ui.add_space(4.0);
         };
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
             let mut dir = self.settings.emule_folder().to_string_lossy().into_owned();
-            if ui.add_sized([380.0, 28.0], egui::TextEdit::singleline(&mut dir)).changed() {
+            if ui.add_sized([380.0, 28.0], campo(&mut dir)).changed() {
                 self.settings.emule_dir = dir;
             }
             if soft_button(ui, t(self.settings.lang, "btn.browse")).clicked() {
@@ -363,7 +363,7 @@ impl App {
         });
         ui.add_space(6.0);
         let o = &mut self.settings.emule;
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
             let kib = |v| egui::DragValue::new(v).suffix(" KiB/s").range(0..=1_000_000);
             ui.label(msg_lang("↓ Bajada:", "↓ Download:"));
             ui.add(kib(&mut o.baja_kbps));
@@ -384,7 +384,7 @@ impl App {
             "Encuentra más gente, y sigue funcionando si se caen los servidores. Con un proxy no se usa: no pasaría por él.",
             "Finds more people, and keeps working if the servers go down. Not used with a proxy: it would bypass it.",
         );
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
             ui.label(msg_lang("Puerto:", "Port:"));
             ui.add(egui::DragValue::new(&mut o.puerto).range(0..=65535));
             ui.checkbox(&mut o.upnp, msg_lang("Pedir al router que lo abra (UPnP)", "Ask the router to open it (UPnP)"));
@@ -558,10 +558,10 @@ impl App {
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width().min(900.0));
             let mut ir = false;
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 let r = ui.add_sized(
                     [380.0, 30.0],
-                    egui::TextEdit::singleline(&mut self.emule.palabras)
+                    campo(&mut self.emule.palabras)
                         .hint_text(pista_gris(msg_lang("Palabras que busques", "Words to look for"))),
                 );
                 ir = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -623,7 +623,7 @@ impl App {
                 self.emule_buscar();
             }
             egui::CollapsingHeader::new(RichText::new(msg_lang("Lista de servidores", "Server list")).size(12.0).color(MUTED())).show(ui, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.settings.emule_lista).hint_text(pista_gris(emule::LISTA)).desired_width(480.0));
+                ui.add(campo(&mut self.settings.emule_lista).hint_text(pista_gris(emule::LISTA)).desired_width(480.0));
                 ui.label(
                     RichText::new(msg_lang(
                         "Un server.met. Si no se puede bajar, se usan ocho servidores conocidos.",

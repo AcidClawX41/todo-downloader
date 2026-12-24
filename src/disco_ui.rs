@@ -910,7 +910,7 @@ impl Estado {
     fn mayores(&mut self, ui: &mut egui::Ui, acc: &mut Vec<Accion>) {
         let antes = (self.filtro.clone(), self.cuales);
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.filtro).hint_text(msg_lang("Buscar por nombre o .extensión", "Search by name or .extension")).desired_width(260.0));
+            ui.add(campo(&mut self.filtro).hint_text(msg_lang("Buscar por nombre o .extensión", "Search by name or .extension")).desired_width(260.0));
             for (x, t) in [(Cuales::Todos, msg_lang("Todos", "All")), (Cuales::Ocultos, msg_lang("Ocultos y del sistema", "Hidden and system")), (Cuales::Viejos, msg_lang("Sin cambios en un año", "Unchanged for a year"))] {
                 ui.selectable_value(&mut self.cuales, x, t);
             }

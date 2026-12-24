@@ -3737,10 +3737,10 @@ impl App {
             ui.set_width(ui.available_width().min(760.0));
             ui.label(RichText::new(t(lang, "art.tag")).size(11.0).color(MUTED()).strong());
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 let te = ui.add_sized(
-                    [360.0, 32.0],
-                    egui::TextEdit::singleline(&mut self.art_tag)
+                    [360.0, 30.0],
+                    campo(&mut self.art_tag)
                         .hint_text(pista_gris("yukinoshita_yukino")),
                 );
                 if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -3784,7 +3784,11 @@ impl App {
                             }
                         }
                     });
-
+            });
+            ui.add_space(4.0);
+            // En su propia fila: con el de los ejemplos no cabían en la ventana
+            // más estrecha, y el de Weibo o Bilibili quedaba fuera de ella.
+            fila(ui, |ui| {
                 // Segundo desplegable: los mismos personajes EN CHINO, y sin
                 // pasar por ninguna etiqueta de booru.
                 //
@@ -14791,7 +14795,9 @@ fn apply_theme(ctx: &egui::Context) {
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0f32,Color32::from_rgb(40, 45, 58));
 
     v.widgets.inactive.rounding = r;
-    v.widgets.inactive.weak_bg_fill = CARD(); // relleno de botones
+    // Relleno de botones. Con el color de la tarjeta, dentro de una no se veían:
+    // «Pegar» o «Archivo…» parecían texto suelto.
+    v.widgets.inactive.weak_bg_fill = aclara(CARD_HOVER(), 0.03);
     // Casillas y círculos sin marcar. Con el color de la tarjeta no se veían,
     // y parecía que solo existía la opción marcada.
     v.widgets.inactive.bg_fill = MUTED().gamma_multiply(0.45);
@@ -14799,7 +14805,7 @@ fn apply_theme(ctx: &egui::Context) {
     v.widgets.inactive.bg_stroke = Stroke::NONE;
 
     v.widgets.hovered.rounding = r;
-    v.widgets.hovered.weak_bg_fill = CARD_HOVER();
+    v.widgets.hovered.weak_bg_fill = aclara(CARD_HOVER(), 0.1);
     v.widgets.hovered.bg_fill = CARD_HOVER();
     v.widgets.hovered.fg_stroke = Stroke::new(1.2f32,Color32::WHITE);
     v.widgets.hovered.bg_stroke = Stroke::new(1.0f32,ACCENT().gamma_multiply(0.6));
@@ -14819,6 +14825,43 @@ fn apply_theme(ctx: &egui::Context) {
 }
 
 // ============================= Componentes UI =============================
+
+/// Una casilla de texto de una línea. Con `add_sized` egui dejaba lo escrito
+/// pegado al borde de arriba; el ejemplo en gris no hace caso de
+/// `vertical_align`, y por eso el margen es lo que falta hasta los 30 de alto.
+fn campo(texto: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(texto).vertical_align(egui::Align::Center).margin(Margin::symmetric(8.0, 6.0))
+}
+
+/// Una fila con cosas de distinto alto (rótulo, casilla, botón, desplegable),
+/// todas centradas. En un `horizontal` normal cada una más alta que la anterior
+/// quedaba más abajo, en escalera.
+fn fila<R>(ui: &mut egui::Ui, dentro: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = ALTO_FILA;
+        ui.horizontal(dentro).inner
+    })
+    .inner
+}
+
+/// Lo que mide un botón normal con la letra de la interfaz.
+const ALTO_FILA: f32 = 31.0;
+
+/// Ancho para la columna que se lleva el resto de una tabla, dadas las `otras`.
+///
+/// `Column::remainder` crece pero no encoge: un nombre cortado ocupa justo el
+/// ancho que había, y ese es el mínimo que egui guarda para la vez siguiente.
+/// Al estrechar la ventana, los botones de cada fila se quedaban fuera.
+fn lo_que_queda(ui: &egui::Ui, otras: &[f32], minimo: f32) -> f32 {
+    let huecos = ui.spacing().item_spacing.x * otras.len() as f32 + ui.spacing().scroll.allocated_width();
+    (ui.available_width() - otras.iter().sum::<f32>() - huecos).floor().max(minimo)
+}
+
+/// El mismo color, con algo de blanco.
+fn aclara(c: Color32, parte: f32) -> Color32 {
+    let v = |x: u8| (f32::from(x) + (255.0 - f32::from(x)) * parte) as u8;
+    Color32::from_rgb(v(c.r()), v(c.g()), v(c.b()))
+}
 
 /// El ejemplo de dentro de un campo vacío, en gris: con el color normal
 /// parecía que ya había algo escrito.
@@ -15490,7 +15533,13 @@ impl App {
 
         // Barra de acciones
         let lang = self.settings.lang;
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
+            // En una ventana estrecha se aprietan los botones para que quepa
+            // también la búsqueda, que si no caía encima de «Importar».
+            if ui.available_width() < 900.0 {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().button_padding.x = 9.0;
+            }
             match self.view {
                 View::Downloads => {
                     if primary_button(ui, t(lang, "btn.start_all")).clicked() {
@@ -15543,7 +15592,7 @@ impl App {
                     ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0f32, Color32::from_white_alpha(70));
                     pista = pista.color(TEXT());
                 }
-                ui.add_sized([200.0, 30.0], egui::TextEdit::singleline(&mut self.search).hint_text(pista));
+                ui.add_sized([ui.available_width().min(200.0), 30.0], campo(&mut self.search).hint_text(pista));
             });
         });
         ui.add_space(12.0);
@@ -15928,13 +15977,13 @@ impl App {
             ui.set_width(ui.available_width().min(720.0));
             ui.label(RichText::new(t(lang, "profile.url_label")).size(11.0).color(MUTED()).strong());
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 ui.add_sized(
                     [420.0, 30.0],
-                    egui::TextEdit::singleline(&mut self.profile_url)
+                    campo(&mut self.profile_url)
                         .hint_text(pista_gris(msg_lang(
-                            "https://www.tiktok.com/@usuario  ·  threads.com/@usuario  ·  weibo.com/u/…",
-                            "https://www.tiktok.com/@user  ·  threads.com/@user  ·  weibo.com/u/…",
+                            "https://www.tiktok.com/@usuario  ·  weibo.com/u/…",
+                            "https://www.tiktok.com/@user  ·  weibo.com/u/…",
                         ))),
                 );
                 if soft_button(ui, t(lang, "btn.paste")).clicked() {
@@ -17355,7 +17404,9 @@ impl App {
 
             // Servicio
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(t(lang, "kemono.servicio")).size(12.0).color(MUTED()));
+                // Sin poder partirse en dos líneas: así queda a la altura de los demás.
+                ui.spacing_mut().interact_size.y = 27.0;
+                ui.add_sized([0.0, 27.0], egui::Label::new(RichText::new(t(lang, "kemono.servicio")).size(12.0).color(MUTED())).extend());
                 let todos = self.kemono_servicio.is_empty();
                 if ui.selectable_label(todos, RichText::new(t(lang, "kemono.todos")).size(12.0)).clicked() {
                     self.kemono_servicio.clear();
@@ -17372,10 +17423,10 @@ impl App {
             // Nombre del creador
             ui.label(RichText::new(t(lang, "kemono.creador")).size(11.0).color(MUTED()).strong());
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 let te = ui.add_sized(
                     [360.0, 30.0],
-                    egui::TextEdit::singleline(&mut self.kemono_busqueda).hint_text(pista_gris(t(lang, "kemono.creador_hint"))),
+                    campo(&mut self.kemono_busqueda).hint_text(pista_gris(t(lang, "kemono.creador_hint"))),
                 );
                 if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     buscar = true;
@@ -17390,15 +17441,15 @@ impl App {
 
             // Filtros de las publicaciones del creador que se abra
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
+            fila(ui, |ui| {
                 ui.label(RichText::new(t(lang, "kemono.filtros")).size(12.0).color(MUTED()));
                 ui.add_sized(
                     [220.0, 26.0],
-                    egui::TextEdit::singleline(&mut self.kemono_q).hint_text(pista_gris(t(lang, "kemono.q_hint"))),
+                    campo(&mut self.kemono_q).hint_text(pista_gris(t(lang, "kemono.q_hint"))),
                 );
                 ui.add_sized(
                     [160.0, 26.0],
-                    egui::TextEdit::singleline(&mut self.kemono_tag).hint_text(pista_gris(t(lang, "kemono.tag_hint"))),
+                    campo(&mut self.kemono_tag).hint_text(pista_gris(t(lang, "kemono.tag_hint"))),
                 );
             });
             ui.add_space(6.0);
@@ -17436,7 +17487,7 @@ impl App {
                         ui.label(
                             RichText::new(i18n::kemono_favoritos(lang, c.favoritos)).size(11.5).color(MUTED()),
                         );
-                        if ui.link(RichText::new("↗").size(12.0)).on_hover_text(c.url(sitio)).clicked() {
+                        if ui.link(RichText::new("↗").size(12.0).color(CYAN())).on_hover_text(c.url(sitio)).clicked() {
                             let _ = open::that(c.url(sitio));
                         }
                     });
@@ -17501,10 +17552,10 @@ impl App {
             // Etiquetas
             ui.label(RichText::new(t(lang, "booru.tags")).size(11.0).color(MUTED()).strong());
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 let te = ui.add_sized(
                     [420.0, 30.0],
-                    egui::TextEdit::singleline(&mut self.booru_tags)
+                    campo(&mut self.booru_tags)
                         .hint_text(pista_gris("landscape scenery 1girl  ·  rating:general")),
                 );
                 // Enter también busca
@@ -17544,7 +17595,7 @@ impl App {
 
             // Filtros
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
+            fila(ui, |ui| {
                 ui.label(RichText::new(t(lang, "booru.min_width")).size(12.0).color(MUTED()));
                 ui.add(egui::DragValue::new(&mut self.booru_min_w).suffix(" px").range(0..=8000));
                 ui.add_space(10.0);
@@ -17581,7 +17632,7 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.label(RichText::new(t(lang, "booru.api_sugerida")).size(11.5).color(AMBER()));
-                        if ui.link(RichText::new(t(lang, "booru.api_generar")).size(11.5)).clicked() {
+                        if ui.link(RichText::new(t(lang, "booru.api_generar")).size(11.5).color(CYAN())).clicked() {
                             let _ = open::that(url_clave);
                         }
                     });
@@ -18108,7 +18159,7 @@ impl App {
             ui.set_width(ui.available_width().min(640.0));
             ui.label(RichText::new(t(lang, "set.language")).size(11.0).color(MUTED()).strong());
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 ui.label(t(lang, "set.language_label"));
                 for l in Lang::ALL {
                     let selected = self.settings.lang == l;
@@ -18224,10 +18275,10 @@ impl App {
             ui.set_width(ui.available_width().min(640.0));
             ui.label(RichText::new(t(lang, "set.folder")).size(11.0).color(MUTED()).strong());
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 let mut dest = self.settings.dest.clone();
                 if ui
-                    .add_sized([380.0, 30.0], egui::TextEdit::singleline(&mut dest))
+                    .add_sized([380.0, 30.0], campo(&mut dest))
                     .changed()
                 {
                     self.settings.dest = dest;
@@ -18325,7 +18376,7 @@ impl App {
                 self.recv_enabled
                     .store(self.settings.receiver_enabled, Ordering::Relaxed);
             }
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 ui.label(t(lang, "set.receiver_port"));
                 ui.add(egui::DragValue::new(&mut self.settings.receiver_port).range(1024..=65535));
             });
@@ -18342,7 +18393,7 @@ impl App {
                 t(lang, "set.cookies_use"),
             );
             if self.settings.use_browser_cookies {
-                ui.horizontal(|ui| {
+                fila(ui, |ui| {
                     ui.label(t(lang, "set.cookies_browser"));
                     egui::ComboBox::from_id_source("cookies_browser")
                         .selected_text(&self.settings.cookies_browser)
@@ -18366,10 +18417,10 @@ impl App {
             }
             ui.add_space(6.0);
             ui.label(RichText::new(t(lang, "set.cookies_file")).size(11.5).color(MUTED()));
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 let mut f = self.settings.cookies_file.clone();
                 if ui
-                    .add_sized([300.0, 26.0], egui::TextEdit::singleline(&mut f).hint_text(pista_gris("cookies.txt")))
+                    .add_sized([300.0, 26.0], campo(&mut f).hint_text(pista_gris("cookies.txt")))
                     .changed()
                 {
                     self.settings.cookies_file = f;
@@ -18393,11 +18444,11 @@ impl App {
             ui.add_space(8.0);
             ui.separator();
             ui.label(RichText::new(t(lang, "set.ua")).size(11.0).color(MUTED()).strong());
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 let ancho = (ui.available_width() - 90.0).max(200.0);
                 ui.add_sized(
                     [ancho, 26.0],
-                    egui::TextEdit::singleline(&mut self.settings.user_agent)
+                    campo(&mut self.settings.user_agent)
                         .hint_text(pista_gris(UA)),
                 );
                 if soft_button(ui, t(lang, "set.ua_clear")).clicked() {
@@ -18590,19 +18641,19 @@ impl App {
             ui.add_space(4.0);
 
             if self.settings.v2ph_session.is_empty() {
-                ui.horizontal(|ui| {
+                fila(ui, |ui| {
                     ui.label(RichText::new(t(lang, "set.v2ph_user")).size(12.0).color(MUTED()));
                     ui.add_sized(
                         [200.0, 26.0],
-                        egui::TextEdit::singleline(&mut self.settings.v2ph_user),
+                        campo(&mut self.settings.v2ph_user),
                     );
                 });
-                ui.horizontal(|ui| {
+                fila(ui, |ui| {
                     ui.label(RichText::new(t(lang, "set.v2ph_pass")).size(12.0).color(MUTED()));
                     // password(true): ni a la vista ni en una captura de pantalla
                     ui.add_sized(
                         [200.0, 26.0],
-                        egui::TextEdit::singleline(&mut self.v2ph_pass).password(true),
+                        campo(&mut self.v2ph_pass).password(true),
                     );
                 });
                 ui.horizontal(|ui| {
@@ -18716,14 +18767,14 @@ impl App {
                     );
                     ui.add_sized(
                         [140.0, 24.0],
-                        egui::TextEdit::singleline(&mut c.user).hint_text(pista_gris(pista)),
+                        campo(&mut c.user).hint_text(pista_gris(pista)),
                     );
                     // password(true): la clave no queda a la vista de nadie
                     // que mire la pantalla ni en una captura — que es
                     // justamente como se filtran.
                     ui.add_sized(
                         [200.0, 24.0],
-                        egui::TextEdit::singleline(&mut c.key)
+                        campo(&mut c.key)
                             .password(true)
                             .hint_text(pista_gris(t(lang, "set.booru_hint_key"))),
                     );
@@ -18758,14 +18809,14 @@ impl App {
             ui.set_width(ui.available_width().min(640.0));
             ui.label(RichText::new(t(lang, "set.hf")).size(11.0).color(MUTED()).strong());
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 ui.label(RichText::new(t(lang, "set.hf_token")).size(12.0).color(MUTED()));
                 // password(true): un token es una credencial, y no tiene por
                 // qué quedar a la vista de quien mire la pantalla ni en una
                 // captura de las que acabas mandando para pedir ayuda.
                 ui.add_sized(
                     [300.0, 26.0],
-                    egui::TextEdit::singleline(&mut self.settings.hf_token).password(true),
+                    campo(&mut self.settings.hf_token).password(true),
                 );
             });
             ui.label(RichText::new(t(lang, "set.hf_note")).size(11.5).color(MUTED()));
@@ -19046,6 +19097,51 @@ mod tests {
             });
         }
         assert!(ancho > 60.0 && ancho < 300.0, "{ancho}");
+    }
+
+    #[test]
+    fn la_tabla_encoge_con_la_ventana() {
+        let ctx = egui::Context::default();
+        let mut derecha = 0.0;
+        for ancho in [1200.0, 1200.0, 1200.0, 700.0, 700.0, 700.0] {
+            let entrada = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(ancho, 400.0))), ..Default::default() };
+            let _ = ctx.run(entrada, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let nombre = lo_que_queda(ui, &[80.0, 106.0], 140.0);
+                    TableBuilder::new(ui).column(Column::exact(nombre).clip(true)).column(Column::exact(80.0)).column(Column::exact(106.0)).body(|b| {
+                        b.rows(20.0, 1, |mut f| {
+                            f.col(|ui| {
+                                ui.add(egui::Label::new("nombre larguísimo ".repeat(40)).truncate());
+                            });
+                            f.col(|_| {});
+                            derecha = f.col(|_| {}).1.rect.right();
+                        });
+                    });
+                });
+            });
+            assert!(derecha <= ancho && derecha > ancho - 40.0, "{derecha} de {ancho}");
+        }
+    }
+
+    #[test]
+    fn lo_de_una_fila_queda_centrado() {
+        let ctx = egui::Context::default();
+        let mut centros = Vec::new();
+        for _ in 0..2 {
+            centros.clear();
+            let _ = ctx.run(Default::default(), |ctx| {
+                apply_theme(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    fila(ui, |ui| {
+                        centros.push(ui.label("Puerto:").rect.center().y);
+                        centros.push(ui.add_sized([200.0, 30.0], campo(&mut String::new())).rect.center().y);
+                        centros.push(ui.add(egui::DragValue::new(&mut 5)).rect.center().y);
+                        centros.push(egui::ComboBox::from_id_source("c").selected_text("Weibo").show_ui(ui, |_| {}).response.rect.center().y);
+                    });
+                });
+            });
+        }
+        assert!(centros.iter().all(|c| (c - centros[0]).abs() <= 1.0), "{centros:?}");
     }
 
     #[test]

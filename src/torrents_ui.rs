@@ -351,10 +351,10 @@ impl App {
             ui.set_width(ui.available_width().min(760.0));
             ui.label(RichText::new(t(lang, "torrent.add_label")).size(11.0).color(MUTED()).strong());
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 ui.add_sized(
                     [440.0, 30.0],
-                    egui::TextEdit::singleline(&mut self.torrent_ui.entrada)
+                    campo(&mut self.torrent_ui.entrada)
                         .hint_text(pista_gris(msg_lang("magnet:?xt=…   ·   https://…/archivo.torrent", "magnet:?xt=…   ·   https://…/file.torrent"))),
                 );
                 if soft_button(ui, t(lang, "btn.paste")).clicked() {
@@ -394,9 +394,9 @@ impl App {
         ui.add_space(4.0);
         ui.label(RichText::new(t(lang, "torrent.folder_label")).size(11.0).color(MUTED()).strong());
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
             let mut dir = self.settings.torrent_folder().to_string_lossy().into_owned();
-            if ui.add_sized([380.0, 28.0], egui::TextEdit::singleline(&mut dir)).changed() {
+            if ui.add_sized([380.0, 28.0], campo(&mut dir)).changed() {
                 self.settings.torrent_dir = dir;
             }
             if soft_button(ui, t(lang, "btn.browse")).clicked() {
@@ -411,7 +411,7 @@ impl App {
         ui.add_space(8.0);
         ui.label(RichText::new(t(lang, "torrent.limits_label")).size(11.0).color(MUTED()).strong());
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
             let kib = |v| egui::DragValue::new(v).suffix(" KiB/s").range(0..=1_000_000);
             ui.label(RichText::new(format!("↓ {}", t(lang, "torrent.down_limit"))).size(12.0).color(MUTED()));
             ui.add(kib(&mut self.settings.torrent_down_kbps));
@@ -423,7 +423,7 @@ impl App {
         ui.add_space(8.0);
         ui.label(RichText::new(msg_lang("CUANDO ESTÉ ENTERO", "ONCE COMPLETE")).size(11.0).color(MUTED()).strong());
         let al = &mut self.settings.torrent.al_terminar;
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
             ui.radio_value(al, AlTerminar::Compartir, msg_lang("Seguir compartiendo", "Keep sharing"));
             let mut r = if let AlTerminar::Hasta(r) = *al { r } else { 100 };
             if ui.radio(matches!(al, AlTerminar::Hasta(_)), msg_lang("Compartir hasta el", "Share up to")).clicked() {
@@ -465,7 +465,7 @@ impl App {
             "Everything goes through the proxy. What a SOCKS5 cannot carry (DHT, UDP trackers, incoming connections) is switched off, because it would show your address; a magnet with no web trackers will find nobody.",
         );
 
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
             ui.label(msg_lang("Solo con esta VPN:", "Only with this VPN:"));
             if self.torrent_ui.adaptadores_a.is_none_or(|a| a.elapsed() > Duration::from_secs(2)) {
                 self.torrent_ui.adaptadores = torrents::adaptadores();
@@ -511,7 +511,7 @@ impl App {
             ui.checkbox(&mut o.lan, msg_lang("Anunciarse en la red local", "Announce on the local network"));
             ui.checkbox(&mut o.entrantes, msg_lang("Aceptar conexiones que llegan", "Accept incoming connections"));
             ui.add_enabled_ui(o.entrantes, |ui| {
-                ui.horizontal(|ui| {
+                fila(ui, |ui| {
                     ui.add_space(22.0);
                     ui.checkbox(&mut o.upnp, msg_lang("Pedir al router que abra el puerto (UPnP)", "Ask the router to open the port (UPnP)"));
                     ui.label(msg_lang("Puerto:", "Port:"));
@@ -528,10 +528,10 @@ impl App {
             "With the port open you reach more people and it is usually faster. 0 = a different one each time.",
         );
 
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
             ui.label(msg_lang("Lista de bloqueo:", "Blocklist:"));
             ui.add(
-                egui::TextEdit::singleline(&mut o.bloqueo)
+                campo(&mut o.bloqueo)
                     .hint_text(pista_gris(msg_lang("https://… o un archivo", "https://… or a file")))
                     .desired_width(330.0),
             );
