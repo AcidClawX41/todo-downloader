@@ -1177,6 +1177,24 @@ pub fn torrent_falta(archivo: &str) -> String {
     }
 }
 
+pub fn torrent_sin_carpeta(donde: &str) -> String {
+    if lang() == Lang::Es {
+        format!("No se puede usar la carpeta «{donde}». Si está en un disco externo o en la red, conéctalo y vuelve a intentarlo.")
+    } else {
+        format!("The folder “{donde}” cannot be used. If it is on an external or network drive, connect it and try again.")
+    }
+}
+
+/// Los que ya no se pueden seguir al volver a abrir.
+pub fn torrents_perdidos(n: usize) -> String {
+    let g = cuantos(n, ["torrent", "torrents"], ["torrent", "torrents"]);
+    if lang() == Lang::Es {
+        format!("No se ha podido recuperar {g}: los datos guardados están dañados. Al añadir otra vez lo mismo, sigue con lo ya bajado.")
+    } else {
+        format!("{g} could not be recovered: the saved data is damaged. Add the same again and it carries on from what was downloaded.")
+    }
+}
+
 pub fn torrent_sin_borrar(donde: &str) -> String {
     if lang() == Lang::Es {
         format!("no se ha podido borrar {donde}. ¿Lo tiene abierto otro programa?")

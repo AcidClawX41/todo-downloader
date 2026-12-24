@@ -176,7 +176,7 @@ impl App {
             let Some(client) = sesion.await else { return };
             let _ = tx.send(match client.mirar(&src).await {
                 Ok(c) => Ev::TorrentContenido(c),
-                Err(e) => Ev::TorrentError(format!("{e:#}")),
+                Err(e) => Ev::TorrentError(torrents::decir(&e)),
             });
         });
         self.torrent_ui.mirando = Some(tarea.abort_handle());
@@ -213,7 +213,7 @@ impl App {
             let Some(client) = sesion.await else { return };
             let _ = tx.send(match client.add(c, fuera.to_string_lossy().into_owned()).await {
                 Ok(h) => Ev::TorrentAdded(id, h, nombre),
-                Err(e) => Ev::TorrentError(format!("{e:#}")),
+                Err(e) => Ev::TorrentError(torrents::decir(&e)),
             });
         });
     }

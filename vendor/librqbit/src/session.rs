@@ -890,12 +890,29 @@ impl Session {
                         }
                         st = ps.next(), if !added_all => {
                             match st {
-                                Some(st) => {
-                                    let (id, st) = st?;
+                                Some(Err(e)) => error!("error reading saved torrent: {e:#}"),
+                                Some(Ok((id, st))) => {
                                     let span = add_torrent_span(st.info_hash());
-                                    let (add_torrent, mut opts) = st.into_add_torrent()?;
-                                    opts.preferred_id = Some(id);
-                                    let fut = session.add_torrent(add_torrent, Some(opts));
+                                    // Todo Downloader: uno que no se puede leer no puede
+                                    // dejar sin los demás. Sin su `.torrent` se esperaba a
+                                    // encontrar a alguien que lo tuviera, quizá para siempre.
+                                    let session = &session;
+                                    let fut = async move {
+                                        let r = match st.into_add_torrent() {
+                                            Ok((AddTorrent::Url(_), _)) => Err(anyhow::anyhow!(
+                                                "its .torrent file is missing"
+                                            )),
+                                            Ok((add_torrent, mut opts)) => {
+                                                opts.preferred_id = Some(id);
+                                                session.add_torrent(add_torrent, Some(opts)).await
+                                            }
+                                            Err(e) => Err(e),
+                                        };
+                                        if r.is_err() {
+                                            let _ = persistence.delete(id).await;
+                                        }
+                                        r
+                                    };
                                     let fut = fut.instrument(span);
                                     futs.push(fut);
                                 },
@@ -1392,18 +1409,28 @@ impl Session {
                 client_name_and_version: self.client_name_and_version.clone(),
             });
 
-            let initializing = Arc::new(TorrentStateInitializing::new(
-                minfo.clone(),
-                metadata.clone(),
-                only_files.clone(),
-                self.spawner
-                    .block_in_place(|| minfo.storage_factory.create_and_init(&minfo, &metadata))?,
-                false,
-            ));
+            let files = self
+                .spawner
+                .block_in_place(|| minfo.storage_factory.create_and_init(&minfo, &metadata));
+            let state = match files {
+                Ok(files) => ManagedTorrentState::Initializing(Arc::new(
+                    TorrentStateInitializing::new(
+                        minfo.clone(),
+                        metadata.clone(),
+                        only_files.clone(),
+                        files,
+                        false,
+                    ),
+                )),
+                // Todo Downloader: su disco no está. Desaparecía de la lista; ahora
+                // se queda, con el error, y se puede volver a intentar.
+                Err(e) if remembered => ManagedTorrentState::Error(e),
+                Err(e) => return Err(e),
+            };
             let handle = Arc::new(ManagedTorrent {
                 locked: RwLock::new(ManagedTorrentLocked {
                     paused: opts.paused,
-                    state: ManagedTorrentState::Initializing(initializing),
+                    state,
                     only_files,
                 }),
                 state_change_notify: Notify::new(),
@@ -1415,7 +1442,13 @@ impl Session {
             (id, handle, metadata)
         };
 
-        if let Some(p) = self.persistence.as_ref()
+        if remembered && managed_torrent.with_state(|s| matches!(s, ManagedTorrentState::Error(_))) {
+            return Ok(AddTorrentResponse::Added(id, managed_torrent));
+        }
+
+        // Todo Downloader: lo que viene de la lista ya está en ella.
+        if !remembered
+            && let Some(p) = self.persistence.as_ref()
             && let Err(e) = p.store(id, &managed_torrent).await
         {
             self.db.write().torrents.remove(&id);

@@ -267,10 +267,14 @@ fn explicar(e: &str) -> String {
     if let Some(n) = e.lines().next().and_then(|l| l.strip_prefix("missing file: ")) {
         return crate::i18n::torrent_falta(n);
     }
+    // Con el disco lleno también falla crear la carpeta, y eso va antes.
     // ENOSPC y EDQUOT; ERROR_HANDLE_DISK_FULL y ERROR_DISK_FULL.
     let lleno: &[&str] = if cfg!(windows) { &["(os error 39)", "(os error 112)"] } else { &["(os error 28)", "(os error 122)", "(os error 69)"] };
     if lleno.iter().any(|c| e.contains(c)) {
         return m("No queda sitio en el disco. Libera espacio y pulsa ▶ para seguir.", "The disk is full. Free some space and press ▶ to go on.").into();
+    }
+    if let Some(n) = e.lines().next().and_then(|l| l.strip_prefix("no folder: ")) {
+        return crate::i18n::torrent_sin_carpeta(n);
     }
     // Lo que sigue a «Stack backtrace» no le sirve a nadie en pantalla.
     let e = e.split("\n\nStack backtrace").next().unwrap_or(e);
@@ -281,6 +285,11 @@ fn explicar(e: &str) -> String {
         (Some(a), None) => a.into(),
         _ => String::new(),
     }
+}
+
+/// Un error al añadir, dicho igual que los de la lista.
+pub fn decir(e: &anyhow::Error) -> String {
+    explicar(&format!("{e:?}"))
 }
 
 /// Bytes libres donde está (o estará) esa carpeta. `None` si no se sabe.
@@ -328,6 +337,8 @@ impl Contenido {
 /// que el usuario añade un torrent) para no arrancar DHT si no se usa.
 pub struct Client {
     session: Arc<Session>,
+    /// Cuántos de los recordados no se han podido leer.
+    pub perdidos: usize,
     router: std::sync::Mutex<Option<router::Puerto>>,
 }
 
@@ -457,12 +468,14 @@ impl Client {
         let solo_v4 = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).is_err();
         let mut opts = opciones_de_sesion(&o, limits, proxy, solo_v4);
         opts.fastresume = memoria.is_some();
+        let habia = memoria.as_ref().map_or(0, |m| preparar_memoria(m, false));
         opts.persistence = memoria.map(|folder| SessionPersistenceConfig::Json { folder: Some(folder) });
         let con_proxy = opts.connect.as_ref().is_some_and(|c| c.proxy_url.is_some());
         let session = Session::new_with_opts(download_dir, opts).await?;
         let puerto = session.listen_addr().map(|a| a.port()).filter(|_| o.pide_router() && !con_proxy);
         let router = puerto.map(|p| router::Puerto::abrir(p, &[router::Via::Tcp, router::Via::Udp]));
-        Ok(Self { session, router: std::sync::Mutex::new(router) })
+        let perdidos = habia.saturating_sub(session.with_torrents(|t| t.count()));
+        Ok(Self { session, perdidos, router: std::sync::Mutex::new(router) })
     }
 
     /// Qué ha contestado el router. `None` si no se le ha pedido nada.
@@ -1355,6 +1368,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Si de uno se ha perdido el .torrent, los demás tienen que abrir igual: se
+    /// esperaba a encontrar a alguien que lo tuviera, y la pestaña no arrancaba.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn un_torrent_estropeado_no_deja_sin_los_demas() {
+        let dir = carpeta("estropeado");
+        let memoria = dir.join("memoria");
+        let abrir = || Client::new(dir.clone(), Limits::default(), Opciones { trackers: true, ..cerrado() }, None, Some(memoria.clone()));
+        // Un tracker que no contesta: con él se puede buscar, y no acabar nunca.
+        let mudo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let c = abrir().await.unwrap();
+        for i in 0..2u32 {
+            let r = dir.join(format!("{i}.bin"));
+            std::fs::write(&r, datos(100_000, i)).unwrap();
+            let t = torrent_de(&r, vec![format!("http://{}/announce", mudo.local_addr().unwrap())]).await;
+            let h = handle(c.add(c.mirar(&t).await.unwrap(), texto(&dir)).await.unwrap());
+            hasta("comprobado", || h.snapshot().finished).await;
+        }
+        let h = c.recordados().iter().find(|h| h.name().as_deref() == Some("0.bin")).unwrap().info_hash().as_string();
+        c.parar().await;
+        std::fs::write(memoria.join(format!("{h}.torrent")), "").unwrap();
+        let c = tokio::time::timeout(Duration::from_secs(8), abrir()).await.expect("no abre").unwrap();
+        assert_eq!(c.recordados().iter().map(|h| h.name().unwrap()).collect::<Vec<_>>(), ["1.bin"]);
+        // Se dice una vez, y no más.
+        assert_eq!(c.perdidos, 1);
+        c.parar().await;
+        assert_eq!(preparar_memoria(&memoria, false), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Con el disco externo sin enchufar, el torrent desaparecía de la lista sin
+    /// decir nada. Se queda, diciendo qué pasa, y sigue al volver a enchufarlo.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sin_su_disco_el_torrent_sigue_en_la_lista() {
+        let dir = carpeta("disco-fuera");
+        let (memoria, disco) = (dir.join("memoria"), dir.join("disco"));
+        let abrir = || Client::new(dir.clone(), Limits::default(), cerrado(), None, Some(memoria.clone()));
+        std::fs::create_dir_all(&disco).unwrap();
+        std::fs::write(disco.join("x.bin"), datos(100_000, 1)).unwrap();
+        let t = torrent_de(&disco.join("x.bin"), vec![]).await;
+        let c = abrir().await.unwrap();
+        let h = handle(c.add(c.mirar(&t).await.unwrap(), texto(&disco)).await.unwrap());
+        hasta("comprobado", || h.snapshot().finished).await;
+        c.parar().await;
+        std::fs::rename(&disco, dir.join("guardado")).unwrap();
+        // Donde estaba no se puede crear nada, como en una letra que no existe.
+        std::fs::write(&disco, "").unwrap();
+        let c = abrir().await.unwrap();
+        let h = handle(c.recordados().pop().expect("ha desaparecido"));
+        assert!(h.snapshot().state == State::Error && h.display_name() == "x.bin");
+        assert!(h.snapshot().error.unwrap().contains("disco»") || h.snapshot().error.unwrap().contains("disco”"), "{:?}", h.snapshot().error);
+        c.resume(&h.inner).await;
+        assert!(h.snapshot().state == State::Error);
+        std::fs::remove_file(&disco).unwrap();
+        std::fs::rename(dir.join("guardado"), &disco).unwrap();
+        c.resume(&h.inner).await;
+        hasta("sigue", || h.snapshot().finished).await;
+        c.parar().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn sin_el_adaptador_de_la_vpn_no_hay_red() {
         assert!(hay_vpn(""));
@@ -1387,6 +1460,7 @@ mod tests {
         assert!(explicar(&format!("error writing to file 0\n\nCaused by:\n    No (os error {lleno})")).contains('▶'));
         assert_eq!(explicar("uno\n\nCaused by:\n    0: dos\n    1: tres\n\nStack backtrace:\n 0: a"), "uno: tres");
         assert_eq!(explicar("uno"), "uno");
+        assert!(decir(&anyhow::anyhow!("os error 3").context("no folder: E:\\Pelis")).contains("«E:\\Pelis»"));
     }
 
     #[test]

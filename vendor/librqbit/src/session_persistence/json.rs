@@ -270,13 +270,17 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
         let torrent_bytes_filename = self.torrent_bytes_filename(&st.info_hash);
         let mut torrent_bytes_file = match tokio::fs::File::open(&torrent_bytes_filename).await {
             Ok(f) => f,
+            // Todo Downloader: está, pero ahora no se deja leer. Que no se dé por perdido.
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("error opening {torrent_bytes_filename:?}"));
+            }
             Err(e) => {
                 warn!(error=?e, filename=?torrent_bytes_filename, "error opening torrent bytes file");
                 return Ok(st);
             }
         };
         if let Err(e) = torrent_bytes_file.read_to_end(&mut buf).await {
-            warn!(error=?e, filename=?torrent_bytes_filename, "error reading torrent bytes file");
+            return Err(e).with_context(|| format!("error reading {torrent_bytes_filename:?}"));
         } else {
             st.torrent_bytes = buf.into();
         }

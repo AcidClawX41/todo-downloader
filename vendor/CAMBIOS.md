@@ -44,8 +44,11 @@ ver `LICENSE` en cada una), con estos cambios. En el código llevan el comentari
 14. La lista de torrents, el `.torrent` y lo bajado se escriben aparte y se
     espera a que acaben antes de cambiarlos por los de antes. Con el disco
     lleno quedaban cortados y se perdía la lista entera.
+15. Al abrir, uno de la lista que no se puede leer ya no deja sin los demás, y
+    uno cuyo disco no está se queda en la lista con su error en vez de
+    desaparecer.
 
 Se han quitado `src/http_api`, `src/tests`, los ejemplos y la interfaz web, que
 la aplicación no usa.
 
-Para actualizar: copiar la versión nueva y volver a aplicar los 14.
+Para actualizar: copiar la versión nueva y volver a aplicar los 15.

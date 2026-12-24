@@ -150,7 +150,9 @@ impl TorrentStorage for FilesystemStorage {
                 files.push(OpenedFile::new_dummy());
                 continue;
             };
-            std::fs::create_dir_all(full_path.parent().context("bug: no parent")?)?;
+            let parent = full_path.parent().context("bug: no parent")?;
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("no folder: {}", self.output_folder.display()))?;
             let f = if shared.options.allow_overwrite {
                 let mut o = OpenOptions::new();
                 o.create(true).truncate(false).read(true).write(true);

@@ -5474,6 +5474,9 @@ impl App {
                         self.next_torrent_id += 1;
                         self.torrents.push(torrents::Handle { id, inner, name: "torrent".into() });
                     }
+                    if c.perdidos > 0 {
+                        self.toast(i18n::torrents_perdidos(c.perdidos));
+                    }
                     self.torrent_client = Some(c);
                 }
                 // Ya estaba en la lista (de la sesión anterior, casi siempre):
