@@ -183,6 +183,41 @@ async fn un_trozo_que_no_es_el_pedido_no_se_da_por_bueno() {
     }
 }
 
+/// Uno que comprime siempre, se lo pidan o no: el `.part` guarda lo descomprimido
+/// y el rango que se le pide después cuenta bytes comprimidos.
+#[tokio::test(flavor = "multi_thread")]
+async fn lo_que_llega_comprimido_no_se_queda_atascado() {
+    let c = Caso::nuevo("gzip");
+    // Que no se deje comprimir, o el rango quedaría fuera y se empezaría de cero.
+    let mut x = 1u64;
+    let mut azar = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x as u8
+    };
+    let d: Vec<u8> = (0..4_000_000).map(|_| azar()).collect();
+    let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    z.write_all(&d).unwrap();
+    let z = z.finish().unwrap();
+    let pedido = Arc::new(std::sync::Mutex::new(String::new()));
+    let p2 = pedido.clone();
+    let url = servir(move |p, s| {
+        *p2.lock().unwrap() = p.cab.clone();
+        let (i, cab) = match p.rango {
+            Some((i, _)) if i >= z.len() => (z.len(), format!("416 X\r\nContent-Range: bytes */{}", z.len())),
+            Some((i, _)) => (i, format!("206 X\r\nContent-Range: bytes {i}-{}/{}", z.len() - 1, z.len())),
+            None => (0, "200 OK".into()),
+        };
+        let _ = write!(s, "HTTP/1.1 {cab}\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nETag: \"a\"\r\nConnection: close\r\n\r\n", z.len() - i);
+        // La primera se corta.
+        let _ = s.write_all(&z[i..if p.num == 0 { z.len() / 2 } else { z.len() }]);
+    });
+    let sp = spec(&format!("{url}/x.jpg"), c.0.join("x.jpg"), 1);
+    assert!(insistir(&sp, 4).await.unwrap() == d);
+    assert!(pedido.lock().unwrap().contains("accept-encoding: identity"), "se pide sin comprimir");
+}
+
 const PAGINA: &str = "\n<!DOCTYPE html><html><body>Your link has expired</body></html>";
 
 fn pagina(s: &mut TcpStream) {

@@ -10254,6 +10254,18 @@ fn inicio_de_rango(resp: &reqwest::Response) -> Option<u64> {
     v.trim().strip_prefix("bytes")?.split('-').next()?.trim().parse().ok()
 }
 
+/// ¿Es que lo recibido no es un gzip desde el principio, y no la línea?
+fn no_se_descomprime(e: &reqwest::Error) -> bool {
+    let mut e: Option<&dyn std::error::Error> = Some(e);
+    while let Some(x) = e {
+        if x.downcast_ref::<std::io::Error>().is_some_and(|i| i.kind() == std::io::ErrorKind::InvalidData) {
+            return true;
+        }
+        e = x.source();
+    }
+    false
+}
+
 /// Por debajo de esto no se anota el origen ni se reanuda sin él: volver a
 /// bajar un mega no cuesta nada, y anotar cada foto sería un archivo más que
 /// crear y borrar por cada una.
@@ -10331,6 +10343,8 @@ async fn try_http(
     // archivo, se pide entero desde el principio.
     let mut resp = loop {
         let mut req = identificarse(client.get(&spec.url), &spec.url);
+        // Sin comprimir, o no se sabría cuánto ocupa ni se podría reanudar.
+        req = req.header(reqwest::header::ACCEPT_ENCODING, "identity");
         // Referer correspondiente al CDN de destino (anti-hotlink)
         let referer = referer_for(&spec.url);
         if !referer.is_empty() {
@@ -10393,6 +10407,7 @@ async fn try_http(
     }
 
     let resuming = resp.status().as_u16() == 206 && offset > 0;
+    let sin_largo = !resp.headers().contains_key(reqwest::header::CONTENT_LENGTH);
     let base = if resuming { offset } else { 0 };
     // El del archivo, si lo dice: hay servidores que dan menos de lo pedido, y
     // contar solo lo que mandan daba por entero un archivo a falta del final.
@@ -10434,6 +10449,13 @@ async fn try_http(
             }
             Some(Err(e)) => {
                 file.flush().await.ok();
+                // Hay quien comprime aunque se le pida que no. Lo que hay a medias
+                // está descomprimido, y el rango cuenta bytes comprimidos: por ahí
+                // no se sigue nunca, hay que empezar otra vez.
+                if resuming && sin_largo && session_bytes == 0 && no_se_descomprime(&e) {
+                    drop(file);
+                    descartar_part(&part).await;
+                }
                 return Err(e.into());
             }
         };
