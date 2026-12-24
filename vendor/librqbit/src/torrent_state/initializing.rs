@@ -99,7 +99,9 @@ impl TorrentStateInitializing {
         }
 
         // Todo Downloader: si falta un archivo, se dice. Abrir el torrent ha creado
-        // uno vacío en su sitio: también se quita.
+        // uno vacío en su sitio: también se quita. Pero solo si de verdad está vacío:
+        // no poder leerlo no lo es. Al quitar el torrent de la lista a mitad de la
+        // comprobación se retiran los archivos, y aquí se borraba el bueno.
         let missing = self
             .shared
             .spawner
@@ -110,8 +112,7 @@ impl TorrentStateInitializing {
                 if let Err(m) = &r {
                     for (idx, fi) in infos.iter().enumerate() {
                         if m.0.contains(&fi.relative_filename)
-                            && self.files.pread_exact(idx, 0, &mut [0u8]).is_err()
-                            && let Err(e) = self.files.remove_file(idx, &fi.relative_filename)
+                            && let Err(e) = self.files.remove_file_if_empty(idx, &fi.relative_filename)
                         {
                             debug!("error removing empty file: {e:#}");
                         }

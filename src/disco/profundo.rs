@@ -16,6 +16,7 @@ pub fn se_puede(u: &Unidad) -> bool {
 }
 
 /// ¿Nos han abierto para esto? Entonces se hace y no hay ventana.
+#[cfg_attr(not(windows), allow(clippy::needless_bool))]
 pub fn ayudante() -> bool {
     let a: Vec<String> = std::env::args().skip(1).take(4).collect();
     if a.first().is_none_or(|x| x != LEER) {

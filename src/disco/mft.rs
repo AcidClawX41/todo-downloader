@@ -391,7 +391,7 @@ fn segundos(t: u64) -> u32 {
 fn texto(utf16: &[u8]) -> (String, bool) {
     let mut s = String::with_capacity(utf16.len() / 2);
     let mut raro = false;
-    for c in char::decode_utf16(utf16.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]))) {
+    for c in char::decode_utf16(utf16.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c))) {
         // Dentro de una ruta, estos llevarían a OTRO archivo («:» a un flujo suyo).
         // Windows no deja ponerlos, pero Linux y un disco preparado a mano, sí.
         raro |= matches!(c, Err(_) | Ok('/' | '\\' | ':' | '\0'));
