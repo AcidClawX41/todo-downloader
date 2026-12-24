@@ -299,7 +299,7 @@ fn explicar(e: &str) -> String {
         return m("No queda sitio en el disco. Libera espacio y pulsa ▶ para seguir.", "The disk is full. Free some space and press ▶ to go on.").into();
     }
     if let Some(n) = e.lines().next().and_then(|l| l.strip_prefix("no folder: ")) {
-        return crate::i18n::torrent_sin_carpeta(n);
+        return crate::i18n::sin_carpeta(n);
     }
     // Lo que sigue a «Stack backtrace» no le sirve a nadie en pantalla.
     let e = e.split("\n\nStack backtrace").next().unwrap_or(e);

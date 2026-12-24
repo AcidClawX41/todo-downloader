@@ -1177,7 +1177,7 @@ pub fn torrent_falta(archivo: &str) -> String {
     }
 }
 
-pub fn torrent_sin_carpeta(donde: &str) -> String {
+pub fn sin_carpeta(donde: &str) -> String {
     if lang() == Lang::Es {
         format!("No se puede usar la carpeta «{donde}». Si está en un disco externo o en la red, conéctalo y vuelve a intentarlo.")
     } else {
