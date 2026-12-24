@@ -2888,7 +2888,8 @@ fn numerado(nombre: &str, n: usize) -> String {
 /// extensión no lo reconoce quien lo carga.
 fn sanitize_conservando_ext(nombre: &str, max: usize) -> String {
     match nombre.rsplit_once('.') {
-        Some((tronco, ext)) if !tronco.trim().is_empty() && (1..=12).contains(&ext.len()) => {
+        // Con alguna letra: «¿Qué es esto...?» no tiene extensión.
+        Some((tronco, ext)) if !tronco.trim().is_empty() && (1..=12).contains(&ext.len()) && ext.contains(char::is_alphanumeric) => {
             let ext = sanitize(ext, 12);
             let tronco = sanitize(tronco, max.saturating_sub(ext.chars().count() + 1).max(1));
             format!("{tronco}.{ext}")
@@ -2935,20 +2936,36 @@ fn numerar(nombre: &str, ocupado: impl Fn(&str) -> bool) -> String {
 }
 
 fn sanitize(name: &str, maxlen: usize) -> String {
-    let re = Regex::new(r#"[<>:"/\\|?*\x00-\x1f]"#).unwrap();
+    // Los que no admite Windows, los de control, y los que dan la vuelta al
+    // texto: con uno, «foto…gpj.exe» se lee «fotoexe.jpg».
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r#"[<>:"/\\|?*\p{Cc}\u{200e}\u{200f}\u{202a}-\u{202e}\u{2066}-\u{2069}]"#).unwrap());
     let s = re.replace_all(name, "").trim().to_string();
-    let s: String = s.chars().take(maxlen).collect();
+    // El disco no admite más de 255 por nombre, y no cuenta letras: bytes, o en
+    // Windows medias palabras. El resto es para «(2)», la extensión y `.part`.
+    let mut cabe = 220;
+    let s: String = s
+        .chars()
+        .take(maxlen)
+        .take_while(|c| {
+            let n = if cfg!(windows) { c.len_utf16() } else { c.len_utf8() };
+            let entra = cabe >= n;
+            cabe -= n.min(cabe);
+            entra
+        })
+        .collect();
     let s = s.trim_end_matches(['.', ' ']).to_string();
     if s.is_empty() {
         return "video".into();
     }
     // Nombres de dispositivo reservados en Windows (CON, NUL, COM1…)
     const RESERVED: &[&str] = &[
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5",
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5",
         "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4",
         "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
-    let stem = s.split('.').next().unwrap_or("").to_ascii_uppercase();
+    // Para Windows, «COM¹» y «CON .txt» también lo son.
+    let stem = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase().replace('¹', "1").replace('²', "2").replace('³', "3");
     if RESERVED.contains(&stem.as_str()) {
         format!("_{s}")
     } else {

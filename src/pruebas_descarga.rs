@@ -369,3 +369,33 @@ async fn por_trozos_y_despacio_se_ve_avanzar() {
     visto.dedup();
     assert!(visto.len() > 3 && visto[visto.len() - 2] > 100_000, "{visto:?}");
 }
+
+/// Un nombre en japonés, ruso o con emojis cabe en el disco con lo que se le
+/// pone detrás mientras se baja. Contaba letras, y el disco cuenta bytes.
+#[test]
+fn un_nombre_largo_que_no_es_ascii_se_puede_crear() {
+    let c = Caso::nuevo("largo");
+    for letra in ["a", "ñ", "Я", "漢", "🎬", "👨‍👩‍👧"] {
+        let largo = letra.repeat(400);
+        for n in [sanitize(&largo, 150), sanitize_conservando_ext(&format!("{largo}.mp4"), 150), sanitize(&largo, 60)] {
+            assert!(n.chars().count() <= 150 && n.chars().count() >= 45, "{letra}: {}", n.chars().count());
+            let r = c.0.join(format!("{}.part.tdseg.tmp", numerado(&n, 12)));
+            std::fs::write(&r, "x").unwrap_or_else(|e| panic!("{letra}: {e}"));
+        }
+    }
+    assert!(sanitize_conservando_ext(&format!("{}.gguf", "漢".repeat(400)), 150).ends_with("漢.gguf"));
+}
+
+#[test]
+fn los_nombres_que_engañan_o_que_windows_reserva() {
+    // «fotoexe.jpg» a la vista, y un programa de verdad.
+    assert_eq!(sanitize_conservando_ext("foto\u{202e}gpj.exe", 150), "fotogpj.exe");
+    assert_eq!(sanitize("a\u{2066}b\u{7f}\u{85}c", 60), "abc");
+    for r in ["CON", "con .txt", "COM1.a.b", "COM¹", "lpt³.log", "CONOUT$"] {
+        assert!(sanitize(r, 60).starts_with('_'), "{r}");
+    }
+    assert_eq!(sanitize("CONTRATO.pdf", 60), "CONTRATO.pdf");
+    // Lo que va tras el último punto no siempre es una extensión.
+    assert_eq!(sanitize_conservando_ext("¿Qué es esto...?", 150), "¿Qué es esto");
+    assert_eq!(sanitize_conservando_ext("a.tar.gz", 150), "a.tar.gz");
+}
