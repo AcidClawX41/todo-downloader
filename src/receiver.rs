@@ -101,6 +101,7 @@ where
     F: Fn(Recibido) + Send + 'static,
 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    let on_items = Arc::new(std::sync::Mutex::new(on_items));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
@@ -108,11 +109,14 @@ where
                 let _ = respond(stream, 503, "receiver disabled");
                 continue;
             }
-            match handle(stream) {
+            // Cada una en su hilo: los navegadores abren conexiones de sobra y no
+            // mandan nada por ellas, y la siguiente esperaba a que caducaran.
+            let on_items = on_items.clone();
+            let _ = std::thread::Builder::new().name("receptor".into()).spawn(move || match handle(stream) {
                 Some(Recibido::Enlaces(items, _)) if items.is_empty() => {}
-                Some(r) => on_items(r),
+                Some(r) => on_items.lock().unwrap_or_else(|e| e.into_inner())(r),
                 None => {}
-            }
+            });
         }
     });
     Ok(())
@@ -201,7 +205,11 @@ fn handle(mut stream: TcpStream) -> Option<Recibido> {
         let _ = respond(stream, 200, "1 accepted");
         return Some(Recibido::Torrent(ruta));
     }
-    let (items, destino) = parse_body(&body);
+    let (mut items, destino) = parse_body(&body);
+    // Lo mismo que con el archivo: un torrent puede empezar sin preguntar.
+    if cabecera(&head, "origin").is_some() {
+        items.retain(|i| !i.url.starts_with("magnet:"));
+    }
     let _ = respond(stream, 200, &format!("{} accepted", items.len()));
     Some(Recibido::Enlaces(items, destino))
 }
@@ -443,6 +451,49 @@ mod tests {
         for mala in [r"\\servidor\x.torrent", "//servidor/x.torrent", "x.torrent", "/etc/passwd"] {
             assert_eq!(torrent_local(programa, &cuerpo(mala)), None, "{mala}");
         }
+    }
+
+    fn manda(puerto: u16, cabeza: &str, cuerpo: &str) -> String {
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, puerto)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        write!(s, "POST /add HTTP/1.1\r\nHost: 127.0.0.1\r\n{cabeza}Content-Length: {}\r\n\r\n{cuerpo}", cuerpo.len()).unwrap();
+        let mut r = String::new();
+        let _ = s.read_to_string(&mut r);
+        r
+    }
+
+    fn arrancado() -> (u16, std::sync::mpsc::Receiver<Vec<String>>) {
+        let puerto = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn(puerto, Arc::new(AtomicBool::new(true)), move |r| {
+            if let Recibido::Enlaces(v, _) = r {
+                let _ = tx.send(v.into_iter().map(|i| i.url).collect());
+            }
+        })
+        .unwrap();
+        (puerto, rx)
+    }
+
+    /// Los navegadores abren conexiones de sobra por si hacen falta, y no mandan
+    /// nada: la captura de detrás esperaba diez segundos por cada una.
+    #[test]
+    fn una_conexion_muda_no_tapa_a_las_demas() {
+        let (puerto, rx) = arrancado();
+        let _mudas: Vec<_> = (0..3).map(|_| TcpStream::connect((Ipv4Addr::LOCALHOST, puerto)).unwrap()).collect();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(manda(puerto, "", "https://a.com/x.jpg").ends_with("1 accepted"));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), ["https://a.com/x.jpg"]);
+    }
+
+    /// Un magnet de un solo archivo empieza a bajar y a compartir sin preguntar.
+    /// Los del navegador llegan por otra copia de la aplicación, sin `Origin`.
+    #[test]
+    fn una_pagina_no_puede_meter_un_torrent() {
+        let (puerto, rx) = arrancado();
+        let cuerpo = r#"{"items":[{"url":"magnet:?xt=urn:btih:aa"},{"url":"https://a.com/x.jpg"}]}"#;
+        assert!(manda(puerto, "Origin: https://mala.com\r\n", cuerpo).ends_with("1 accepted"));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), ["https://a.com/x.jpg"]);
+        assert!(manda(puerto, "", cuerpo).ends_with("2 accepted"));
     }
 
     /// Una captura demasiado grande se cortaba y se contestaba «0 accepted» con
