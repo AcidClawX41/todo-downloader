@@ -3148,6 +3148,9 @@ struct App {
     torrent_ui: torrents_ui::Estado,
     emule: emule_ui::Estado,
     disco: disco_ui::Estado,
+    /// Si los magnet son nuestros, y cuándo se miró: en Windows es arrancar
+    /// `reg.exe`, y Ajustes lo hacía en cada fotograma.
+    magnet: Option<(Instant, bool)>,
     /// Ancla del desplazamiento automático con el botón central del ratón
     autoscroll: Option<egui::Pos2>,
     /// Textura del fondo personalizado y ruta con la que se cargó
@@ -3500,6 +3503,7 @@ impl App {
             next_torrent_id: 0,
             torrent_ui: Default::default(),
             disco: Default::default(),
+            magnet: None,
             emule: Default::default(),
             autoscroll: None,
             bg_texture: None,
@@ -18867,10 +18871,12 @@ impl App {
             ui.set_width(ui.available_width().min(640.0));
             ui.label(RichText::new(t(lang, "set.magnet")).size(11.0).color(MUTED()).strong());
             ui.add_space(4.0);
-            let is_handler = is_magnet_handler();
+            let mirado = self.magnet.filter(|m| m.0.elapsed() < Duration::from_secs(5));
+            let (_, is_handler) = *self.magnet.insert(mirado.unwrap_or_else(|| (Instant::now(), is_magnet_handler())));
             if is_handler {
                 ui.label(RichText::new(t(lang, "set.magnet_on")).color(GREEN()));
                 if soft_button(ui, t(lang, "set.magnet_unregister")).clicked() {
+                    self.magnet = None;
                     match set_magnet_handler(false) {
                         Ok(()) => self.toast(t(lang, "set.magnet_removed")),
                         Err(e) => self.toast(e.to_string()),
@@ -18879,6 +18885,7 @@ impl App {
             } else {
                 ui.label(RichText::new(t(lang, "set.magnet_off")).color(AMBER()));
                 if primary_button(ui, t(lang, "set.magnet_register")).clicked() {
+                    self.magnet = None;
                     match set_magnet_handler(true) {
                         Ok(()) => self.toast(t(lang, "set.magnet_done")),
                         Err(e) => self.toast(e.to_string()),
