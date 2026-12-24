@@ -204,11 +204,17 @@ fn una(f: Ficha, padre: u32, carpeta: &Path, ids: bool) -> Una {
     } else if nube || a & (0x200 | 0x800 | 0x400) != 0 {
         ocupa(&ruta()).or(f.ocupa).unwrap_or(if nube { 0 } else { f.mide })
     } else {
-        // Uno corriente ocupa al menos lo que mide, a trozos de 4 KB; lo más pequeño
-        // cabe en el índice. Hace falta el suelo: Windows no siempre tiene al día lo
-        // reservado, y en un C: de verdad faltaba un 11 %.
-        let suelo = if f.mide <= 700 { 0 } else { f.mide.div_ceil(4096) * 4096 };
-        f.ocupa.map_or(suelo, |o| o.max(suelo))
+        // Uno corriente ocupa lo que mide, a trozos de 4 KB; lo más pequeño cabe en
+        // el índice.
+        let entero = if f.mide <= 700 { 0 } else { f.mide.div_ceil(4096) * 4096 };
+        match f.ocupa {
+            // Dice menos: lo tiene comprimido Windows por su cuenta (CompactOS), que
+            // no lo marca y aquí da una cifra que no vale. Hay que preguntarlo. Los
+            // pequeños son muchos y la diferencia, poca.
+            Some(o) if o < entero && f.mide > 16 << 10 => ocupa(&ruta()).unwrap_or(entero),
+            Some(o) => o.max(entero),
+            None => entero,
+        }
     };
     let entrar = es_carpeta && a & 0x4_0000 == 0;
     let id = (ids && f.id != 0 && a & 0x10 == 0 && !f.enlace).then_some((0, f.id));
