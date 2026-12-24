@@ -19147,6 +19147,37 @@ mod tests {
     }
 
     #[test]
+    fn los_dibujos_salen_de_la_fuente_que_no_los_tuerce() {
+        for v in fuentes_de_la_app(Vec::new()).families.values() {
+            let sitio = |n: &str| v.iter().position(|x| x == n);
+            assert!(sitio("emoji-icon-font") < sitio("NotoEmoji-Regular"), "{v:?}");
+        }
+        // Estas dos carpetas solo las tiene NotoEmoji.
+        for (f, s) in [("main", include_str!("main.rs")), ("i18n", include_str!("i18n.rs")), ("disco_ui", include_str!("disco_ui.rs")), ("torrents_ui", include_str!("torrents_ui.rs")), ("emule_ui", include_str!("emule_ui.rs")), ("anadir", include_str!("anadir.rs"))] {
+            assert!(!s.contains(['\u{1F4C1}', '\u{1F4C2}']), "{f}");
+        }
+    }
+
+    #[test]
+    fn el_estado_no_se_estira_al_alto_de_la_fila_y_un_boton_se_ve_en_su_tarjeta() {
+        let ctx = egui::Context::default();
+        let mut alto = 0.0;
+        for _ in 0..2 {
+            let _ = ctx.run(Default::default(), |ctx| {
+                apply_theme(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(130.0, 54.0), egui::Layout::left_to_right(egui::Align::Center).with_main_justify(true), |ui| {
+                        alto = status_pill(ui, &Status::Paused, Lang::Es, Engine::Http).rect.height();
+                    });
+                });
+            });
+        }
+        assert!(alto > 10.0 && alto < 26.0, "{alto}");
+        assert_ne!(ctx.style().visuals.widgets.inactive.weak_bg_fill, CARD());
+        assert_ne!(ctx.style().visuals.widgets.inactive.weak_bg_fill, CARD_HOVER());
+    }
+
+    #[test]
     fn la_tabla_encoge_con_la_ventana() {
         let ctx = egui::Context::default();
         let mut derecha = 0.0;
