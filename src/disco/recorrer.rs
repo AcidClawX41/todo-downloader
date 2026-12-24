@@ -204,9 +204,11 @@ fn una(f: Ficha, padre: u32, carpeta: &Path, ids: bool) -> Una {
     } else if nube || a & (0x200 | 0x800 | 0x400) != 0 {
         ocupa(&ruta()).or(f.ocupa).unwrap_or(if nube { 0 } else { f.mide })
     } else {
-        // Sin saberlo, a trozos de 4 KB, que es lo que se reserva. Lo más pequeño
-        // cabe en el índice.
-        f.ocupa.unwrap_or(if f.mide <= 700 { 0 } else { f.mide.div_ceil(4096) * 4096 })
+        // Uno corriente ocupa al menos lo que mide, a trozos de 4 KB; lo más pequeño
+        // cabe en el índice. Hace falta el suelo: Windows no siempre tiene al día lo
+        // reservado, y en un C: de verdad faltaba un 11 %.
+        let suelo = if f.mide <= 700 { 0 } else { f.mide.div_ceil(4096) * 4096 };
+        f.ocupa.map_or(suelo, |o| o.max(suelo))
     };
     let entrar = es_carpeta && a & 0x4_0000 == 0;
     let id = (ids && f.id != 0 && a & 0x10 == 0 && !f.enlace).then_some((0, f.id));
@@ -408,7 +410,18 @@ mod tests {
             let mut dif: Vec<_> = vb.iter().map(|(r, n)| (n - va.get(r).copied().unwrap_or(0), va.contains_key(r), r)).collect();
             dif.sort_by_key(|x| std::cmp::Reverse(x.0.abs()));
             println!("el índice suma {}; lo que falta:", b.bytes(0));
-            dif.iter().take(60).for_each(|x| println!("    {x:?}"));
+            dif.iter().take(30).for_each(|x| println!("    {x:?}"));
+            // Y archivo a archivo.
+            let hojas = |a: &Arbol| -> std::collections::HashMap<PathBuf, (u64, u64, bool)> {
+                (1..a.total() as u32).filter(|i| !a.marca(*i, CARPETA)).map(|i| (a.ruta(i), (a.bytes(i), a.logico(i), a.marca(i, ENLACE)))).collect()
+            };
+            let (ha, hb) = (hojas(&a), hojas(&b));
+            let nada = (0, 0, false);
+            let mut dif: Vec<_> = hb.iter().map(|(r, x)| (*ha.get(r).unwrap_or(&nada), *x, r)).filter(|(a, b, _)| a.0 != b.0).collect();
+            let suma = |v: &[_], si: fn(&((u64, u64, bool), (u64, u64, bool), &PathBuf)) -> bool| v.iter().filter(|x| si(x)).fold((0, 0i64), |s, x| (s.0 + 1, s.1 + x.1 .0 as i64 - x.0 .0 as i64));
+            println!("de menos {:?}, de más {:?}, no salen {:?}, con otros nombres {:?}", suma(&dif, |x| x.0 .0 < x.1 .0), suma(&dif, |x| x.0 .0 > x.1 .0), suma(&dif, |x| x.0 == (0, 0, false)), suma(&dif, |x| x.0 .2 || x.1 .2));
+            dif.sort_by_key(|x| std::cmp::Reverse(x.1 .0 as i64 - x.0 .0 as i64));
+            dif.iter().take(25).chain(dif.iter().rev().take(15)).for_each(|x| println!("    {x:?}"));
         }
         for i in a.grandes(10, |_, _| true) {
             println!("  {} {}", a.bytes(i), a.ruta(i).display());

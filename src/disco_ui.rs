@@ -461,18 +461,31 @@ impl Estado {
                     }
                     ui.label(RichText::new(&u.sistema).size(11.0).color(MUTED()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if primary_button(ui, msg_lang("Analizar", "Scan")).clicked() {
-                            pide = Some((u.ruta.clone(), false));
+                        if !profundo::se_puede(u) {
+                            if primary_button(ui, msg_lang("Analizar", "Scan")).clicked() {
+                                pide = Some((u.ruta.clone(), false));
+                            }
+                            return;
                         }
-                        if profundo::se_puede(u)
-                            && soft_button(ui, msg_lang("Escaneo profundo", "Deep scan"))
-                                .on_hover_text(msg_lang(
-                                    "Lee de una vez el índice del disco: tarda segundos y ve también lo que no te deja abrir Windows. Pide permiso de administrador, solo para leer.",
-                                    "Reads the drive's index in one go: it takes seconds and also sees what Windows will not let you open. Asks for administrator permission, only to read.",
-                                ))
-                                .clicked()
+                        // Primero el profundo: en un C: con millón y medio de archivos
+                        // tarda segundos, y el otro, minutos.
+                        if primary_button(ui, msg_lang("Escaneo profundo", "Deep scan"))
+                            .on_hover_text(msg_lang(
+                                "Lee de una vez el índice del disco: tarda segundos y ve también lo que no te deja abrir Windows. Pide permiso de administrador, solo para leer.",
+                                "Reads the drive's index in one go: it takes seconds and also sees what Windows will not let you open. Asks for administrator permission, only to read.",
+                            ))
+                            .clicked()
                         {
                             pide = Some((u.ruta.clone(), true));
+                        }
+                        if soft_button(ui, msg_lang("Escaneo normal", "Normal scan"))
+                            .on_hover_text(msg_lang(
+                                "Carpeta por carpeta y sin permiso de administrador. En un disco grande tarda minutos.",
+                                "Folder by folder and without administrator permission. On a large drive it takes minutes.",
+                            ))
+                            .clicked()
+                        {
+                            pide = Some((u.ruta.clone(), false));
                         }
                     });
                 });
