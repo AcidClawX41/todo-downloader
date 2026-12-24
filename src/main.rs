@@ -15446,7 +15446,17 @@ impl eframe::App for App {
                     }
                     View::Emule => self.emule_ui(ui),
                     View::Disco => {
-                        if let Some(t) = self.disco.ui(ui) {
+                        // Con una imagen de fondo, sobre un cristal como los demás:
+                        // el título y la lista iban directos sobre la foto.
+                        let mut disco = std::mem::take(&mut self.disco);
+                        let mut aviso = None;
+                        if self.hay_fondo() {
+                            self.cristal(ui, Margin::symmetric(16.0, 10.0), |_, ui| aviso = disco.ui(ui));
+                        } else {
+                            aviso = disco.ui(ui);
+                        }
+                        self.disco = disco;
+                        if let Some(t) = aviso {
                             self.toast(t);
                         }
                     }
