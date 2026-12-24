@@ -193,7 +193,7 @@ impl App {
 
     pub fn ajuste_control(&mut self, ui: &mut egui::Ui) {
         let nota = |ui: &mut egui::Ui, s: &str| ui.label(RichText::new(s).size(11.5).color(MUTED()));
-        ui.horizontal(|ui| {
+        fila(ui, |ui| {
             ui.label(msg_lang("Límite de velocidad de la cola:", "Queue speed limit:"));
             ui.add(kib(&mut self.settings.limite_kbps));
         });
@@ -205,13 +205,13 @@ impl App {
         let h: &mut Horario = &mut self.settings.horario;
         ui.checkbox(&mut h.activo, msg_lang("Bajar solo entre estas horas", "Only download between these hours"));
         if h.activo {
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 ui.label(msg_lang("De", "From"));
                 ui.add(reloj(&mut h.desde));
                 ui.label(msg_lang("a", "to"));
                 ui.add(reloj(&mut h.hasta));
             });
-            ui.horizontal(|ui| {
+            fila(ui, |ui| {
                 ui.label(msg_lang("El resto del día:", "The rest of the day:"));
                 let mut parar = h.fuera_kbps == 0;
                 if ui.radio_value(&mut parar, true, msg_lang("parar", "stop")).clicked() {

@@ -18337,12 +18337,14 @@ impl App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(t(lang, "set.concurrency"));
-                ui.add(egui::Slider::new(&mut self.settings.concurrency, 1..=8));
+                ui.add(egui::Slider::new(&mut self.settings.concurrency, 1..=8).show_value(false));
+                ui.label(self.settings.concurrency.to_string());
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(t(lang, "set.conexiones"));
-                ui.add(egui::Slider::new(&mut self.settings.http_conexiones, 1..=8));
+                ui.add(egui::Slider::new(&mut self.settings.http_conexiones, 1..=8).show_value(false));
+                ui.label(self.settings.http_conexiones.to_string());
             });
             ui.label(RichText::new(t(lang, "set.conexiones_note")).size(11.5).color(MUTED()));
             ui.add_space(6.0);
@@ -18792,7 +18794,7 @@ impl App {
                     t(lang, "set.booru_hint_user")
                 };
                 let c = self.settings.booru_creds.entry(site.key.to_string()).or_default();
-                ui.horizontal(|ui| {
+                fila(ui, |ui| {
                     // Ancho fijo para que las cuatro casillas queden en
                     // columna y no escalonadas según lo largo del nombre.
                     ui.add_sized(
@@ -18801,14 +18803,14 @@ impl App {
                             .selectable(false),
                     );
                     ui.add_sized(
-                        [140.0, 24.0],
+                        [140.0, 30.0],
                         campo(&mut c.user).hint_text(pista_gris(pista)),
                     );
                     // password(true): la clave no queda a la vista de nadie
                     // que mire la pantalla ni en una captura — que es
                     // justamente como se filtran.
                     ui.add_sized(
-                        [200.0, 24.0],
+                        [200.0, 30.0],
                         campo(&mut c.key)
                             .password(true)
                             .hint_text(pista_gris(t(lang, "set.booru_hint_key"))),
