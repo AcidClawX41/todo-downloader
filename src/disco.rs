@@ -21,7 +21,8 @@ pub const SISTEMA: u16 = 4;
 pub const ENLACE: u16 = 8;
 /// De OneDrive y parecidos, sin nada en el disco.
 pub const EN_LA_NUBE: u16 = 16;
-/// El nombre no es Unicode válido: se enseña, pero no se puede tocar.
+/// Con su ruta no se llega a él con seguridad (nombre que no es Unicode, o sin
+/// carpeta): se enseña, pero no se puede tocar.
 pub const RARO: u16 = 32;
 /// No se ha podido mirar dentro.
 pub const CERRADA: u16 = 64;
@@ -90,7 +91,8 @@ impl Arbol {
                 archivos: u32::from(e.marcas & CARPETA == 0),
                 fecha: e.fecha,
                 bytes: e.bytes,
-                logico: e.logico,
+                // El otro nombre de un archivo ya contado no vuelve a sumar.
+                logico: if e.marcas & ENLACE != 0 { 0 } else { e.logico },
             });
         }
         if nodos.is_empty() {

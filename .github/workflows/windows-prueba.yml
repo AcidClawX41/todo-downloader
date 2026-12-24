@@ -1,0 +1,35 @@
+name: Windows (trial)
+# Temporary: only on the work branch, deleted once it has answered.
+on:
+  push:
+    branches: ["claude/admiring-bell-6kbw9e"]
+concurrency:
+  group: windows-trial
+  cancel-in-progress: true
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Disk tests
+        run: cargo test disco -- --nocapture --test-threads=1
+      - name: Normal scan of C
+        if: always()
+        run: cargo test --release disco_de_verdad -- --ignored --nocapture
+      - name: Right-click menu
+        if: always()
+        run: cargo test se_pone_y_se_quita -- --ignored --nocapture
+      - name: Deep scan through the real program
+        if: always()
+        shell: pwsh
+        run: |
+          cargo build --release
+          $env:TD_EXE = (Resolve-Path target\release\todo-downloader.exe).Path
+          cargo test --release con_la_copia_como_administrador -- --ignored --nocapture
+          exit $LASTEXITCODE
+      - name: Everything else
+        if: always()
+        run: cargo test

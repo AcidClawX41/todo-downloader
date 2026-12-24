@@ -156,6 +156,7 @@ fn texto_veto(v: Veto) -> &'static str {
         Veto::Papelera => msg_lang("Es la papelera. Vacíala desde el escritorio.", "This is the Recycle Bin. Empty it from the desktop."),
         Veto::Contenedor => msg_lang("Es una carpeta principal: abre y elige lo de dentro.", "This is a main folder: open it and pick from inside."),
         Veto::Propio => msg_lang("Aquí está Todo Downloader o lo que guarda.", "Todo Downloader or its data lives here."),
+        Veto::SinRuta => msg_lang("Su nombre o su sitio no son normales: no se puede tocar con seguridad.", "Its name or location is unusual: it cannot be handled safely."),
         Veto::OtroDisco => msg_lang("Tiene otro disco dentro.", "Another drive is mounted inside."),
     }
 }
@@ -173,6 +174,7 @@ fn texto_fallo(f: &Fallo) -> String {
         Fallo::NoEsta => s("Ya no está, o ha cambiado. Vuelve a escanear.", "It is gone, or it has changed. Scan again."),
         Fallo::Cancelado => s("Cancelado: sigue en su sitio.", "Cancelled: it is still there."),
         Fallo::RutaLarga => s("La ruta es demasiado larga para la papelera. Acorta el nombre de alguna carpeta.", "The path is too long for the Recycle Bin. Shorten a folder name."),
+        Fallo::NombreRaro => s("La papelera no admite ese nombre. Cámbiaselo y vuelve a probar.", "The Recycle Bin does not accept that name. Rename it and try again."),
         Fallo::Otro(e) => e.clone(),
     }
 }
@@ -360,7 +362,7 @@ impl Estado {
 
     fn veto(&mut self, n: u32) -> Option<Veto> {
         let (Some(a), Some(r)) = (&self.arbol, &self.reglas) else { return Some(Veto::Raiz) };
-        *self.vetos.entry(n).or_insert_with(|| if a.marca(n, RARO) { Some(Veto::Contenedor) } else { r.veto(&a.ruta(n)) })
+        *self.vetos.entry(n).or_insert_with(|| if a.cadena(n).iter().any(|x| a.marca(*x, RARO)) { Some(Veto::SinRuta) } else { r.veto(&a.ruta(n)) })
     }
 
     /// Marca o desmarca. Una carpeta marcada ya incluye lo de dentro.
@@ -1171,11 +1173,17 @@ impl eframe::App for Suelta {
     }
 }
 
+/// El idioma del programa, sin abrirlo entero. Devuelve sus ajustes.
+pub fn poner_idioma() -> String {
+    let ajustes = eframe::storage_dir(ID_AJUSTES).and_then(|d| std::fs::read_to_string(d.join("app.ron")).ok()).unwrap_or_default();
+    i18n::set_lang(if ajustes.contains("lang:En") { Lang::En } else { Lang::Es });
+    ajustes
+}
+
 /// Abre solo el analizador, ya mirando esa carpeta. Con otro nombre guarda su
 /// sitio en la pantalla: con el mismo, pisaría los ajustes del programa.
 pub fn ventana_suelta(ruta: PathBuf) -> eframe::Result<()> {
-    let ajustes = eframe::storage_dir(ID_AJUSTES).and_then(|d| std::fs::read_to_string(d.join("app.ron")).ok()).unwrap_or_default();
-    i18n::set_lang(if ajustes.contains("lang:En") { Lang::En } else { Lang::Es });
+    let ajustes = poner_idioma();
     set_palette(if ajustes.contains("nocturna:true") {
         Theme::Nocturna
     } else if ajustes.contains("theme:Sober") {

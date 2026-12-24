@@ -23,6 +23,8 @@ pub enum Veto {
     Contenedor,
     /// El propio programa o lo que guarda.
     Propio,
+    /// Con un nombre que no es normal, o sin saber dónde está (ver `RARO`).
+    SinRuta,
     /// Tiene otro disco montado dentro.
     #[cfg_attr(windows, allow(dead_code))]
     OtroDisco,
@@ -195,6 +197,8 @@ pub enum Fallo {
     Cancelado,
     /// Windows no admite en la papelera rutas de más de 258 letras.
     RutaLarga,
+    /// Acaba en punto o en espacio, o se llama como un aparato (CON, NUL…).
+    NombreRaro,
     Otro(String),
 }
 
@@ -236,6 +240,11 @@ fn mandar(ruta: &Path) -> Result<(), Fallo> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{SHFileOperationW, SHFILEOPSTRUCTW};
     let ruta = sin_prefijo(ruta);
+    // La papelera entiende las rutas a su manera: «foo.» sería «foo», que puede
+    // ser otro archivo.
+    if !std::path::absolute(&ruta).is_ok_and(|r| r.as_os_str() == ruta.as_os_str()) {
+        return Err(Fallo::NombreRaro);
+    }
     if ruta.as_os_str().encode_wide().count() > 258 {
         return Err(Fallo::RutaLarga);
     }
@@ -401,6 +410,18 @@ mod tests {
             Err(e) => assert!(p.ruta.exists() && !cfg!(windows), "{e:?}"),
         }
         assert!(d.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn un_nombre_con_punto_final_no_se_lleva_al_de_al_lado() {
+        let d = sitio("punto");
+        std::fs::write(d.join("foo"), "importante").unwrap();
+        let p = Pedido { ruta: d.join("foo."), carpeta: false };
+        std::fs::write(larga(&p.ruta), "x").unwrap();
+        assert_eq!(a_la_papelera(&Reglas::nuevas(), &p), Err(Fallo::NombreRaro));
+        assert_eq!(std::fs::read(d.join("foo")).unwrap(), b"importante");
+        assert!(std::fs::symlink_metadata(larga(&p.ruta)).is_ok());
     }
 
     #[cfg(windows)]

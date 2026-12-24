@@ -23,6 +23,7 @@ pub fn ayudante() -> bool {
     }
     #[cfg(windows)]
     if let [_, unidad, salida] = &a[..] {
+        crate::disco_ui::poner_idioma();
         let _ = guardar(Path::new(salida), leer_indice(unidad));
     }
     true
@@ -128,7 +129,7 @@ impl Drop for Paso {
 /// Abre la copia como administrador y espera a que acabe. `Ok(false)` si se ha
 /// dicho que no en la pregunta de Windows.
 #[cfg(windows)]
-fn abrir(args: &[&str]) -> Result<bool> {
+fn abrir(exe: &Path, args: &[&str]) -> Result<bool> {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
@@ -136,7 +137,6 @@ fn abrir(args: &[&str]) -> Result<bool> {
     if args.iter().any(|a| a.contains('"')) {
         bail!("comillas");
     }
-    let exe = std::env::current_exe()?;
     let (exe, verbo) = (w(&exe.to_string_lossy()), w("runas"));
     let args = w(&args.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(" "));
     // SAFETY: datos sencillos, y a cero valen.
@@ -165,9 +165,14 @@ fn abrir(args: &[&str]) -> Result<bool> {
 /// El índice de esa unidad. `None` si no se ha dado permiso.
 #[cfg(windows)]
 pub fn escanear(ruta: &Path) -> Result<Option<Vec<Entrada>>> {
+    escanear_con(&std::env::current_exe()?, ruta)
+}
+
+#[cfg(windows)]
+fn escanear_con(exe: &Path, ruta: &Path) -> Result<Option<Vec<Entrada>>> {
     let unidad: String = ruta.to_string_lossy().chars().take(2).collect();
     let t = Paso::nuevo();
-    if !abrir(&[LEER, &unidad, &t.0.to_string_lossy()])? {
+    if !abrir(exe, &[LEER, &unidad, &t.0.to_string_lossy()])? {
         return Ok(None);
     }
     recuperar(&t.0).map(Some)
@@ -181,6 +186,24 @@ pub fn escanear(_ruta: &Path) -> Result<Option<Vec<Entrada>>> {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    /// El recorrido entero, con el programa de verdad como administrador:
+    /// `TD_EXE=…\todo-downloader.exe cargo test con_la_copia -- --ignored --nocapture`
+    #[test]
+    #[ignore = "necesita el programa compilado y permiso de administrador"]
+    fn con_la_copia_como_administrador() {
+        let exe = PathBuf::from(std::env::var_os("TD_EXE").unwrap());
+        let t = std::time::Instant::now();
+        let a = Arbol::montar("C:\\".into(), escanear_con(&exe, Path::new("C:\\")).unwrap().unwrap());
+        let (total, libre) = espacio(Path::new("C:\\")).unwrap();
+        println!("{} cosas en {:?}; {} de {} usados", a.total(), t.elapsed(), a.bytes(0), total - libre);
+        for i in a.grandes(8, |_, _| true) {
+            println!("  {} {}", a.bytes(i), a.ruta(i).display());
+        }
+        assert!(a.bytes(0) > (total - libre) / 10 * 9 && a.bytes(0) < (total - libre) / 10 * 11);
+        // Y si no es una unidad, un error y no un árbol vacío.
+        assert!(escanear_con(&exe, Path::new("??")).is_err());
+    }
 
     #[test]
     fn lo_leido_pasa_entero_de_una_copia_a_la_otra() {

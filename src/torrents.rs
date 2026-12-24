@@ -275,7 +275,7 @@ fn explicar(e: &str) -> String {
     // Lo que sigue a «Stack backtrace» no le sirve a nadie en pantalla.
     let e = e.split("\n\nStack backtrace").next().unwrap_or(e);
     let mut l = e.lines().map(str::trim).filter(|l| !l.is_empty() && *l != "Caused by:");
-    match (l.next(), l.last()) {
+    match (l.next(), l.next_back()) {
         // Las causas vienen numeradas.
         (Some(a), Some(b)) => format!("{a}: {}", b.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(": ")),
         (Some(a), None) => a.into(),
