@@ -18824,6 +18824,8 @@ impl App {
         ui.add_space(12.0);
 
         // ---- Manejador de enlaces magnet ----
+        // Solo en Windows: en los demás el botón no puede hacer nada.
+        if cfg!(windows) {
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width().min(640.0));
             ui.label(RichText::new(t(lang, "set.magnet")).size(11.0).color(MUTED()).strong());
@@ -18856,6 +18858,7 @@ impl App {
             }
         });
         ui.add_space(12.0);
+        }
 
         // ---- cyberdrop-dl (opcional, hosters difíciles) ----
         card_frame().show(ui, |ui| {
