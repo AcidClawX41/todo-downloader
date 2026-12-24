@@ -237,7 +237,7 @@ Same version, files replaced. If you downloaded v2.0.0 before this section was
 here, download it again: the app will not tell you, because the number is the same.
 
 - **Torrents no longer get stuck at 99 %.** Pausing while a piece was being checked
-  could lose it for good. Speed shows from the start, the percentage has a decimal
+  could lose it for good, and just as one was finished, leave its file below 100 %. Speed shows from the start, the percentage has a decimal
   and countries are no longer cut in half.
 - **A finished torrent can be opened right away.** On Windows the app kept the file
   locked for as long as the torrent was on the list, so other programs could not
