@@ -175,7 +175,8 @@ impl Handle {
                 TorrentStatsState::Error => State::Error,
             },
             error: s.error.as_deref().map(explicar),
-            progress: (s.progress_bytes as f32 / total as f32).clamp(0.0, 1.0),
+            // Con solo archivos vacíos no hay nada que contar, y está entero.
+            progress: if s.finished { 1.0 } else { (s.progress_bytes as f64 / total as f64).clamp(0.0, 1.0) as f32 },
             downloaded: s.progress_bytes,
             total: s.total_bytes,
             uploaded: s.uploaded_bytes,
@@ -254,6 +255,13 @@ impl Handle {
             .unwrap_or_default();
         por_nombre(&mut v);
         v
+    }
+}
+
+impl Archivo {
+    /// Qué parte se tiene. Uno vacío está entero, no al 0 %.
+    pub fn parte(&self) -> f32 {
+        if self.bytes == 0 { 1.0 } else { (self.bajado as f64 / self.bytes as f64) as f32 }
     }
 }
 
@@ -1425,6 +1433,38 @@ mod tests {
         c.resume(&h.inner).await;
         hasta("sigue", || h.snapshot().finished).await;
         c.parar().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Los archivos vacíos cuentan como los demás, y no estropean la cuenta del
+    /// que va detrás: nunca pasaba del principio aunque estuviera entero.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_archivos_vacios_salen_las_cuentas() {
+        let dir = carpeta("vacios");
+        let o = dir.join("o");
+        std::fs::create_dir_all(&o).unwrap();
+        for (n, bytes) in [("1", 1000), ("2 vacío", 0), ("3", 100_000), ("4 vacío", 0), ("5", 200_000)] {
+            std::fs::write(o.join(n), datos(bytes, 3)).unwrap();
+        }
+        let (a, t) = semilla(&dir, &o, Limits::default()).await;
+        let b = cliente(&dir, Limits::default(), cerrado(), None).await;
+        let h = handle(b.add(de(&b, &t, &a).await, texto(&dir.join("b"))).await.unwrap());
+        hasta("bajado", || h.snapshot().finished).await;
+        for f in h.archivos() {
+            assert_eq!((f.bajado, f.parte()), (f.bytes, 1.0), "{}", f.nombre);
+            assert_eq!(std::fs::read(dir.join("b").join(&f.nombre)).unwrap(), std::fs::read(o.join(&f.nombre)).unwrap());
+        }
+        b.remove(&h.inner, true).await;
+        assert!(!dir.join("b").exists());
+
+        // Solo uno vacío: no hay nada que bajar, y está entero.
+        let mut c = de(&b, &t, &a).await;
+        c.archivos.iter_mut().for_each(|a| a.elegido = a.nombre == "2 vacío");
+        let h = handle(b.add(c, texto(&dir.join("b"))).await.unwrap());
+        hasta("entero", || h.snapshot().state == State::Live).await;
+        assert!(h.snapshot().finished && h.snapshot().progress == 1.0 && dir.join("b/2 vacío").exists());
+        a.parar().await;
+        b.parar().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -47,8 +47,10 @@ ver `LICENSE` en cada una), con estos cambios. En el código llevan el comentari
 15. Al abrir, uno de la lista que no se puede leer ya no deja sin los demás, y
     uno cuyo disco no está se queda en la lista con su error en vez de
     desaparecer.
+16. Un archivo vacío en medio del torrent cortaba la cuenta de lo bajado, y el
+    que iba detrás no llegaba nunca al 100 %.
 
 Se han quitado `src/http_api`, `src/tests`, los ejemplos y la interfaz web, que
 la aplicación no usa.
 
-Para actualizar: copiar la versión nueva y volver a aplicar los 15.
+Para actualizar: copiar la versión nueva y volver a aplicar los 16.

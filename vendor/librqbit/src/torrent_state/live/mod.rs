@@ -902,6 +902,9 @@ impl TorrentStateLive {
             .file_infos
             .iter()
             .enumerate()
+            // Todo Downloader: los vacíos no están en ninguna pieza, y uno en medio
+            // cortaba la cuenta: el de detrás no llegaba nunca al 100 %.
+            .filter(|(_, fi)| fi.len > 0)
             .skip_while(|(_, fi)| !fi.piece_range.contains(&id.get()))
             .take_while(|(_, fi)| fi.piece_range.contains(&id.get()))
         {

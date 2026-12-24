@@ -921,7 +921,7 @@ fn lista_archivos(ui: &mut egui::Ui, v: &mut [Archivo], con_progreso: bool) -> b
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut s = fmt_size(a.bytes as f64);
                     if con_progreso && a.elegido {
-                        s = format!("{:.0}%   {s}", (a.bajado as f64 * 100.0 / a.bytes.max(1) as f64).floor());
+                        s = format!("{}   {s}", porciento(a.parte()));
                     }
                     ui.add_space(12.0); // el sitio de la barra
                     ui.label(RichText::new(s).size(11.5).color(MUTED()));
