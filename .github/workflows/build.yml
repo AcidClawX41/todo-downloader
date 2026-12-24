@@ -101,17 +101,8 @@ jobs:
             artifact: todo-downloader-linux-x86_64
             binary: target/x86_64-unknown-linux-gnu/release/todo-downloader
 
-          # Apple Silicon is not here but in `silicon`, further down: `release`
-          # needs every build of this list, and one missing Mac left the release
-          # without any binary.
-          # macos-13 was retired in December 2025; macos-15-intel is the
-          # current Intel label. GitHub drops x86_64 macOS after macOS 15 is
-          # retired (Fall 2027), so this job has a known end of life.
-          - name: macOS Intel
-            os: macos-15-intel
-            target: x86_64-apple-darwin
-            artifact: todo-downloader-macos-x86_64
-            binary: target/x86_64-apple-darwin/release/todo-downloader
+          # The Macs are not here but in `mac`, further down: `release` needs
+          # every build of this list, and one missing Mac left it without any.
 
     steps:
       - uses: actions/checkout@v4
@@ -308,25 +299,28 @@ jobs:
             "$(date -u +%F)" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$BEFORE" "$GITHUB_SHA" >> notes.md
           gh release edit "$TAG" --notes-file notes.md
 
-      # Apple Silicon arrives later, from `release-silicon`, or not at all if
-      # there is no Mac. Until then neither the file of the previous code stays
-      # nor do the notes offer one that is not there.
-      - name: Apple Silicon is pending
+      # The Macs arrive later, from `release-mac`, or not at all if GitHub has
+      # none free. Until then neither the file of the previous code stays nor do
+      # the notes offer one that is not there.
+      - name: The Macs are pending
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.rel.outputs.tag }}
           BEFORE: ${{ steps.rel.outputs.before }}
         run: |
-          F=todo-downloader-macos-aarch64
           has() { gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx "$1"; }
-          if [ -n "$BEFORE" ]; then
-            for A in "$F" "$F.sha256"; do
-              if has "$A"; then gh release delete-asset "$TAG" "$A" --yes; fi
-            done
-          fi
-          if has "$F"; then exit 0; fi
-          .github/apple-silicon-row.sh "$TAG" "Not available for now"
+          pending() {
+            local F=$1 A
+            if [ -n "$BEFORE" ]; then
+              for A in "$F" "$F.sha256"; do
+                if has "$A"; then gh release delete-asset "$TAG" "$A" --yes; fi
+              done
+            fi
+            if ! has "$F"; then .github/mac-row.sh "$TAG" "$2" "Not available for now"; fi
+          }
+          pending todo-downloader-macos-x86_64 "Intel"
+          pending todo-downloader-macos-aarch64 "Apple Silicon"
 
       # VirusTotal report for every published binary.
       #
@@ -363,34 +357,42 @@ jobs:
           files: |
             artifacts/todo-downloader-windows-x86_64.exe
             artifacts/todo-downloader-linux-x86_64
-            artifacts/todo-downloader-macos-x86_64
             artifacts/todo-downloader-setup-*.exe
 
   # ---------------------------------------------------------------
-  # Apple Silicon, apart: it can fail or be late without holding anything up
+  # The Macs, apart: they can fail or be late without holding anything up
   # ---------------------------------------------------------------
-  # Built on an Intel Mac because GitHub often has no arm64 one free and cancels
-  # the job after 15 minutes. If that happens here too, "Re-run failed jobs"
-  # builds it and adds it to the release already published.
-  silicon:
-    name: macOS Apple Silicon
+  # Only when publishing. If GitHub has no Mac free, "Re-run failed jobs" builds
+  # what is missing and adds it to the release already published.
+  # Both on an Intel one: there is often no arm64 one, and GitHub cancels the job
+  # after 15 minutes. macos-15-intel goes away in fall 2027.
+  mac:
+    name: ${{ matrix.name }}
     needs: check
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: macos-15-intel
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS Intel, target: x86_64-apple-darwin, arch: x86_64, file: todo-downloader-macos-x86_64 }
+          - { name: macOS Apple Silicon, target: aarch64-apple-darwin, arch: arm64, file: todo-downloader-macos-aarch64 }
     env:
-      TARGET: aarch64-apple-darwin
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+      F: ${{ matrix.file }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: aarch64-apple-darwin
+          key: ${{ matrix.target }}
 
       - name: Build in release mode
         run: cargo build --release --target "$TARGET"
@@ -398,14 +400,14 @@ jobs:
       - name: Prepare and check the binary
         run: |
           mkdir -p dist
-          F=todo-downloader-macos-aarch64
           cp "target/$TARGET/release/todo-downloader" "dist/$F"
           cd dist
-          # This Mac cannot run it, so what can be seen from outside is checked.
-          [ "$(lipo -archs "$F")" = arm64 ] || { echo "::error::not an arm64 binary"; exit 1; }
+          # This Mac cannot run the arm64 one, so what can be seen from outside
+          # is checked.
+          [ "$(lipo -archs "$F")" = "$ARCH" ] || { echo "::error::not a $ARCH binary"; exit 1; }
           # With no signature at all an arm64 Mac refuses to start it; the
           # linker leaves an ad-hoc one.
-          codesign --verify --verbose "$F"
+          if [ "$ARCH" = arm64 ]; then codesign --verify --verbose "$F"; fi
           otool -L "$F"
           if otool -L "$F" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
             echo "::error::it needs a library that is not part of macOS"; exit 1
@@ -417,20 +419,31 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: apple-silicon
+          name: mac-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
 
-  release-silicon:
-    name: Add Apple Silicon to the release
-    needs: [release, silicon]
+  # Each Mac on its own: if one could not be built, the other is added anyway.
+  release-mac:
+    name: Add ${{ matrix.row }} to the release
+    needs: [release, mac]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
     timeout-minutes: 10
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1 # both write in the same notes
+      matrix:
+        include:
+          - { row: Intel, arch: x86_64, file: todo-downloader-macos-x86_64 }
+          - { row: Apple Silicon, arch: arm64, file: todo-downloader-macos-aarch64 }
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ needs.release.outputs.tag }}
+      ROW: ${{ matrix.row }}
+      F: ${{ matrix.file }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -444,11 +457,11 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: apple-silicon
+          name: mac-${{ matrix.arch }}
           path: artifacts
 
       - name: Attach it and say so in the notes
         run: |
-          (cd artifacts && sha256sum -c todo-downloader-macos-aarch64.sha256)
+          (cd artifacts && sha256sum -c "$F.sha256")
           gh release upload "$TAG" artifacts/* --clobber
-          .github/apple-silicon-row.sh "$TAG" '`todo-downloader-macos-aarch64`'
+          .github/mac-row.sh "$TAG" "$ROW" "\`$F\`"

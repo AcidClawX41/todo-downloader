@@ -451,11 +451,14 @@ big as the space it takes, the biggest files, and the total by type. Scanning ch
   administrator permission, only reads, and closes.
 - It tells you **how much is in use that the scan could not see**, instead of leaving you
   guessing.
+- **Deleted, but the space did not come back?** The deep scan says how much is held by files
+  a program still has open, and offers the full restart that frees it (*Shut down* may not).
 - **Remove what you tick**: it goes to the Recycle Bin, after a confirmation that lists it.
   The app itself never deletes for good. If something cannot be moved, it says why and,
   on Windows, which program has it open.
 - Windows itself, installed programs and your main folders cannot be ticked; it explains the
-  right way to remove each one.
+  right way to remove each one and, on Windows, a button opens it (*Settings → Apps*, *Storage*,
+  *System Protection*…).
 - Optional entry in the Windows right-click menu for folders and drives.
 
 ### Booru browser
