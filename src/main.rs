@@ -9937,6 +9937,7 @@ async fn bajar_tramo(
     let mut resp = resp;
     let mut buf: Vec<u8> = Vec::with_capacity(BUFER_ESCRITURA);
     let mut pos = inicio;
+    let mut escrito = Instant::now();
 
     loop {
         let trozo = match o_pausa(cancel, resp.chunk()).await {
@@ -9954,8 +9955,11 @@ async fn bajar_tramo(
         };
         buf.extend_from_slice(&trozo);
         limite::COLA.pasar(trozo.len(), cancel).await;
-        if buf.len() >= BUFER_ESCRITURA {
+        // O cada segundo: con una línea lenta, medio mega tarda, y mientras tanto
+        // la fila parecería parada.
+        if buf.len() >= BUFER_ESCRITURA || escrito.elapsed() >= Duration::from_secs(1) {
             volcar(arch, &mut pos, &mut buf, cursor, bajados).await?;
+            escrito = Instant::now();
         }
     }
     volcar(arch, &mut pos, &mut buf, cursor, bajados).await?;

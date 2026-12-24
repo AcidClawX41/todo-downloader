@@ -333,3 +333,39 @@ fn por_trozos_tambien_se_ve_que_avanza() {
     }
     assert_eq!((i.otro(), i.otro()), (Some(2), None));
 }
+
+/// Se escribía de medio mega en medio mega: con una línea lenta repartida entre
+/// varias conexiones, la fila se quedaba al 0 % y sin velocidad un buen rato.
+#[tokio::test(flavor = "multi_thread")]
+async fn por_trozos_y_despacio_se_ve_avanzar() {
+    let c = Caso::nuevo("despacio");
+    let d = datos(17 << 20, 1);
+    let url = servir(move |p, s| match p.rango {
+        Some((i, Some(f))) if f > i => {
+            let _ = write!(s, "HTTP/1.1 206 X\r\nContent-Range: bytes {i}-{f}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", d.len(), f + 1 - i);
+            for t in d[i..=f].chunks(10_000) {
+                if s.write_all(t).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        _ => dar(s, &p, &d, "a", usize::MAX),
+    });
+    let sp = spec(&format!("{url}/x.zip"), c.0.join("x.zip"), 4);
+    let (tx, mut rx) = unbounded_channel();
+    let para = sp.cancel.clone();
+    let baja = tokio::spawn(async move { try_http(&cliente(), &sp, &tx).await });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    para.store(true, Ordering::Relaxed);
+    let _ = baja.await;
+    let mut visto = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let Ev::Progress(_, hecho, _) = ev {
+            visto.push(hecho);
+        }
+    }
+    // El último es el de la pausa, que escribe lo que quedaba.
+    visto.dedup();
+    assert!(visto.len() > 3 && visto[visto.len() - 2] > 100_000, "{visto:?}");
+}
