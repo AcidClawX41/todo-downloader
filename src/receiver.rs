@@ -381,7 +381,7 @@ fn parse_body(body: &str) -> (Vec<Incoming>, Destino) {
 /// torrents (el clic en un magnet del navegador llega por aquí cuando ya hay
 /// una instancia abierta). Cualquier otro esquema se descarta.
 fn is_http(s: &str) -> bool {
-    s.starts_with("http://") || s.starts_with("https://") || s.starts_with("magnet:")
+    ["http://", "https://", "magnet:"].iter().any(|p| s.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)))
 }
 
 fn respond(mut stream: TcpStream, code: u16, body: &str) -> std::io::Result<()> {
@@ -419,6 +419,16 @@ fn respond(mut stream: TcpStream, code: u16, body: &str) -> std::io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Los hay que escriben `MAGNET:`. Se rechazaba, y al pulsarlo en el
+    /// navegador se abría otra ventana del programa.
+    #[test]
+    fn el_esquema_vale_en_mayusculas() {
+        for u in ["magnet:?xt=urn:btih:00", "MAGNET:?xt=urn:btih:00", "Https://a.es/x"] {
+            assert_eq!(leer_uno(&serde_json::json!({}), u).map(|i| i.url).as_deref(), Some(u));
+        }
+        assert!(leer_uno(&serde_json::json!({}), "file:///etc/passwd").is_none() && leer_uno(&serde_json::json!({}), "ñ").is_none());
+    }
 
     #[test]
     fn un_torrent_del_disco_solo_lo_manda_otro_programa() {

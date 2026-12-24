@@ -4940,6 +4940,11 @@ impl App {
 
     fn import_path(&mut self, path: &std::path::Path) {
         let lang = self.settings.lang;
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent")) {
+            self.view = View::Torrents;
+            self.add_torrent(path.to_string_lossy().into_owned());
+            return;
+        }
         let Ok(content) = std::fs::read_to_string(path) else {
             self.toast(i18n::read_error(lang, &path.display().to_string()));
             return;
